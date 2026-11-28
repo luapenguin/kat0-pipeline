@@ -145,6 +145,24 @@ impl Renderer {
         checked.and(closed)
     }
 
+    pub(super) async fn export_junit(&self, snapshot: &Path, output_xml: &Path) -> TestResult {
+        let output = within(
+            CLI_TIMEOUT,
+            "export --junit",
+            self.command()
+                .args(["export", "--junit"])
+                .arg(output_xml)
+                .arg(snapshot)
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await?;
+        if !output.status.success() {
+            return Err(format!("export --junit failed ({})", output.status).into());
+        }
+        Ok(())
+    }
+
     pub(super) async fn with_orchestrated_run(
         &self,
         program: &str,

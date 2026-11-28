@@ -9,8 +9,10 @@
 //! # Quick Example
 //!
 //! ```no_run
+//! use std::{path::Path, time::Duration};
+//!
 //! use kat0_pipeline_reporter::{
-//!     Reporter,
+//!     Reporter, SnapshotFile, redact_common_credentials,
 //!     protocol::builder::PipelineBuilder,
 //! };
 //!
@@ -18,20 +20,33 @@
 //! let definition = PipelineBuilder::new("Web regression", "Smoke checks")
 //!     .stage("Verify", |stage| {
 //!         stage.test_job("smoke", "Smoke", |job| {
-//!             job.step("open", "Open home page");
+//!             job.case("login", "Sign in", |case| {
+//!                 case.step("open", "Open home page");
+//!             });
 //!         });
 //!     })
 //!     .build()?;
 //!
-//! let reporter = Reporter::start(definition, 1).await?;
+//! let reporter = Reporter::builder(definition, 1)
+//!     .redact_secret("temporary-admin-password")
+//!     .with_redactor(redact_common_credentials)
+//!     .start()
+//!     .await?;
+//! let sink = SnapshotFile::for_reporter(Path::new("target/pipeline"), &reporter)?;
+//!
 //! let outcome = reporter
-//!     .job("smoke", async {
-//!         reporter
-//!             .step("smoke", None, "open", None, async { Ok::<_, std::io::Error>(()) })
+//!     .with_job("smoke", async |job| {
+//!         job.with_case("login", None, async |case| {
+//!             case.step_within("open", None, Duration::from_secs(10), async {
+//!                 Ok::<_, std::io::Error>(())
+//!             })
 //!             .await
+//!         })
+//!         .await
 //!     })
 //!     .await;
-//! let _snapshot = reporter.finish(outcome.is_ok()).await?;
+//! let snapshot = reporter.finish(outcome.is_ok()).await?;
+//! sink.write(snapshot).await?;
 //! outcome
 //! # }
 //! ```
