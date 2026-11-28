@@ -19,6 +19,7 @@ use kat0_pipeline_playwright::{
         self, Browser, BrowserContextOptions, LaunchOptions, Locator, Page, Viewport, expect,
     },
     reporter::{BoxError, RunResult as TestResult, execute::combine},
+    with_context,
 };
 use tokio::time::timeout;
 
@@ -107,40 +108,38 @@ async fn check_panel(
         .offline(offline)
         .viewport(DESKTOP)
         .build();
-    let context = within(
-        CLOSE,
-        "Opening browser context",
-        browser.new_context_with_options(options),
-    )
-    .await?;
     let http_requests = Arc::new(AtomicUsize::new(0));
-    let checked = within(PAGE_CHECK, phase, async {
-        let page = context.new_page().await?;
-        page.set_default_timeout(5_000.0).await;
-        page.set_default_navigation_timeout(15_000.0).await;
-        if offline {
-            let observed = Arc::clone(&http_requests);
-            page.on_request(move |request| {
-                let url = request.url();
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    observed.fetch_add(1, Ordering::Relaxed);
-                }
-                async { Ok(()) }
-            })
-            .await?;
-        }
-        let response = page.goto(&url, None).await?;
-        if !offline && !response.is_some_and(|response| response.ok()) {
-            return Err("Local server failed to serve the panel".into());
-        }
-        expect(page.locator("#panel-ready.snapshot-view"))
-            .to_be_visible()
-            .await?;
-        check(&page).await
+    let observed_requests = Arc::clone(&http_requests);
+    let url_for_check = url.clone();
+    with_context(browser, Some(options), CLOSE, CLOSE, async move |context| {
+        within(PAGE_CHECK, phase, async {
+            let page = context.new_page().await?;
+            page.set_default_timeout(5_000.0).await;
+            page.set_default_navigation_timeout(15_000.0).await;
+            if offline {
+                let observed = Arc::clone(&observed_requests);
+                page.on_request(move |request| {
+                    let url = request.url();
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    async { Ok(()) }
+                })
+                .await?;
+            }
+            let response = page.goto(&url_for_check, None).await?;
+            if !offline && !response.is_some_and(|response| response.ok()) {
+                return Err("Local server failed to serve the panel".into());
+            }
+            expect(page.locator("#panel-ready.snapshot-view"))
+                .to_be_visible()
+                .await?;
+            check(&page).await
+        })
+        .await
     })
-    .await;
-    let closed = within(CLOSE, "Closing browser context", context.close()).await;
-    checked.and(closed).map_err(|error| {
+    .await
+    .map_err(|error| {
         format!(
             "{phase}: {}",
             error.to_string().replace(&url, "[temporary URL]")

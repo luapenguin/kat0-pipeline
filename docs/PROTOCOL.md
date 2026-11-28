@@ -20,6 +20,10 @@ When `kat0-pipeline run` launches a child command:
    ```text
    KAT0_PIPELINE_EVENTS_SOCK
    ```
+   When `kat0-pipeline run --fail-fast` is passed, the orchestrator also sets:
+   ```text
+   KAT0_PIPELINE_FAIL_FAST=1
+   ```
 3. Child `stdout` and `stderr` are left untouched for human/CI diagnostics.
 4. The producer connects to the IPC endpoint and writes **UTF-8, `\n`-delimited JSON objects** (one event per line; no embedded `\n` or `\r` inside a record).
 5. Blank lines are ignored. Up to `32` concurrent connections are accepted on the same endpoint, though a single serialized connection (as used by `kat0-pipeline-reporter`) guarantees ordering. Connections that send oversized lines or exceed consecutive protocol error limits are closed immediately.

@@ -89,6 +89,16 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         time.sleep(0.05)
 
     send(s, {
+        "type": "attachment_added",
+        "job_id": "access",
+        "case_id": "login-flow",
+        "step_id": "submit-credentials",
+        "label": "Login screenshot",
+        "mime_type": "image/png",
+        "path": "evidence/login.png",
+        "at_ms": 180
+    })
+    send(s, {
         "type": "step_finished",
         "job_id": "access",
         "case_id": "login-flow",
@@ -120,7 +130,26 @@ pub(super) async fn check(browser: &Browser, renderer: &Renderer) -> TestResult 
         )
         .await?;
 
-    check_panel(browser, ReportLocation::Saved(&report), check_saved_report).await
+    check_panel(browser, ReportLocation::Saved(&report), check_saved_report).await?;
+
+    // Verify top-level summary in snapshot.json and JUnit XML export against the built CLI.
+    let snapshot_path = report
+        .parent()
+        .ok_or("Saved report missing parent directory")?
+        .join("snapshot.json");
+    let snapshot_text = fs::read_to_string(&snapshot_path).await?;
+    if !snapshot_text.contains(r#""cases_total":1"#)
+        || !snapshot_text.contains(r#""cases_passed":1"#)
+    {
+        return Err("snapshot.json is missing expected summary counts".into());
+    }
+    let junit_path = renderer.root().join("exported-junit.xml");
+    renderer.export_junit(&snapshot_path, &junit_path).await?;
+    let junit_xml = fs::read_to_string(&junit_path).await?;
+    if !junit_xml.contains(r#"<testcase classname="access" name="Login flow""#) {
+        return Err("Exported JUnit XML did not contain expected testcase".into());
+    }
+    Ok(())
 }
 
 async fn check_live_sse(page: &Page, gate: &Path) -> TestResult {
@@ -188,6 +217,12 @@ async fn check_saved_report(page: &Page) -> TestResult {
         .await?;
     expect(page.locator("#timeline .cases .steps .step-title:visible"))
         .to_have_text("Submit credentials")
+        .await?;
+    expect(page.locator("#timeline .attachment-label:visible"))
+        .to_have_text("Login screenshot")
+        .await?;
+    expect(page.locator("#timeline .attachment-path:visible"))
+        .to_have_text("evidence/login.png")
         .await?;
     check_metrics(
         page.locator("#timeline .cases .steps .metrics"),
