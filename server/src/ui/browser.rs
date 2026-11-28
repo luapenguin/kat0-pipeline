@@ -32,7 +32,10 @@ impl BrowserSession {
         open_browser: bool,
     ) -> io::Result<Self> {
         let (updates, rx) = watch::channel(PublishedSnapshot::new(initial));
-        let server = LocalServer::start(move |shutdown| live_routes(rx, bundle, shutdown))?;
+        let script_hash = bundle.loader_csp_hash().to_owned();
+        let server = LocalServer::start(Some(&script_hash), move |shutdown| {
+            live_routes(rx, bundle, shutdown)
+        })?;
         let url = format!("{}/", server.origin());
         println!("[kat0-pipeline] {url}");
         if open_browser {

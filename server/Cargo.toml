@@ -50,5 +50,8 @@ tokio = { workspace = true, features = [
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["process"] }
 
+[dev-dependencies]
+kat0-pipeline-reporter.workspace = true
+
 [lints]
 workspace = true

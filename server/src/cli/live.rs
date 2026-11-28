@@ -17,7 +17,10 @@ pub(super) async fn serve(input: &Path) -> RunResult {
     let initial = wire::read(input).await?;
     let bundle = Arc::new(Bundle::embedded()?);
     let path = input.to_owned();
-    let server = LocalServer::start(move |shutdown| file_routes(path, initial, bundle, shutdown))?;
+    let script_hash = bundle.loader_csp_hash().to_owned();
+    let server = LocalServer::start(Some(&script_hash), move |shutdown| {
+        file_routes(path, initial, bundle, shutdown)
+    })?;
     {
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "{}", server.origin())?;
