@@ -1,0 +1,41 @@
+[package]
+name = "kat0-pipeline-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kat0-pipeline-protocol = { path = "../protocol" }
+
+[workspace]
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[[bin]]
+name = "v2_decode"
+path = "fuzz_targets/v2_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v3_stream"
+path = "fuzz_targets/v3_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "attachment_validator"
+path = "fuzz_targets/attachment_validator.rs"
+test = false
+doc = false
+bench = false

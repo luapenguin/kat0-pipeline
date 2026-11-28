@@ -9,6 +9,7 @@ members = [
   "xtask",
   "e2e",
 ]
+exclude = ["fuzz"]
 default-members = ["server"]
 
 [workspace.package]
