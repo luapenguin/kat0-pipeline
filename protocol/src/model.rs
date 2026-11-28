@@ -354,6 +354,9 @@ pub struct RunSummary {
     pub cases_failed: usize,
     /// Number of test cases that were skipped.
     pub cases_skipped: usize,
+    /// Number of test cases that were cancelled.
+    #[serde(default)]
+    pub cases_cancelled: usize,
     /// Number of empty test jobs (without cases or steps) that were skipped.
     pub jobs_skipped: usize,
     /// Elapsed run duration in milliseconds.
@@ -548,6 +551,7 @@ impl Snapshot {
             cases_passed: 0,
             cases_failed: 0,
             cases_skipped: 0,
+            cases_cancelled: 0,
             jobs_skipped: 0,
             duration_ms: self.elapsed_ms,
         };
@@ -559,6 +563,7 @@ impl Snapshot {
                         Some(Status::Passed) => summary.cases_passed += 1,
                         Some(Status::Failed) => summary.cases_failed += 1,
                         Some(Status::Skipped) => summary.cases_skipped += 1,
+                        Some(Status::Cancelled) => summary.cases_cancelled += 1,
                         _ => {}
                     }
                 }
@@ -579,6 +584,7 @@ impl Snapshot {
                 Some(Status::Passed) => summary.cases_passed += 1,
                 Some(Status::Failed) => summary.cases_failed += 1,
                 Some(Status::Skipped) => summary.cases_skipped += 1,
+                Some(Status::Cancelled) => summary.cases_cancelled += 1,
                 _ => {}
             }
         }
@@ -849,6 +855,30 @@ mod tests {
                 cases_passed: 1,
                 cases_failed: 0,
                 cases_skipped: 1,
+                cases_cancelled: 0,
+                jobs_skipped: 1,
+                duration_ms: 500,
+            }
+        );
+
+        // Cancelled nested cases are tracked distinctly in `cases_cancelled`.
+        let mut cancelled_snap = snap.clone();
+        cancelled_snap.status = Status::Cancelled;
+        let cancelled_auth = cancelled_snap.jobs_mut().get_mut("auth").unwrap();
+        cancelled_auth.row.status = Status::Cancelled;
+        cancelled_auth.cases.get_mut("logout").unwrap().row = Row {
+            status: Status::Cancelled,
+            started_ms: Some(250),
+            duration_ms: Some(150),
+        };
+        assert_eq!(
+            cancelled_snap.summary(),
+            RunSummary {
+                cases_total: 2,
+                cases_passed: 1,
+                cases_failed: 0,
+                cases_skipped: 0,
+                cases_cancelled: 1,
                 jobs_skipped: 1,
                 duration_ms: 500,
             }

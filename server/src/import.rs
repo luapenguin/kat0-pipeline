@@ -318,7 +318,13 @@ fn snapshot_failures(snapshot: &Snapshot) -> Vec<Failure> {
             failures.push(external_failure(&job.id, None, FailureKind::Execution));
         }
     }
-    if snapshot.status == Status::Failed && failures.is_empty() {
+    if snapshot.status == Status::Cancelled {
+        failures.push(Failure {
+            kind: FailureKind::Execution,
+            site: FailureSite::Run,
+            cause: "External run was cancelled".into(),
+        });
+    } else if snapshot.status == Status::Failed && failures.is_empty() {
         failures.push(Failure {
             kind: FailureKind::Execution,
             site: FailureSite::Run,
@@ -573,5 +579,56 @@ mod tests {
                 step: Some("dns-races/retry-save".into()),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn imports_v2_cancelled_snapshot_as_unsuccessful_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("reports");
+        let doc = json!({
+            "schema_version": 2,
+            "snapshot": {
+                "definition": {
+                    "title": "Cancelled run",
+                    "description": "Interrupted externally",
+                    "columns": [{
+                        "title": "Regression",
+                        "jobs": [{
+                            "id": "auth",
+                            "title": "Auth",
+                            "is_test": true,
+                            "dependencies": [],
+                            "steps": [],
+                            "cases": [{
+                                "id": "login",
+                                "title": "Sign in",
+                                "steps": []
+                            }]
+                        }]
+                    }]
+                },
+                "status": "cancelled",
+                "elapsed_ms": 300,
+                "jobs": {
+                    "auth": {
+                        "row": {"status": "cancelled", "started_ms": 0, "duration_ms": 300},
+                        "steps": {},
+                        "cases": {
+                            "login": {
+                                "row": {"status": "cancelled", "started_ms": 0, "duration_ms": 300},
+                                "steps": {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let input = write_result(dir.path(), &doc).await;
+        let imported = prepare(&input, &root).await.unwrap();
+        assert_eq!(imported.snapshot.status, Status::Cancelled);
+        assert_eq!(imported.snapshot.summary().cases_cancelled, 1);
+        assert_eq!(imported.failures.len(), 1);
+        assert_eq!(imported.failures[0].site, FailureSite::Run);
+        assert!(imported.failures[0].to_string().contains("cancelled"));
     }
 }
