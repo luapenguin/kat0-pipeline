@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `FirefoxSession::pinned_executable(revision)` validating revision format, `PLAYWRIGHT_BROWSERS_PATH`/platform cache resolution, and executable permissions with `FailureKind::Startup`.
 - `kat0-pipeline-client`:
   - Visual `Cancelled` status badge/icon and offline CSP-compliant evidence attachment rendering in job/case/step details.
+- `fuzz/`:
+  - Isolated `cargo-fuzz` package (excluded from the root Cargo workspace) with targets and initial seed corpora for `v2_decode`, `v3_stream`, and `attachment_validator`.
 
 ### Changed
 
