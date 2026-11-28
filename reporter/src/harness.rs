@@ -25,6 +25,11 @@ pub type BoxFuture<'a, T = ()> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Boxes an async case or hook behind a `#[inline(never)]` boundary so dispatching dozens or
 /// hundreds of large async scenarios never accumulates their future states on one stack frame.
+///
+/// Inside [`PipelineHarness`], each registered case already runs in its own closure so
+/// `box_case(scenario(ctx, case))` keeps stack usage constant. For imperative `match` dispatch
+/// outside [`PipelineHarness`], prefer [`box_case_with`] so `rustc` constructs the future inside
+/// the `#[inline(never)]` frame instead of the caller's `match` frame in debug builds.
 #[inline(never)]
 pub fn box_case<'a, F>(future: F) -> BoxFuture<'a, RunResult>
 where
@@ -33,13 +38,83 @@ where
     Box::pin(future)
 }
 
+/// Lazily constructs and boxes an async case or hook inside a `#[inline(never)]` boundary.
+///
+/// Unlike [`box_case`], taking a closure ensures that even a large imperative `match` in debug
+/// builds only places a tiny closure on the caller's stack; the concrete future `F` is built
+/// directly inside `box_case_with`'s isolated stack frame and moved onto the heap.
+///
+/// # Example
+///
+/// ```no_run
+/// use kat0_pipeline_reporter::{BoxFuture, RunResult, box_case_with};
+///
+/// async fn scenario_a() -> RunResult {
+///     Ok(())
+/// }
+///
+/// async fn scenario_b() -> RunResult {
+///     Ok(())
+/// }
+///
+/// fn dispatch(id: &str) -> BoxFuture<'static, RunResult> {
+///     match id {
+///         "a" => box_case_with(scenario_a),
+///         _ => box_case_with(scenario_b),
+///     }
+/// }
+/// ```
+#[inline(never)]
+pub fn box_case_with<'a, F, B>(build: B) -> BoxFuture<'a, RunResult>
+where
+    B: FnOnce() -> F,
+    F: Future<Output = RunResult> + Send + 'a,
+{
+    Box::pin(build())
+}
+
 /// Boxes a value-producing async hook (such as `prepare`) behind a `#[inline(never)]` boundary.
+///
+/// For imperative `match` dispatch outside [`PipelineHarness`], prefer [`box_value_with`].
 #[inline(never)]
 pub fn box_value<'a, T, F>(future: F) -> BoxFuture<'a, RunResult<T>>
 where
     F: Future<Output = RunResult<T>> + Send + 'a,
 {
     Box::pin(future)
+}
+
+/// Lazily constructs and boxes a value-producing async hook inside a `#[inline(never)]` boundary
+/// so large future states never accumulate on an imperative caller's stack frame in debug builds.
+///
+/// # Example
+///
+/// ```no_run
+/// use kat0_pipeline_reporter::{BoxFuture, RunResult, box_value_with};
+///
+/// async fn load_primary() -> RunResult<usize> {
+///     Ok(1)
+/// }
+///
+/// async fn load_fallback() -> RunResult<usize> {
+///     Ok(2)
+/// }
+///
+/// fn dispatch(primary: bool) -> BoxFuture<'static, RunResult<usize>> {
+///     if primary {
+///         box_value_with(load_primary)
+///     } else {
+///         box_value_with(load_fallback)
+///     }
+/// }
+/// ```
+#[inline(never)]
+pub fn box_value_with<'a, T, F, B>(build: B) -> BoxFuture<'a, RunResult<T>>
+where
+    B: FnOnce() -> F,
+    F: Future<Output = RunResult<T>> + Send + 'a,
+{
+    Box::pin(build())
 }
 
 type PrepareHandler<Ctx> =
@@ -836,6 +911,78 @@ mod tests {
                     };
                     assert_eq!(snap.status, Status::Passed);
                     assert_eq!(snap.summary().cases_passed, 64);
+                });
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn box_case_with_and_box_value_with_propagate_results_and_errors() {
+        let ok = box_case_with(|| async { Ok(()) }).await;
+        assert!(ok.is_ok());
+
+        let err = box_case_with(|| async { Err(TypedFailure::assertion("boom").boxed()) })
+            .await
+            .expect_err("expected boxed error");
+        assert!(err.to_string().contains("boom"));
+
+        let value = box_value_with(|| async { Ok(42usize) }).await.unwrap();
+        assert_eq!(value, 42);
+
+        let val_err = box_value_with::<usize, _, _>(|| async {
+            Err(TypedFailure::startup("init failed").boxed())
+        })
+        .await
+        .expect_err("expected value error");
+        assert!(val_err.to_string().contains("init failed"));
+    }
+
+    #[test]
+    fn box_case_with_protects_large_imperative_match_on_small_debug_stack() {
+        macro_rules! define_large_cases {
+            ($($name:ident => $val:expr),+ $(,)?) => {
+                $(
+                    async fn $name(expected: u8) -> RunResult {
+                        let buf = [$val; 128 * 1024];
+                        tokio::task::yield_now().await;
+                        assert_eq!(buf[0], expected);
+                        assert_eq!(buf[buf.len() - 1], expected);
+                        Ok(())
+                    }
+                )+
+
+                #[inline(never)]
+                fn dispatch_imperative(id: u8) -> BoxFuture<'static, RunResult> {
+                    match id {
+                        $($val => box_case_with(move || $name(id)),)+
+                        _ => box_case_with(|| async { Err("unknown case".into()) }),
+                    }
+                }
+            };
+        }
+
+        // 24 distinct async fns x 128 KiB = 3 MiB combined state if eagerly placed on the match
+        // stack frame; runs safely on a 2 MiB debug thread stack because box_case_with builds
+        // each future inside its own #[inline(never)] frame.
+        define_large_cases!(
+            c0 => 0, c1 => 1, c2 => 2, c3 => 3, c4 => 4, c5 => 5,
+            c6 => 6, c7 => 7, c8 => 8, c9 => 9, c10 => 10, c11 => 11,
+            c12 => 12, c13 => 13, c14 => 14, c15 => 15, c16 => 16, c17 => 17,
+            c18 => 18, c19 => 19, c20 => 20, c21 => 21, c22 => 22, c23 => 23,
+        );
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    for id in 0..24u8 {
+                        dispatch_imperative(id).await.unwrap();
+                    }
                 });
             })
             .unwrap();
