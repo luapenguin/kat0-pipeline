@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-28
+
+### Added
+
+- `kat0-pipeline-reporter`:
+  - Lazy `#[inline(never)]` helpers `box_case_with` and `box_value_with` (re-exported at the crate root) so large imperative `match` dispatches outside `PipelineHarness` construct futures inside an isolated stack frame instead of accumulating state on the caller's debug stack.
+
+### Changed
+
+- `kat0-pipeline` CLI:
+  - `--ui terminal` now automatically switches to plain, untruncated output without `\r` `running` redraws or ANSI escapes when `TERM=dumb` or `CI` is set to a truthy value (in addition to non-TTY stdout), keeping captured CI/PTY logs clean.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added
