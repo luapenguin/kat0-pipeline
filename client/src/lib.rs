@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use kat0_pipeline_protocol::model::{Definition, Job, Snapshot, Status};
-use leptos::{mount::mount_to, prelude::*};
+use leptos::{either::Either, mount::mount_to, prelude::*};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
 mod components;
@@ -119,7 +119,7 @@ fn Report(initial: Snapshot, live: bool) -> impl IntoView {
                 hidden=move || active.get() != Tab::Tests>
                 {definition.with_value(|definition| test_jobs(definition).map(|job| view! {
                     <section class="progress" aria-label=job.title.clone()>
-                        {job_details(snapshot, job.id.clone())}
+                        {job_details(snapshot, job.id.clone(), HeadingLevel::H2)}
                     </section>
                 }).collect_view())}
             </section>
@@ -129,7 +129,7 @@ fn Report(initial: Snapshot, live: bool) -> impl IntoView {
                         <h2 id="timeline-title">"Job details"</h2>
                         <button class="close-timeline" type="button" on:click=move |_| close_details()>"Close"</button>
                     </div>
-                    {move || selected.get().map(|id| job_details(snapshot, id))}
+                    {move || selected.get().map(|id| job_details(snapshot, id, HeadingLevel::H3))}
                 </div>
             </section>
         </main>
@@ -163,7 +163,17 @@ fn JobList(
     }
 }
 
-fn job_details(snapshot: ReadSignal<Snapshot>, job_id: String) -> impl IntoView {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadingLevel {
+    H2,
+    H3,
+}
+
+fn job_details(
+    snapshot: ReadSignal<Snapshot>,
+    job_id: String,
+    heading: HeadingLevel,
+) -> impl IntoView {
     let location = snapshot.with_untracked(|run| find_job_location(run.definition(), &job_id));
     let job_id = StoredValue::new(job_id);
     // Track only lightweight structural counts (Copy, zero allocations) so ticks and status
@@ -205,9 +215,13 @@ fn job_details(snapshot: ReadSignal<Snapshot>, job_id: String) -> impl IntoView 
             .filter(|record| record.case_id.is_none() && record.step_id.is_none())
             .map(|record| record.attachment.clone())
             .collect();
+        let title_heading = match heading {
+            HeadingLevel::H2 => Either::Left(view! { <h2 class="detail-title">{job.title}</h2> }),
+            HeadingLevel::H3 => Either::Right(view! { <h3 class="detail-title">{job.title}</h3> }),
+        };
         Some(view! {
             <div class="row">
-                <h2 class="detail-title">{job.title}</h2>
+                {title_heading}
                 <span class="metrics"><Metrics snapshot job_id/></span>
             </div>
             {render_attachments(direct_attachments)}
