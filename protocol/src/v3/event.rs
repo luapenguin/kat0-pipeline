@@ -110,7 +110,7 @@ pub enum Event {
         /// Monotonic start timestamp in milliseconds.
         at_ms: u64,
     },
-    /// Marks a step as passed, failed, or skipped.
+    /// Marks a step as passed, failed, skipped, or cancelled.
     StepFinished {
         /// Parent job identifier.
         job_id: String,
@@ -127,7 +127,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<FailureKind>,
     },
-    /// Marks a case as passed, failed, or skipped.
+    /// Marks a case as passed, failed, skipped, or cancelled.
     CaseFinished {
         /// Parent job identifier.
         job_id: String,
@@ -141,7 +141,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<FailureKind>,
     },
-    /// Marks a job as passed, failed, or skipped.
+    /// Marks a job as passed, failed, skipped, or cancelled.
     JobFinished {
         /// Job identifier.
         job_id: String,
