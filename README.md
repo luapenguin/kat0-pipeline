@@ -10,7 +10,7 @@ This workspace contains seven crates sharing a single `Cargo.lock` and producing
 
 - [`protocol`](protocol/src/lib.rs) (`kat0-pipeline-protocol`): pure `serde` library with zero I/O or async runtime dependencies. Defines the hierarchical `Job -> Case -> Step` model (`Definition`, `Snapshot`, `RunSummary`, `Status` including `Cancelled`, `FailureKind`, `Attachment`), `PipelineBuilder`, size/security quotas, v2 snapshot codec (with verified root `summary`), and NDJSON v3 event/reducer state machine.
 - [`reporter`](reporter/src/lib.rs) (`kat0-pipeline-reporter`): async producer library (Tokio + private Unix socket / Windows Named Pipe IPC) with zero `axum`, `leptos`, or `playwright-rs` dependencies. Provides clonable `Send + Sync` `Reporter` + `ReporterBuilder` (secret redaction & `--fail-fast`), scoped `JobReporter`/`CaseReporter` (`with_job`/`with_case`, `step_within`, default timeouts, attachments), `TypedFailure` constructors, orchestrator-aware `SnapshotSink` (`SnapshotFile::for_reporter`), optional `PipelineHarness` with `#[inline(never)]` boxed case dispatch, and execution combinators (`execute`).
-- [`playwright`](playwright/src/lib.rs) (`kat0-pipeline-playwright`): optional adapter crate isolating `playwright-rs` error classification (`classify_error`, `assertion_error`, `startup_error`) and safe generic browser/context lifecycle helpers (`FirefoxSession::launch`, `FirefoxSession::pinned_executable`, `with_context<T>`, `with_page<T>`).
+- [`playwright`](playwright/src/lib.rs) (`kat0-pipeline-playwright`): optional adapter crate isolating `playwright-rs` error classification (`classify_error`, `assertion_error`, `startup_error`), browser-agnostic context/page lifecycle helpers (`with_context<T>`, `with_page<T>` working with any `&Browser`), and Firefox session/pinned-binary helpers (`FirefoxSession::launch`, `FirefoxSession::pinned_executable`).
 - [`server`](server/src/main.rs) (`kat0-pipeline`): host-only CLI binary (`run`, `export`, `sample`, `import`, `serve`) with embedded WASM/JS/CSS panel assets (no `leptos` or `playwright-rs` dependency, no runtime Cargo/WASM build required).
 - [`client`](client/src/lib.rs) (`kat0-pipeline-client`, `publish = false`): Leptos CSR WASM panel rendering live SSE (`/events`, `/snapshot` resync), `Cancelled` status, evidence attachments, and standalone offline reports.
 - [`xtask`](xtask/src/main.rs) (`publish = false`): reproducible build and SHA-256 verification of the embedded panel assets under [`server/assets/`](server/assets/).
@@ -88,7 +88,50 @@ kat0-pipeline import path/to/snapshot.json
 kat0-pipeline serve path/to/snapshot.json
 ```
 
-### Quickstart with `playwright-rs`
+### Quickstart without Playwright (Rust or any language)
+
+`kat0-pipeline` is completely independent of `playwright-rs`. Any Rust binary using `kat0-pipeline-reporter` (imperatively or via `PipelineHarness`) — or any script in Python, Shell, Go, or Node that writes NDJSON v3 lines to `KAT0_PIPELINE_EVENTS_SOCK` — works out of the box:
+
+**Generic NDJSON v3 producer (zero Rust/Playwright dependencies):**
+
+```sh
+kat0-pipeline run --ui terminal -- python3 -c '
+import json, os, socket
+events = [
+    {"type":"run_started","schema_version":3,"workers":1,"definition":{"title":"Build check","description":"Generic NDJSON producer","columns":[{"title":"Verify","jobs":[{"id":"lint","title":"Lint","is_test":True,"dependencies":[],"steps":[],"cases":[{"id":"fmt","title":"Format check","steps":[]}]}]}]}},
+    {"type":"job_started","job_id":"lint","at_ms":0},
+    {"type":"case_started","job_id":"lint","case_id":"fmt","at_ms":0},
+    {"type":"case_finished","job_id":"lint","case_id":"fmt","status":"passed","at_ms":45},
+    {"type":"job_finished","job_id":"lint","status":"passed","at_ms":50},
+    {"type":"run_finished","status":"passed","elapsed_ms":50},
+]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.connect(os.environ["KAT0_PIPELINE_EVENTS_SOCK"])
+    for ev in events:
+        s.sendall((json.dumps(ev) + "\n").encode("utf-8"))
+'
+```
+
+**Rust producer using `kat0-pipeline-reporter` (`PipelineHarness` + `with_job`/`with_case`):**
+
+```rust
+use kat0_pipeline_reporter::{HarnessArgs, PipelineHarness, box_case, box_value};
+
+let harness = PipelineHarness::<()>::new("Service checks", "No browser required")
+    .prepare("prepare", "Prepare", |_| box_value(async { Ok(()) }))
+    .test_job("api", "API", |job| {
+        job.case("health", "GET /healthz returns 200", |_ctx, case| {
+            box_case(async move {
+                case.step("probe", "Check endpoint", async { Ok::<_, std::io::Error>(()) }).await
+            })
+        });
+    });
+
+let args = HarnessArgs::from_env()?;
+harness.run(&args).await?;
+```
+
+### Quickstart with `playwright-rs` (optional adapter)
 
 Run the bundled self-contained Firefox demo (requires Playwright Firefox installed via `cargo run --locked -p kat0-pipeline-e2e --example install-browsers -- firefox`):
 

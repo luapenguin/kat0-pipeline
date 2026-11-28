@@ -5,6 +5,11 @@
 //! Isolates `playwright-rs` error classification and safe browser/context lifecycle helpers
 //! in a dedicated adapter crate so core protocol and reporter crates stay free of browser
 //! driver dependencies.
+//!
+//! - [`with_context`] and [`with_page`] accept any [`playwright_rs::Browser`] (Firefox,
+//!   Chromium, or WebKit).
+//! - [`FirefoxSession`] and [`FirefoxSession::pinned_executable`] specifically cover Firefox
+//!   driver startup, pinned revision validation, and guaranteed teardown.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

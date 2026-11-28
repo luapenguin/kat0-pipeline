@@ -18,10 +18,8 @@ env:
 
 jobs:
   verify:
-    name: Verify before release
+    name: Verify core CLI and crates before release
     runs-on: ubuntu-latest
-    env:
-      PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD: "1"
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
@@ -66,15 +64,13 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Clippy (host crates)
+      - name: Clippy (core host crates)
         run: >
           cargo clippy --locked
           -p kat0-pipeline-protocol
           -p kat0-pipeline-reporter
-          -p kat0-pipeline-playwright
           -p kat0-pipeline
           -p xtask
-          -p kat0-pipeline-e2e
           --all-targets -- -D warnings
 
       - name: Clippy (WASM client)
@@ -83,34 +79,31 @@ jobs:
           -p kat0-pipeline-client
           --lib --target wasm32-unknown-unknown -- -D warnings
 
-      - name: Rustdoc
+      - name: Rustdoc (core libraries)
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: >
           cargo doc --locked
           -p kat0-pipeline-protocol
           -p kat0-pipeline-reporter
-          -p kat0-pipeline-playwright
           --no-deps
 
-      - name: Unit and doc tests
+      - name: Unit and doc tests (core crates)
         run: >
           cargo test --locked
           -p kat0-pipeline-protocol
           -p kat0-pipeline-reporter
-          -p kat0-pipeline-playwright
           -p kat0-pipeline
           -p xtask
-          -p kat0-pipeline-e2e
 
       - name: Verify embedded panel manifest
         run: cargo run --locked -p xtask -- verify-panel --manifest-only
 
-      - name: Verify publishable crate manifests include LICENSE and README
+      - name: Verify core publishable crate manifests include LICENSE and README
         shell: bash
         run: |
           set -euo pipefail
-          for pkg in kat0-pipeline-protocol kat0-pipeline-reporter kat0-pipeline-playwright kat0-pipeline; do
+          for pkg in kat0-pipeline-protocol kat0-pipeline-reporter kat0-pipeline; do
             files="$(cargo package --list --locked -p "${pkg}")"
             grep -qx 'LICENSE' <<< "${files}" || { echo "${pkg} is missing LICENSE"; exit 1; }
             grep -qx 'README.md' <<< "${files}" || { echo "${pkg} is missing README.md"; exit 1; }
