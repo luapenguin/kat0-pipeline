@@ -57,14 +57,15 @@ pub(crate) fn pipeline(
                 .iter()
                 .map(move |from| (from.as_str(), job.id.as_str()))
         })
+        .filter_map(|(from, to)| Some((*node_ids.get(from)?, *node_ids.get(to)?)))
         .enumerate()
-        .map(|(id, (from, to))| {
+        .map(|(id, (source_node, target_node))| {
             (
                 id,
                 ConnectionEntry {
                     id,
-                    source: Port(node_ids[from], PortDirection::Output),
-                    target: Port(node_ids[to], PortDirection::Input),
+                    source: Port(source_node, PortDirection::Output),
+                    target: Port(target_node, PortDirection::Input),
                 },
             )
         })
@@ -86,10 +87,11 @@ pub(crate) fn pipeline(
             <section class="stage-column" aria-labelledby=heading_id>
                 <h2 id=heading_id.clone()>{column.title.clone()}</h2>
                 <ul class="job-list" role="list">
-                    {column.jobs.iter().map(|job| {
-                        let node = nodes[node_ids[job.id.as_str()]];
+                    {column.jobs.iter().filter_map(|job| {
+                        let &node_index = node_ids.get(job.id.as_str())?;
+                        let node = *nodes.get(node_index)?;
                         let job_id = StoredValue::new(job.id.clone());
-                        view! { <li><JobButton snapshot selected tab=Tab::Pipeline job_id title=job.title.clone() node/></li> }
+                        Some(view! { <li><JobButton snapshot selected tab=Tab::Pipeline job_id title=job.title.clone() node/></li> })
                     }).collect_view()}
                 </ul>
             </section>

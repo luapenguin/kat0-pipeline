@@ -9,11 +9,10 @@
   --muted: #545454;
   --accent: #6661bd;
   --hover: #f6f5ff;
-  --pass: #128449;
+  --pass: #0f7a42;
   --fail: #c62828;
   --cancelled: #b45309;
   --running: #245bb2;
-  --job-icon-passed: #16a34a;
   --job-icon-running: #737373;
 }
 @media (prefers-color-scheme: dark) {
@@ -32,13 +31,12 @@
     --fail: #ffa3a3;
     --cancelled: #fbbf24;
     --running: #a4c4ff;
-    --job-icon-passed: var(--pass);
     --job-icon-running: #a9a9af;
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; background: var(--background); color: var(--text); font: 1rem/1.4 system-ui, sans-serif; }
-h2 { margin: 0; font-size: 1rem; }
+h2, h3 { margin: 0; font-size: 1rem; }
 ol, ul { list-style: none; margin: 0; padding: 0; }
 button { color: inherit; font: inherit; cursor: pointer; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -193,7 +191,7 @@ button { color: inherit; font: inherit; cursor: pointer; }
 .status.failed { color: var(--fail); }
 .status.cancelled { color: var(--cancelled); }
 .job-icon.cancelled { color: var(--cancelled); }
-.job-icon.passed { color: var(--job-icon-passed); }
+.job-icon.passed { color: var(--pass); }
 .job-icon.passed .job-icon-mark { stroke-width: 2.7; }
 .job-icon.running { color: var(--job-icon-running); }
 .job-icon.running .job-icon-ring { stroke: var(--line); stroke-width: 1; }

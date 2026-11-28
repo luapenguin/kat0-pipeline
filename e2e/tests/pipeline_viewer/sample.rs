@@ -170,7 +170,7 @@ async fn check_motion(page: &Page) -> playwright_rs::Result<()> {
         .to_have_css("transform", "none")
         .await?;
     expect(page.locator("#panel-pipeline-job-prepare-env .job-icon-mark"))
-        .to_have_css("stroke", "rgb(22, 163, 74)")
+        .to_have_css("stroke", "rgb(15, 122, 66)")
         .await?;
     page.emulate_media(
         EmulateMediaOptions::builder()
