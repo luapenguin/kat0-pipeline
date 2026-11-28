@@ -172,7 +172,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
 
     let Some(command) = args.get(index).cloned() else {
         return Err(
-            "Missing command to execute. Usage: kat0-pipeline run [--ui terminal|browser|both] [--no-html] [--no-open] [--fail-fast] [--verbose] [--report-dir DIR | --output-dir DIR] [--grace-ms MS] [--shutdown-grace-ms MS] -- <cmd> [args...]"
+            "Missing command to execute. Usage: kat0-pipeline run [--ui terminal|browser|both] [--no-html] [--no-open] [--fail-fast] [--verbose] [--report-dir DIR | --output-dir DIR] [--junit FILE] [--grace-ms MS] [--shutdown-grace-ms MS] -- <cmd> [args...]"
                 .to_owned(),
         );
     };

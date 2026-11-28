@@ -81,6 +81,9 @@ pub async fn execute(options: RunOptions) -> RunResult {
     if let OutputTarget::FlatDir(dir) = &options.output {
         validate_flat_output_dir(dir).await?;
     }
+    if let Some(junit_path) = &options.junit_path {
+        junit::validate_target(junit_path).await?;
+    }
     let mut bundle = match options.bundle {
         Some(prebuilt) => Some(prebuilt),
         None if options.ui.uses_browser() => Some(Arc::new(Bundle::embedded()?)),
@@ -660,6 +663,32 @@ mod tests {
         );
         rerun.bundle = Some(Arc::new(Bundle::for_test()));
         assert!(execute(rerun).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn existing_junit_file_fails_fast_before_spawning_child() {
+        let scratch = tempfile::tempdir().unwrap();
+        let junit_path = scratch.path().join("existing.xml");
+        fs::write(&junit_path, b"<existing/>").await.unwrap();
+        let marker = scratch.path().join("child-ran");
+        let script = format!(
+            "with open({marker:?}, 'w') as fh:\n    fh.write('ran')\n",
+            marker = marker.to_str().unwrap()
+        );
+        let mut options = RunOptions::new(
+            PYTHON_BIN.into(),
+            vec!["-c".into(), script.into()],
+            scratch.path().join("reports"),
+        );
+        options.write_html = false;
+        options.junit_path = Some(junit_path.clone());
+
+        assert!(execute(options).await.is_err());
+        assert!(
+            !marker.exists(),
+            "child command must not run when --junit target already exists"
+        );
+        assert_eq!(fs::read(&junit_path).await.unwrap(), b"<existing/>");
     }
 
     #[tokio::test]

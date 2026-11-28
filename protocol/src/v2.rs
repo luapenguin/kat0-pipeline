@@ -484,6 +484,7 @@ mod tests {
         let json_doc: Value = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(json_doc["summary"]["cases_total"], 1);
         assert_eq!(json_doc["summary"]["cases_failed"], 1);
+        assert_eq!(json_doc["summary"]["cases_cancelled"], 0);
         assert_eq!(json_doc["summary"]["jobs_skipped"], 0);
         assert_eq!(json_doc["summary"]["duration_ms"], 2_000);
         assert_eq!(decode(&encoded).unwrap(), snapshot);
@@ -492,6 +493,17 @@ mod tests {
         let mut tampered = json_doc.clone();
         tampered["summary"]["cases_passed"] = json!(99);
         assert!(decode(&serde_json::to_vec(&tampered).unwrap()).is_err());
+
+        // Legacy v2 documents omitting `cases_cancelled` inside `summary` remain readable.
+        let mut without_cancelled = json_doc.clone();
+        without_cancelled["summary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cases_cancelled");
+        assert_eq!(
+            decode(&serde_json::to_vec(&without_cancelled).unwrap()).unwrap(),
+            snapshot
+        );
 
         // Legacy v2 documents omitting `summary` must remain readable.
         let mut without_summary = json_doc;

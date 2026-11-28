@@ -26,6 +26,7 @@ pub fn render(snapshot: &Snapshot, failures: &[RecordedFailure]) -> String {
             .or_insert(entry.kind);
     }
 
+    let total_failures = summary.cases_failed + summary.cases_cancelled;
     let mut xml = String::with_capacity(2048);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let _ = writeln!(
@@ -33,7 +34,7 @@ pub fn render(snapshot: &Snapshot, failures: &[RecordedFailure]) -> String {
         "<testsuites name=\"{}\" tests=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{:.3}\">",
         escape_xml(&snapshot.definition().title),
         summary.cases_total,
-        summary.cases_failed,
+        total_failures,
         summary.cases_skipped,
         ms_to_secs(summary.duration_ms),
     );
@@ -49,7 +50,10 @@ pub fn render(snapshot: &Snapshot, failures: &[RecordedFailure]) -> String {
             if job.steps.is_empty() && job_status == Some(Status::Skipped) {
                 continue;
             }
-            let failed = usize::from(job_status == Some(Status::Failed));
+            let failed = usize::from(matches!(
+                job_status,
+                Some(Status::Failed | Status::Cancelled)
+            ));
             let skipped = usize::from(matches!(
                 job_status,
                 Some(Status::Skipped | Status::Pending)
@@ -79,7 +83,7 @@ pub fn render(snapshot: &Snapshot, failures: &[RecordedFailure]) -> String {
                 .case_row(&job.id, &case.id, None)
                 .map(|row| row.status)
             {
-                Some(Status::Failed) => suite_failed += 1,
+                Some(Status::Failed | Status::Cancelled) => suite_failed += 1,
                 Some(Status::Skipped | Status::Pending) => suite_skipped += 1,
                 _ => {}
             }
@@ -187,6 +191,55 @@ fn escape_xml(input: &str) -> String {
         }
     }
     out
+}
+
+/// Validates before running a child command that a `--junit` target path does not already
+/// exist and has a valid directory ancestor so existing files are rejected fail-fast.
+pub async fn validate_target(path: &Path) -> RunResult {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        if path.file_name().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid --junit file path: {}", path.display()),
+            ));
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Refusing to overwrite existing --junit file: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut ancestor = path.parent();
+        while let Some(dir) = ancestor.filter(|dir| !dir.as_os_str().is_empty()) {
+            match std::fs::metadata(dir) {
+                Ok(metadata) if metadata.is_dir() => break,
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "Parent path for --junit is not a directory: {}",
+                            dir.display()
+                        ),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    ancestor = dir.parent();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
 }
 
 /// Atomically writes JUnit XML to `path` without overwriting an existing file (`persist_noclobber`).
@@ -325,11 +378,77 @@ mod tests {
         assert!(!xml.contains("Performance"));
     }
 
+    #[test]
+    fn counts_cancelled_cases_in_junit_failure_attributes() {
+        let definition = PipelineBuilder::new("Cancelled Suite", "Cancellation test")
+            .stage("Tests", |stage| {
+                stage.test_job("auth", "Auth", |job| {
+                    job.case("login", "Sign in", |_| {})
+                        .case("aborted", "Interrupted case", |_| {})
+                        .case("unreached", "Pending case", |_| {});
+                });
+            })
+            .build()
+            .unwrap();
+        let mut state = RunState::start(Event::RunStarted {
+            schema_version: SCHEMA_VERSION,
+            definition,
+            workers: Some(1),
+        })
+        .unwrap();
+        state
+            .apply(Event::JobStarted {
+                job_id: "auth".into(),
+                at_ms: 0,
+            })
+            .unwrap();
+        state
+            .apply(Event::CaseStarted {
+                job_id: "auth".into(),
+                case_id: "login".into(),
+                title: None,
+                at_ms: 0,
+            })
+            .unwrap();
+        state
+            .apply(Event::CaseFinished {
+                job_id: "auth".into(),
+                case_id: "login".into(),
+                status: TerminalStatus::Passed,
+                at_ms: 100,
+                kind: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::CaseStarted {
+                job_id: "auth".into(),
+                case_id: "aborted".into(),
+                title: None,
+                at_ms: 100,
+            })
+            .unwrap();
+        state.finalize_cancelled(250);
+
+        let xml = render(state.snapshot(), state.failures());
+        assert!(xml.contains(
+            "<testsuites name=\"Cancelled Suite\" tests=\"3\" failures=\"1\" skipped=\"1\" time=\"0.250\">"
+        ));
+        assert!(xml.contains(
+            "<testsuite name=\"Auth\" tests=\"3\" failures=\"1\" skipped=\"1\" time=\"0.250\">"
+        ));
+        assert!(xml.contains("<failure type=\"cancelled\" message=\"Execution was cancelled\"/>"));
+        assert_eq!(xml.matches("<failure ").count(), 1);
+    }
+
     #[tokio::test]
     async fn write_atomic_refuses_to_overwrite_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("results.xml");
+        validate_target(&target).await.unwrap();
         write_atomic(&target, "<testsuites/>").await.unwrap();
+        assert!(validate_target(&target).await.is_err());
+        assert!(validate_target(&target.join("nested.xml")).await.is_err());
+        assert!(validate_target(dir.path()).await.is_err());
         assert_eq!(
             tokio::fs::read_to_string(&target).await.unwrap(),
             "<testsuites/>"
