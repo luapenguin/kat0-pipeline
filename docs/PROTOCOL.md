@@ -46,6 +46,10 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_TOTAL_CASES` | `2,048` | Total nested cases across an entire run |
 | `MAX_TOTAL_STEPS` | `8,192` | Total steps across an entire run |
 | `MAX_RECORDED_FAILURES` | `1,024` | Typed failures retained in memory by `RunState` |
+| `MAX_ATTACHMENTS_PER_ITEM` | `8` | Evidence attachments per job, case, or step |
+| `MAX_TOTAL_ATTACHMENTS` | `256` | Total attachments across an entire run |
+| `MAX_ATTACHMENT_PATH_BYTES` | `256` | Relative POSIX attachment path |
+| `MAX_ATTACHMENT_MIME_BYTES` | `64` | Allowlisted attachment MIME type (`image/png`, `image/webp`, `image/jpeg`, `text/plain`, `application/json`) |
 
 ---
 
@@ -76,6 +80,7 @@ Definition
 | `"passed"` | Completed successfully |
 | `"failed"` | Completed with failure |
 | `"skipped"` | Not executed |
+| `"cancelled"` | Terminated early due to cancellation |
 
 ### Failure Classification (`FailureKind`)
 
@@ -180,13 +185,23 @@ Every line is a JSON object tagged by `"type"` (snake_case):
 
 Advances the live elapsed clock without modifying task statuses (useful during long-running steps).
 
-### 4.6 `run_finished` (must be last)
+### 4.6 `attachment_added`
+
+```json
+{"type":"attachment_added","job_id":"smoke","case_id":"login","step_id":"submit","label":"Failure screenshot","mime_type":"image/png","path":"evidence/login.png","at_ms":300}
+```
+
+- `case_id` and `step_id` are optional depending on whether the evidence attaches to a job, case, or step.
+- `mime_type` must be in the allowlist (`image/png`, `image/webp`, `image/jpeg`, `text/plain`, `application/json`).
+- `path` must be a safe relative POSIX path with no leading `/`, `..`, `\`, or URL scheme.
+
+### 4.7 `run_finished` (must be last)
 
 ```json
 {"type":"run_finished","status":"passed","elapsed_ms":450}
 ```
 
-- `status`: `"passed" | "failed"`.
+- `status`: `"passed" | "failed" | "cancelled"`.
 - No further events are accepted after `run_finished`.
 
 ### Ordering, Clock & Abort Invariants
@@ -204,6 +219,14 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
 ```json
 {
   "schema_version": 2,
+  "summary": {
+    "cases_total": 1,
+    "cases_passed": 1,
+    "cases_failed": 0,
+    "cases_skipped": 0,
+    "jobs_skipped": 0,
+    "duration_ms": 450
+  },
   "snapshot": {
     "definition": { "...": "..." },
     "status": "passed",
@@ -220,10 +243,11 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
 }
 ```
 
-Each `Row` obeys strict timing invariants:
-- `pending` / `skipped`: `started_ms` and `duration_ms` must be omitted (`None`).
-- `running`: `started_ms <= elapsed_ms`, `duration_ms` omitted.
-- `passed` / `failed`: `started_ms + duration_ms <= elapsed_ms`.
+- `summary` is emitted at the document root by `v2::encode` and verified against `snapshot` on `v2::decode` (optional on decode for compatibility with earlier v2 files).
+- Each `Row` obeys strict timing invariants:
+  - `pending` / `skipped`: `started_ms` and `duration_ms` must be omitted (`None`).
+  - `running`: `started_ms <= elapsed_ms`, `duration_ms` omitted.
+  - `passed` / `failed` / `cancelled`: `started_ms + duration_ms <= elapsed_ms`.
 
 ---
 

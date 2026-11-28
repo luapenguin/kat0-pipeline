@@ -7,8 +7,12 @@ use std::{collections::BTreeMap, error::Error, fmt};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    limits::{MAX_DESCRIPTION_BYTES, MAX_ID_BYTES, MAX_SNAPSHOT_BYTES, MAX_TITLE_BYTES},
-    model::{DefinitionError, Row, Snapshot, Status, Step},
+    limits::{
+        MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_PATH_BYTES, MAX_ATTACHMENTS_PER_ITEM,
+        MAX_DESCRIPTION_BYTES, MAX_ID_BYTES, MAX_SNAPSHOT_BYTES, MAX_TITLE_BYTES,
+        MAX_TOTAL_ATTACHMENTS,
+    },
+    model::{Attachment, DefinitionError, Row, RunSummary, Snapshot, Status, Step},
 };
 
 /// Schema version number for complete v2 snapshot JSON documents.
@@ -53,12 +57,15 @@ struct Version {
 #[serde(deny_unknown_fields)]
 struct OwnedDocument {
     schema_version: u32,
+    #[serde(default)]
+    summary: Option<RunSummary>,
     snapshot: Snapshot,
 }
 
 #[derive(Serialize)]
 struct BorrowedDocument<'a> {
     schema_version: u32,
+    summary: RunSummary,
     snapshot: &'a Snapshot,
 }
 
@@ -72,6 +79,7 @@ pub fn encode(snapshot: &Snapshot) -> Result<Vec<u8>, WireError> {
     validate_snapshot(snapshot)?;
     let bytes = serde_json::to_vec(&BorrowedDocument {
         schema_version: SCHEMA_VERSION,
+        summary: snapshot.summary(),
         snapshot,
     })?;
     check_size(bytes.len() as u64, MAX_SNAPSHOT_BYTES)?;
@@ -83,6 +91,7 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, WireError> {
     check_size(bytes.len() as u64, MAX_SNAPSHOT_BYTES)?;
     let OwnedDocument {
         schema_version,
+        summary,
         snapshot,
     } = serde_json::from_slice(bytes)?;
     if schema_version != SCHEMA_VERSION {
@@ -91,6 +100,13 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, WireError> {
         )));
     }
     validate_snapshot(&snapshot)?;
+    if let Some(summary) = summary
+        && summary != snapshot.summary()
+    {
+        return Err(WireError::new(
+            "Snapshot summary does not match recorded run state",
+        ));
+    }
     Ok(snapshot)
 }
 
@@ -119,7 +135,7 @@ pub fn validate_snapshot(snapshot: &Snapshot) -> Result<(), WireError> {
     }
     if !matches!(
         snapshot.status,
-        Status::Running | Status::Passed | Status::Failed
+        Status::Running | Status::Passed | Status::Failed | Status::Cancelled
     ) {
         return Err(WireError::new("Invalid overall snapshot status"));
     }
@@ -142,7 +158,8 @@ pub fn validate_snapshot(snapshot: &Snapshot) -> Result<(), WireError> {
             }
             let status = state.row.status;
             if (snapshot.status != Status::Running && active(status))
-                || (snapshot.status == Status::Passed && status == Status::Failed)
+                || (snapshot.status == Status::Passed
+                    && matches!(status, Status::Failed | Status::Cancelled))
             {
                 return Err(WireError::new(
                     "Job status is incompatible with overall run status",
@@ -187,6 +204,86 @@ pub fn validate_snapshot(snapshot: &Snapshot) -> Result<(), WireError> {
             }
         }
     }
+    validate_attachments(snapshot)?;
+    Ok(())
+}
+
+fn validate_attachments(snapshot: &Snapshot) -> Result<(), WireError> {
+    if snapshot.attachments().len() > MAX_TOTAL_ATTACHMENTS {
+        return Err(WireError::new(format!(
+            "Snapshot exceeds maximum of {MAX_TOTAL_ATTACHMENTS} attachments"
+        )));
+    }
+    let mut per_item: BTreeMap<(&str, Option<&str>, Option<&str>), usize> = BTreeMap::new();
+    for record in snapshot.attachments() {
+        validate_attachment(&record.attachment)?;
+        let target_exists = match record.case_id.as_deref() {
+            Some(case_id) => snapshot
+                .case_row(&record.job_id, case_id, record.step_id.as_deref())
+                .is_some(),
+            None => snapshot
+                .row(&record.job_id, record.step_id.as_deref())
+                .is_some(),
+        };
+        if !target_exists {
+            return Err(WireError::new(
+                "Attachment references an unknown job, case, or step",
+            ));
+        }
+        let count = per_item
+            .entry((
+                record.job_id.as_str(),
+                record.case_id.as_deref(),
+                record.step_id.as_deref(),
+            ))
+            .or_insert(0);
+        *count += 1;
+        if *count > MAX_ATTACHMENTS_PER_ITEM {
+            return Err(WireError::new(format!(
+                "Item exceeds maximum of {MAX_ATTACHMENTS_PER_ITEM} attachments"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an [`Attachment`]'s label, allowlisted MIME type, and safe relative POSIX path.
+pub fn validate_attachment(attachment: &Attachment) -> Result<(), WireError> {
+    validate_title(&attachment.label)?;
+    if attachment.mime_type.len() > MAX_ATTACHMENT_MIME_BYTES
+        || !matches!(
+            attachment.mime_type.as_str(),
+            "image/png" | "image/webp" | "image/jpeg" | "text/plain" | "application/json"
+        )
+    {
+        return Err(WireError::new(format!(
+            "Unsupported or disallowed attachment MIME type: {:?}",
+            attachment.mime_type
+        )));
+    }
+    validate_relative_attachment_path(&attachment.path)?;
+    Ok(())
+}
+
+fn validate_relative_attachment_path(path: &str) -> Result<(), WireError> {
+    if path.is_empty()
+        || path.len() > MAX_ATTACHMENT_PATH_BYTES
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains(':')
+        || path.chars().any(char::is_control)
+    {
+        return Err(WireError::new(format!(
+            "Attachment path must be a safe relative POSIX path up to {MAX_ATTACHMENT_PATH_BYTES} bytes"
+        )));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(WireError::new(
+                "Attachment path must not contain empty, '.', or '..' segments",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -225,7 +322,7 @@ fn validate_steps(
 fn incompatible_child_status(parent: Status, child: Status) -> bool {
     (matches!(parent, Status::Pending | Status::Skipped) && child != parent)
         || (!active(parent) && active(child))
-        || (parent == Status::Passed && child == Status::Failed)
+        || (parent == Status::Passed && matches!(child, Status::Failed | Status::Cancelled))
 }
 
 fn active(status: Status) -> bool {
@@ -236,7 +333,7 @@ fn span(row: &Row, elapsed: u64) -> Result<Option<(u64, u64)>, WireError> {
     match (row.status, row.started_ms, row.duration_ms) {
         (Status::Pending | Status::Skipped, None, None) => Ok(None),
         (Status::Running, Some(start), None) if start <= elapsed => Ok(Some((start, elapsed))),
-        (Status::Passed | Status::Failed, Some(start), Some(duration)) => start
+        (Status::Passed | Status::Failed | Status::Cancelled, Some(start), Some(duration)) => start
             .checked_add(duration)
             .filter(|&end| end <= elapsed)
             .map(|end| Some((start, end)))
@@ -384,7 +481,25 @@ mod tests {
 
         let encoded = encode(&snapshot).unwrap();
         assert_eq!(schema_version(&encoded).unwrap(), SCHEMA_VERSION);
+        let json_doc: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(json_doc["summary"]["cases_total"], 1);
+        assert_eq!(json_doc["summary"]["cases_failed"], 1);
+        assert_eq!(json_doc["summary"]["jobs_skipped"], 0);
+        assert_eq!(json_doc["summary"]["duration_ms"], 2_000);
         assert_eq!(decode(&encoded).unwrap(), snapshot);
+
+        // Tampered summary must be rejected by decode.
+        let mut tampered = json_doc.clone();
+        tampered["summary"]["cases_passed"] = json!(99);
+        assert!(decode(&serde_json::to_vec(&tampered).unwrap()).is_err());
+
+        // Legacy v2 documents omitting `summary` must remain readable.
+        let mut without_summary = json_doc;
+        without_summary.as_object_mut().unwrap().remove("summary");
+        assert_eq!(
+            decode(&serde_json::to_vec(&without_summary).unwrap()).unwrap(),
+            snapshot
+        );
 
         // Step timing outside its case span must be rejected.
         let mut invalid_step = snapshot.clone();
@@ -446,5 +561,38 @@ mod tests {
         }
         assert!(validate_title(&"x".repeat(MAX_TITLE_BYTES + 1)).is_err());
         assert!(decode(&vec![b' '; MAX_SNAPSHOT_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn validates_attachment_mime_allowlist_and_rejects_path_traversal() {
+        let valid = Attachment {
+            label: "Failure screenshot".into(),
+            mime_type: "image/png".into(),
+            path: "evidence/auth/login-diff.png".into(),
+        };
+        validate_attachment(&valid).unwrap();
+
+        for bad_mime in ["text/html", "image/svg+xml", "application/javascript", ""] {
+            let mut item = valid.clone();
+            item.mime_type = bad_mime.into();
+            assert!(validate_attachment(&item).is_err(), "accepted {bad_mime}");
+        }
+
+        for bad_path in [
+            "",
+            "/etc/passwd",
+            "../secret.png",
+            "a/../b.png",
+            "./a.png",
+            "a//b.png",
+            r"a\b.png",
+            "C:/windows/win.ini",
+            "javascript:alert(1)",
+            "https://evil.example/x.png",
+        ] {
+            let mut item = valid.clone();
+            item.path = bad_path.into();
+            assert!(validate_attachment(&item).is_err(), "accepted {bad_path}");
+        }
     }
 }

@@ -8,11 +8,14 @@ use std::{
 
 use crate::{
     limits::{
-        MAX_CASES_PER_JOB, MAX_ID_BYTES, MAX_RECORDED_FAILURES, MAX_STEPS_PER_CONTAINER,
-        MAX_TOTAL_CASES, MAX_TOTAL_STEPS,
+        MAX_ATTACHMENTS_PER_ITEM, MAX_CASES_PER_JOB, MAX_ID_BYTES, MAX_RECORDED_FAILURES,
+        MAX_STEPS_PER_CONTAINER, MAX_TOTAL_ATTACHMENTS, MAX_TOTAL_CASES, MAX_TOTAL_STEPS,
     },
-    model::{Case, CaseState, DefinitionError, FailureKind, Row, Snapshot, Status, Step, valid_id},
-    v2::{WireError, validate_label, validate_snapshot},
+    model::{
+        Attachment, AttachmentRecord, Case, CaseState, DefinitionError, FailureKind, Row, Snapshot,
+        Status, Step, valid_id,
+    },
+    v2::{WireError, validate_attachment, validate_label, validate_snapshot},
 };
 
 use super::event::{Event, RunOutcome, SCHEMA_VERSION, TerminalStatus};
@@ -238,6 +241,25 @@ impl RunState {
             Event::Tick { elapsed_ms } => {
                 self.advance_clock(elapsed_ms)?;
             }
+            Event::AttachmentAdded {
+                job_id,
+                case_id,
+                step_id,
+                label,
+                mime_type,
+                path,
+                at_ms,
+            } => self.add_attachment(
+                &job_id,
+                case_id.as_deref(),
+                step_id.as_deref(),
+                Attachment {
+                    label,
+                    mime_type,
+                    path,
+                },
+                at_ms,
+            )?,
             Event::RunFinished { status, elapsed_ms } => self.finish_run(status, elapsed_ms)?,
         }
         Ok(&self.snapshot)
@@ -246,12 +268,27 @@ impl RunState {
     /// Marks any remaining active rows as failed and pending rows as skipped when the
     /// producer exits without sending `run_finished`. Idempotent once terminal.
     pub fn finalize_aborted(&mut self, elapsed_ms: u64) -> &Snapshot {
+        self.finalize_incomplete(elapsed_ms, Status::Failed, true)
+    }
+
+    /// Marks any remaining active rows as cancelled and pending rows as skipped when the
+    /// run is cancelled before sending `run_finished`. Idempotent once terminal.
+    pub fn finalize_cancelled(&mut self, elapsed_ms: u64) -> &Snapshot {
+        self.finalize_incomplete(elapsed_ms, Status::Cancelled, false)
+    }
+
+    fn finalize_incomplete(
+        &mut self,
+        elapsed_ms: u64,
+        active_terminal: Status,
+        record_as_failures: bool,
+    ) -> &Snapshot {
         if self.is_finished() {
             return &self.snapshot;
         }
         let elapsed = elapsed_ms.max(self.snapshot.elapsed_ms);
         self.snapshot.elapsed_ms = elapsed;
-        self.snapshot.status = Status::Failed;
+        self.snapshot.status = active_terminal;
         self.running_steps.clear();
 
         let job_ids: Vec<String> = self
@@ -267,7 +304,7 @@ impl RunState {
             };
             let mut recorded_inside_job = false;
             for (step_id, row) in &mut job.steps {
-                if abort_row(row, elapsed) {
+                if terminate_row(row, elapsed, active_terminal) {
                     recorded_inside_job = true;
                     aborted_failures.push(RecordedFailure {
                         job_id: job_id.clone(),
@@ -280,7 +317,7 @@ impl RunState {
             for (case_id, case_state) in &mut job.cases {
                 let mut recorded_inside_case = false;
                 for (step_id, row) in &mut case_state.steps {
-                    if abort_row(row, elapsed) {
+                    if terminate_row(row, elapsed, active_terminal) {
                         recorded_inside_case = true;
                         recorded_inside_job = true;
                         aborted_failures.push(RecordedFailure {
@@ -291,7 +328,9 @@ impl RunState {
                         });
                     }
                 }
-                if abort_row(&mut case_state.row, elapsed) && !recorded_inside_case {
+                if terminate_row(&mut case_state.row, elapsed, active_terminal)
+                    && !recorded_inside_case
+                {
                     recorded_inside_job = true;
                     aborted_failures.push(RecordedFailure {
                         job_id: job_id.clone(),
@@ -301,7 +340,7 @@ impl RunState {
                     });
                 }
             }
-            if abort_row(&mut job.row, elapsed) && !recorded_inside_job {
+            if terminate_row(&mut job.row, elapsed, active_terminal) && !recorded_inside_job {
                 aborted_failures.push(RecordedFailure {
                     job_id,
                     case_id: None,
@@ -310,8 +349,10 @@ impl RunState {
                 });
             }
         }
-        for failure in aborted_failures {
-            self.record_failure(failure);
+        if record_as_failures {
+            for failure in aborted_failures {
+                self.record_failure(failure);
+            }
         }
         &self.snapshot
     }
@@ -630,10 +671,13 @@ impl RunState {
             .get_mut(case_id)
             .ok_or_else(|| ProtocolError::new(format!("Unknown case {case_id:?} in {job_id:?}")))?;
         if status == TerminalStatus::Passed
-            && case.steps.values().any(|row| row.status == Status::Failed)
+            && case
+                .steps
+                .values()
+                .any(|row| matches!(row.status, Status::Failed | Status::Cancelled))
         {
             return Err(ProtocolError::new(format!(
-                "Case {case_id:?} cannot pass when it has failed steps"
+                "Case {case_id:?} cannot pass when it has failed or cancelled steps"
             )));
         }
         complete_row(&mut case.row, status, at_ms, case_id)?;
@@ -682,14 +726,17 @@ impl RunState {
                 "Job {job_id:?} still has running steps or cases"
             )));
         }
-        let has_failed_child = job.steps.values().any(|row| row.status == Status::Failed)
+        let has_unsuccessful_child = job
+            .steps
+            .values()
+            .any(|row| matches!(row.status, Status::Failed | Status::Cancelled))
             || job
                 .cases
                 .values()
-                .any(|case| case.row.status == Status::Failed);
-        if status == TerminalStatus::Passed && has_failed_child {
+                .any(|case| matches!(case.row.status, Status::Failed | Status::Cancelled));
+        if status == TerminalStatus::Passed && has_unsuccessful_child {
             return Err(ProtocolError::new(format!(
-                "Job {job_id:?} cannot pass when it has failed steps or cases"
+                "Job {job_id:?} cannot pass when it has failed or cancelled steps or cases"
             )));
         }
         complete_row(&mut job.row, status, at_ms, job_id)?;
@@ -714,6 +761,49 @@ impl RunState {
         Ok(())
     }
 
+    fn add_attachment(
+        &mut self,
+        job_id: &str,
+        case_id: Option<&str>,
+        step_id: Option<&str>,
+        attachment: Attachment,
+        at_ms: u64,
+    ) -> Result<(), ProtocolError> {
+        self.ensure_clock_non_decreasing(at_ms)?;
+        validate_attachment(&attachment)?;
+        let target_exists = match case_id {
+            Some(case_id) => self.snapshot.case_row(job_id, case_id, step_id).is_some(),
+            None => self.snapshot.row(job_id, step_id).is_some(),
+        };
+        if !target_exists {
+            return Err(ProtocolError::new(format!(
+                "Cannot attach evidence to unknown target {job_id:?}"
+            )));
+        }
+        if self.snapshot.attachments().len() >= MAX_TOTAL_ATTACHMENTS {
+            return Err(ProtocolError::new(format!(
+                "Pipeline run exceeds maximum of {MAX_TOTAL_ATTACHMENTS} attachments"
+            )));
+        }
+        let existing_for_item = self
+            .snapshot
+            .attachments_for(job_id, case_id, step_id)
+            .count();
+        if existing_for_item >= MAX_ATTACHMENTS_PER_ITEM {
+            return Err(ProtocolError::new(format!(
+                "Target {job_id:?} exceeds maximum of {MAX_ATTACHMENTS_PER_ITEM} attachments"
+            )));
+        }
+        self.snapshot.attachments_mut().push(AttachmentRecord {
+            job_id: job_id.to_owned(),
+            case_id: case_id.map(str::to_owned),
+            step_id: step_id.map(str::to_owned),
+            attachment,
+        });
+        self.snapshot.elapsed_ms = at_ms;
+        Ok(())
+    }
+
     fn finish_run(&mut self, outcome: RunOutcome, elapsed_ms: u64) -> Result<(), ProtocolError> {
         self.ensure_clock_non_decreasing(elapsed_ms)?;
         if self
@@ -731,10 +821,10 @@ impl RunState {
                 .snapshot
                 .jobs()
                 .values()
-                .any(|job| job.row.status == Status::Failed)
+                .any(|job| matches!(job.row.status, Status::Failed | Status::Cancelled))
         {
             return Err(ProtocolError::new(
-                "Run cannot pass when any job has failed",
+                "Run cannot pass when any job has failed or was cancelled",
             ));
         }
         for job in self.snapshot.jobs_mut().values_mut() {
@@ -925,7 +1015,7 @@ fn complete_row(
             row.status = Status::Skipped;
             Ok(())
         }
-        TerminalStatus::Passed | TerminalStatus::Failed => {
+        TerminalStatus::Passed | TerminalStatus::Failed | TerminalStatus::Cancelled => {
             if row.status != Status::Running {
                 return Err(ProtocolError::new(format!(
                     "Cannot finish {id:?} because it is not running"
@@ -946,11 +1036,11 @@ fn complete_row(
     }
 }
 
-/// Returns true when a running row transitioned to failed.
-fn abort_row(row: &mut Row, elapsed_ms: u64) -> bool {
+/// Returns true when a running row transitioned to `active_terminal`.
+fn terminate_row(row: &mut Row, elapsed_ms: u64, active_terminal: Status) -> bool {
     match row.status {
         Status::Running => {
-            row.status = Status::Failed;
+            row.status = active_terminal;
             row.duration_ms = row.started_ms.map(|start| elapsed_ms.saturating_sub(start));
             true
         }
@@ -958,7 +1048,7 @@ fn abort_row(row: &mut Row, elapsed_ms: u64) -> bool {
             row.status = Status::Skipped;
             false
         }
-        Status::Passed | Status::Failed | Status::Skipped => false,
+        Status::Passed | Status::Failed | Status::Skipped | Status::Cancelled => false,
     }
 }
 
@@ -1634,5 +1724,53 @@ mod tests {
             })
             .unwrap();
         assert_eq!(step_state.snapshot().status, Status::Passed);
+    }
+
+    #[test]
+    fn finalize_cancelled_marks_running_as_cancelled_and_validates_in_v2() {
+        let definition =
+            crate::builder::PipelineBuilder::new("Cancel", "Graceful cancellation test")
+                .stage("Run", |stage| {
+                    stage.test_job("suite", "Suite", |job| {
+                        job.case("c1", "Active case", |_| {})
+                            .case("c2", "Pending case", |_| {});
+                    });
+                })
+                .build()
+                .unwrap();
+        let mut state = RunState::start(Event::RunStarted {
+            schema_version: SCHEMA_VERSION,
+            definition,
+            workers: Some(1),
+        })
+        .unwrap();
+        state
+            .apply(Event::JobStarted {
+                job_id: "suite".into(),
+                at_ms: 0,
+            })
+            .unwrap();
+        state
+            .apply(Event::CaseStarted {
+                job_id: "suite".into(),
+                case_id: "c1".into(),
+                title: None,
+                at_ms: 10,
+            })
+            .unwrap();
+
+        let snap = state.finalize_cancelled(250).clone();
+        assert_eq!(snap.status, Status::Cancelled);
+        assert_eq!(snap.job_status("suite"), Some(Status::Cancelled));
+        assert_eq!(
+            snap.case_row("suite", "c1", None).map(|r| r.status),
+            Some(Status::Cancelled)
+        );
+        assert_eq!(
+            snap.case_row("suite", "c2", None).map(|r| r.status),
+            Some(Status::Skipped)
+        );
+        let bytes = crate::v2::encode(&snap).unwrap();
+        assert_eq!(crate::v2::decode(&bytes).unwrap(), snap);
     }
 }

@@ -6,6 +6,8 @@ use std::{error::Error, fmt, io};
 
 use kat0_pipeline_protocol::model::FailureKind;
 
+use crate::redact::Redactor;
+
 /// Thread-safe boxed error type used across async reporter APIs.
 pub type BoxError = Box<dyn Error + Send + Sync + 'static>;
 
@@ -28,6 +30,31 @@ impl TypedFailure {
             kind,
             source: source.into(),
         }
+    }
+
+    /// Constructs a [`FailureKind::Assertion`] failure.
+    pub fn assertion(source: impl Into<BoxError>) -> Self {
+        Self::new(FailureKind::Assertion, source)
+    }
+
+    /// Constructs a [`FailureKind::Timeout`] failure.
+    pub fn timeout(source: impl Into<BoxError>) -> Self {
+        Self::new(FailureKind::Timeout, source)
+    }
+
+    /// Constructs a [`FailureKind::Startup`] failure.
+    pub fn startup(source: impl Into<BoxError>) -> Self {
+        Self::new(FailureKind::Startup, source)
+    }
+
+    /// Constructs a [`FailureKind::Execution`] failure.
+    pub fn execution(source: impl Into<BoxError>) -> Self {
+        Self::new(FailureKind::Execution, source)
+    }
+
+    /// Converts this typed failure directly into a [`BoxError`].
+    pub fn boxed(self) -> BoxError {
+        Box::new(self)
     }
 }
 
@@ -134,25 +161,60 @@ pub fn classify_error(error: &(dyn Error + 'static)) -> FailureKind {
     FailureKind::Execution
 }
 
+#[derive(Clone)]
+struct RedactedError(String);
+
+impl fmt::Debug for RedactedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl fmt::Display for RedactedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Error for RedactedError {}
+
 pub(crate) fn wrap_failure(
     job: &str,
     case: Option<&str>,
     step: Option<&str>,
     source: BoxError,
+    redactor: &Redactor,
 ) -> BoxError {
     if let Some(existing) = source.downcast_ref::<TaskFailure>()
         && existing.job == job
         && (step.is_none() && (case.is_none() || existing.case.as_deref() == case))
     {
-        return source;
+        if redactor.is_empty() {
+            return source;
+        }
+        let kind = existing.kind;
+        let sanitized = redactor.sanitize(&existing.source.to_string());
+        return TaskFailure {
+            job: existing.job.clone(),
+            case: existing.case.clone(),
+            step: existing.step.clone(),
+            kind,
+            source: Box::new(RedactedError(sanitized)),
+        }
+        .into();
     }
     let kind = classify_error(source.as_ref());
+    let sanitized_source: BoxError = if redactor.is_empty() {
+        source
+    } else {
+        Box::new(RedactedError(redactor.sanitize(&source.to_string())))
+    };
     TaskFailure {
         job: job.to_owned(),
         case: case.map(str::to_owned),
         step: step.map(str::to_owned),
         kind,
-        source,
+        source: sanitized_source,
     }
     .into()
 }
@@ -174,5 +236,22 @@ mod tests {
 
         let startup = TypedFailure::new(FailureKind::Startup, timeout_err);
         assert_eq!(classify_error(&startup), FailureKind::Startup);
+
+        assert_eq!(
+            classify_error(TypedFailure::assertion("mismatch").boxed().as_ref()),
+            FailureKind::Assertion
+        );
+        assert_eq!(
+            classify_error(TypedFailure::timeout("too slow").boxed().as_ref()),
+            FailureKind::Timeout
+        );
+        assert_eq!(
+            classify_error(TypedFailure::startup("missing bin").boxed().as_ref()),
+            FailureKind::Startup
+        );
+        assert_eq!(
+            classify_error(TypedFailure::execution("boom").boxed().as_ref()),
+            FailureKind::Execution
+        );
     }
 }

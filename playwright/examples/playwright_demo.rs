@@ -14,11 +14,7 @@ use std::{process::ExitCode, time::Duration};
 use kat0_pipeline_playwright::{
     FirefoxSession, classify_error,
     playwright_rs::{LaunchOptions, expect},
-    reporter::{
-        Reporter, RunResult,
-        execute::{combine, within},
-        protocol::builder::PipelineBuilder,
-    },
+    reporter::{Reporter, RunResult, execute::combine, protocol::builder::PipelineBuilder},
     with_page,
 };
 
@@ -64,74 +60,53 @@ async fn run_demo() -> RunResult {
     let ticks = reporter.start_ticking(Duration::from_millis(250));
 
     let session = reporter
-        .job("prepare", async {
-            reporter
-                .step("prepare", None, "launch-firefox", None, async {
-                    FirefoxSession::launch(LaunchOptions::new().headless(true), LAUNCH_TIMEOUT)
-                        .await
-                })
-                .await
+        .with_job("prepare", async |job| {
+            job.step("launch-firefox", None, async {
+                FirefoxSession::launch(LaunchOptions::new().headless(true), LAUNCH_TIMEOUT).await
+            })
+            .await
         })
         .await;
 
     let outcome = match session {
         Ok(session) => {
             let checks = reporter
-                .job("smoke", async {
-                    reporter
-                        .case("smoke", "heading", None, async {
-                            with_page(
-                                session.browser(),
-                                None,
-                                ACTION_TIMEOUT,
-                                ACTION_TIMEOUT,
-                                async |page| {
-                                    reporter
-                                        .step(
-                                            "smoke",
-                                            Some("heading"),
-                                            "set-content",
-                                            Some("Load local HTML document"),
-                                            async {
-                                                within(
-                                                    ACTION_TIMEOUT,
-                                                    page.set_content(
-                                                        "<main><h1>kat0-pipeline ready</h1></main>",
-                                                        None,
-                                                    ),
-                                                )
-                                                .await
-                                            },
-                                        )
-                                        .await?;
-                                    reporter
-                                        .step(
-                                            "smoke",
-                                            Some("heading"),
-                                            "assert-heading",
-                                            Some("Verify rendered heading"),
-                                            async {
-                                                expect(page.locator("h1"))
-                                                    .to_have_text("kat0-pipeline ready")
-                                                    .await
-                                                    .map_err(classify_error)
-                                            },
-                                        )
+                .with_job("smoke", async |job| {
+                    job.with_case("heading", None, async |case| {
+                        with_page(
+                            session.browser(),
+                            None,
+                            ACTION_TIMEOUT,
+                            ACTION_TIMEOUT,
+                            async |page| {
+                                case.step_within(
+                                    "set-content",
+                                    "Load local HTML document",
+                                    ACTION_TIMEOUT,
+                                    page.set_content(
+                                        "<main><h1>kat0-pipeline ready</h1></main>",
+                                        None,
+                                    ),
+                                )
+                                .await?;
+                                case.step("assert-heading", "Verify rendered heading", async {
+                                    expect(page.locator("h1"))
+                                        .to_have_text("kat0-pipeline ready")
                                         .await
-                                },
-                            )
-                            .await
-                        })
+                                        .map_err(classify_error)
+                                })
+                                .await
+                            },
+                        )
                         .await
+                    })
+                    .await
                 })
                 .await;
 
             let cleanup = reporter
-                .job("cleanup", async {
-                    reporter
-                        .step("cleanup", None, "close-firefox", None, async {
-                            session.close(ACTION_TIMEOUT).await
-                        })
+                .with_job("cleanup", async |job| {
+                    job.step("close-firefox", None, session.close(ACTION_TIMEOUT))
                         .await
                 })
                 .await;

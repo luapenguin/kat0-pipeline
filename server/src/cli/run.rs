@@ -4,7 +4,9 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use crate::{
     RunResult,
+    prepare::OutputTarget,
     runner::{self, RunOptions},
+    signal::{DEFAULT_SHUTDOWN_GRACE, MAX_SHUTDOWN_GRACE_MS},
     ui::{UiMode, browser::DEFAULT_GRACE_PERIOD},
 };
 
@@ -17,12 +19,17 @@ USAGE:
     kat0-pipeline run [OPTIONS] -- <COMMAND> [ARGS...]
 
 OPTIONS:
-    --ui <MODE>         UI presenter: terminal (default), browser, or both
-    --no-html           Skip standalone HTML report generation (still writes snapshot.json)
-    --no-open           Do not open a browser automatically in browser/both mode
-    --report-dir <DIR>  Root directory where run-*/ artifacts are created
-    --grace-ms <MS>     Loopback server grace period after completion (0..=60000, default 2000)
-    -h, --help          Print help information";
+    --ui <MODE>                 UI presenter: terminal (default), browser, or both
+    --no-html                   Skip standalone HTML report generation (still writes snapshot.json)
+    --no-open                   Do not open a browser automatically in browser/both mode
+    --report-dir <DIR>          Root directory where run-*/ artifacts are created
+    --output-dir <DIR>          Write index.html and snapshot.json directly into <DIR> (must be empty/new; mutually exclusive with --report-dir)
+    --junit <FILE>              Also export results as JUnit XML to <FILE> (refuses overwriting existing files)
+    --fail-fast                 Set KAT0_PIPELINE_FAIL_FAST=1 so producers stop on the first failure
+    --verbose                   Show individual step lines in terminal output
+    --grace-ms <MS>             Loopback server grace period after completion (0..=60000, default 2000)
+    --shutdown-grace-ms <MS>    Grace period after SIGINT/SIGTERM for child Cleanup (0..=120000, default 15000)
+    -h, --help                  Print help information";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ParsedRun {
@@ -35,8 +42,12 @@ pub(super) struct RunCommand {
     pub(super) ui: UiMode,
     pub(super) write_html: bool,
     pub(super) no_open: bool,
+    pub(super) fail_fast: bool,
+    pub(super) verbose: bool,
     pub(super) grace: Duration,
-    pub(super) report_root: PathBuf,
+    pub(super) shutdown_grace: Duration,
+    pub(super) output: OutputTarget,
+    pub(super) junit_path: Option<PathBuf>,
     pub(super) command: OsString,
     pub(super) args: Vec<OsString>,
 }
@@ -45,8 +56,13 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
     let mut ui = UiMode::Terminal;
     let mut write_html = true;
     let mut no_open = false;
+    let mut fail_fast = false;
+    let mut verbose = false;
     let mut grace = DEFAULT_GRACE_PERIOD;
-    let mut root = None;
+    let mut shutdown_grace = DEFAULT_SHUTDOWN_GRACE;
+    let mut root: Option<PathBuf> = None;
+    let mut flat_dir: Option<PathBuf> = None;
+    let mut junit_path: Option<PathBuf> = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -75,11 +91,33 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
                 no_open = true;
                 index += 1;
             }
+            Some("--fail-fast") => {
+                fail_fast = true;
+                index += 1;
+            }
+            Some("--verbose") => {
+                verbose = true;
+                index += 1;
+            }
             Some("--report-dir") => {
                 let value = args
                     .get(index + 1)
                     .ok_or_else(|| "Missing path for --report-dir".to_owned())?;
                 root = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--output-dir") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing path for --output-dir".to_owned())?;
+                flat_dir = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--junit") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing path for --junit".to_owned())?;
+                junit_path = Some(PathBuf::from(value));
                 index += 2;
             }
             Some("--grace-ms") => {
@@ -98,6 +136,22 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
                 grace = Duration::from_millis(ms);
                 index += 2;
             }
+            Some("--shutdown-grace-ms") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing integer value for --shutdown-grace-ms".to_owned())?;
+                let ms: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --shutdown-grace-ms value: {raw:?}"))?;
+                if ms > MAX_SHUTDOWN_GRACE_MS {
+                    return Err(format!(
+                        "--shutdown-grace-ms must be at most {MAX_SHUTDOWN_GRACE_MS} ms (got {ms})"
+                    ));
+                }
+                shutdown_grace = Duration::from_millis(ms);
+                index += 2;
+            }
             Some(other) if other.starts_with('-') => {
                 return Err(format!("Unrecognized option for `run`: {other}"));
             }
@@ -105,9 +159,20 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
         }
     }
 
+    let output = match (root, flat_dir) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "--report-dir and --output-dir are mutually exclusive; specify only one".to_owned(),
+            );
+        }
+        (None, Some(dir)) => OutputTarget::FlatDir(dir),
+        (Some(dir), None) => OutputTarget::ReportRoot(dir),
+        (None, None) => OutputTarget::ReportRoot(report_root()),
+    };
+
     let Some(command) = args.get(index).cloned() else {
         return Err(
-            "Missing command to execute. Usage: kat0-pipeline run [--ui terminal|browser|both] [--no-html] [--no-open] [--report-dir DIR] [--grace-ms MS] -- <cmd> [args...]"
+            "Missing command to execute. Usage: kat0-pipeline run [--ui terminal|browser|both] [--no-html] [--no-open] [--fail-fast] [--verbose] [--report-dir DIR | --output-dir DIR] [--grace-ms MS] [--shutdown-grace-ms MS] -- <cmd> [args...]"
                 .to_owned(),
         );
     };
@@ -116,21 +181,29 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
         ui,
         write_html,
         no_open,
+        fail_fast,
+        verbose,
         grace,
-        report_root: root.unwrap_or_else(report_root),
+        shutdown_grace,
+        output,
+        junit_path,
         command,
         args: child_args,
     }))
 }
 
 pub(super) async fn execute(parsed: RunCommand) -> RunResult {
-    let mut options = RunOptions::new(parsed.command, parsed.args, parsed.report_root);
+    let mut options = RunOptions::with_output(parsed.command, parsed.args, parsed.output);
     options.ui = parsed.ui;
     options.write_html = parsed.write_html;
+    options.fail_fast = parsed.fail_fast;
+    options.verbose = parsed.verbose;
+    options.junit_path = parsed.junit_path;
     if parsed.no_open {
         options.open_browser = false;
     }
     options.browser_grace = parsed.grace;
+    options.shutdown_grace = parsed.shutdown_grace;
     runner::execute(options).await
 }
 
@@ -167,9 +240,34 @@ mod tests {
         assert!(!parsed.write_html);
         assert!(parsed.no_open);
         assert_eq!(parsed.grace, Duration::from_millis(500));
-        assert_eq!(parsed.report_root, PathBuf::from("/tmp/out"));
+        assert_eq!(
+            parsed.output,
+            OutputTarget::ReportRoot(PathBuf::from("/tmp/out"))
+        );
         assert_eq!(parsed.command, OsString::from("cargo"));
         assert_eq!(parsed.args, os(&["run", "--", "--filter", "orgs"]));
+
+        let ParsedRun::Command(flat) = parse(&os(&[
+            "--output-dir",
+            "/tmp/flat",
+            "--fail-fast",
+            "--verbose",
+            "--shutdown-grace-ms",
+            "5000",
+            "--",
+            "echo",
+            "ok",
+        ]))
+        .unwrap() else {
+            panic!("expected flat command");
+        };
+        assert_eq!(
+            flat.output,
+            OutputTarget::FlatDir(PathBuf::from("/tmp/flat"))
+        );
+        assert!(flat.fail_fast);
+        assert!(flat.verbose);
+        assert_eq!(flat.shutdown_grace, Duration::from_millis(5000));
 
         let ParsedRun::Command(default) = parse(&os(&["--", "echo", "ok"])).unwrap() else {
             panic!("expected default command");
@@ -177,7 +275,10 @@ mod tests {
         assert_eq!(default.ui, UiMode::Terminal);
         assert!(default.write_html);
         assert!(!default.no_open);
+        assert!(!default.fail_fast);
+        assert!(!default.verbose);
         assert_eq!(default.grace, DEFAULT_GRACE_PERIOD);
+        assert_eq!(default.shutdown_grace, DEFAULT_SHUTDOWN_GRACE);
     }
 
     #[test]
@@ -186,6 +287,19 @@ mod tests {
         assert!(parse(&os(&["--ui", "terminal", "--"])).is_err());
         assert!(parse(&os(&["--grace-ms", "999999", "--", "echo"])).is_err());
         assert!(parse(&os(&["--grace-ms", "abc", "--", "echo"])).is_err());
+        assert!(parse(&os(&["--shutdown-grace-ms", "999999", "--", "echo"])).is_err());
+        assert!(parse(&os(&["--shutdown-grace-ms", "abc", "--", "echo"])).is_err());
         assert!(parse(&os(&["--unknown", "--", "echo"])).is_err());
+        assert!(
+            parse(&os(&[
+                "--report-dir",
+                "/tmp/a",
+                "--output-dir",
+                "/tmp/b",
+                "--",
+                "echo"
+            ]))
+            .is_err()
+        );
     }
 }

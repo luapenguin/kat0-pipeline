@@ -37,6 +37,7 @@ fn status_path(status: Status) -> &'static str {
         Status::Passed => "m10.5 16 3.7 3.7 7.3-7.3",
         Status::Failed => "M16 9.5v7m0 4.5v1",
         Status::Skipped => "m11 11 10 10",
+        Status::Cancelled => "m11 11 10 10m0-10-10 10",
         _ => "M16 9.5v7h5",
     }
 }

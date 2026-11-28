@@ -21,6 +21,7 @@ const BOLD: &str = "\x1b[1m";
 const CYAN: &str = "\x1b[36m";
 const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
+const YELLOW: &str = "\x1b[33m";
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
 const CLEAR_LINE: &str = "\r\x1b[K";
@@ -36,6 +37,7 @@ const DURATION_COL_WIDTH: usize = 8;
 pub struct TerminalPresenter<W: Write = io::Stdout> {
     writer: W,
     is_tty: bool,
+    verbose: bool,
     width: usize,
     next_number: usize,
     number_width: usize,
@@ -47,7 +49,7 @@ pub struct TerminalPresenter<W: Write = io::Stdout> {
 }
 
 impl TerminalPresenter<io::Stdout> {
-    pub fn stdout() -> Self {
+    pub fn stdout_with_options(verbose: bool) -> Self {
         let stdout = io::stdout();
         let is_tty = stdout.is_terminal();
         let width = if is_tty {
@@ -55,15 +57,21 @@ impl TerminalPresenter<io::Stdout> {
         } else {
             DEFAULT_TTY_WIDTH
         };
-        Self::with_width(stdout, is_tty, width)
+        Self::with_options(stdout, is_tty, width, verbose)
     }
 }
 
 impl<W: Write> TerminalPresenter<W> {
+    #[cfg(test)]
     pub fn with_width(writer: W, is_tty: bool, width: usize) -> Self {
+        Self::with_options(writer, is_tty, width, false)
+    }
+
+    pub fn with_options(writer: W, is_tty: bool, width: usize, verbose: bool) -> Self {
         Self {
             writer,
             is_tty,
+            verbose,
             width: width.max(MIN_TTY_WIDTH),
             next_number: 1,
             number_width: 2,
@@ -80,13 +88,19 @@ impl<W: Write> TerminalPresenter<W> {
         let tests = definition.test_case_count();
         let workers = state.workers();
         self.number_width = tests.max(1).to_string().len().max(2);
-        self.job_col_width = definition
+        let max_job_title = definition
             .jobs()
             .filter(|job| job.is_test)
             .map(|job| job.title.chars().count())
             .max()
-            .unwrap_or(16)
-            .clamp(12, MAX_JOB_COL_WIDTH);
+            .unwrap_or(16);
+        self.job_col_width = if self.is_tty {
+            let tty_cap = (self.width / 3).clamp(12, MAX_JOB_COL_WIDTH);
+            max_job_title.clamp(12, tty_cap)
+        } else {
+            // Never truncate job titles in non-TTY / CI logs.
+            max_job_title.max(12)
+        };
 
         self.job_stages.clear();
         for column in &definition.columns {
@@ -95,11 +109,11 @@ impl<W: Write> TerminalPresenter<W> {
             }
         }
 
-        let test_word = if tests == 1 { "test" } else { "tests" };
+        let case_word = if tests == 1 { "case" } else { "cases" };
         let worker_word = if workers == 1 { "worker" } else { "workers" };
         let _ = writeln!(
             self.writer,
-            "\nRunning {tests} {test_word} using {workers} {worker_word}"
+            "\nRunning {tests} {case_word} using {workers} {worker_word}"
         );
         let _ = self.writer.flush();
     }
@@ -128,6 +142,54 @@ impl<W: Write> TerminalPresenter<W> {
                     self.show_active(Some(number), job_title, Some(case_title));
                 }
             }
+            Event::StepStarted {
+                job_id,
+                case_id,
+                step_id,
+                ..
+            } => {
+                if let Some(step_title) = step_title(snapshot, job_id, case_id.as_deref(), step_id)
+                {
+                    if let Some(case_id) = case_id.as_deref() {
+                        if let Some((job_title, case_title)) = case_parts(snapshot, job_id, case_id)
+                        {
+                            let number = self.number_for(job_id, Some(case_id));
+                            self.ensure_stage(job_id);
+                            self.show_active_step(
+                                Some(number),
+                                job_title,
+                                Some(case_title),
+                                step_title,
+                            );
+                        }
+                    } else if let Some(job) = find_job(snapshot, job_id) {
+                        let number = (job.is_test && job.cases.is_empty())
+                            .then(|| self.number_for(job_id, None));
+                        self.ensure_stage(job_id);
+                        self.show_active_step(number, &job.title, None, step_title);
+                    }
+                }
+            }
+            Event::StepFinished {
+                job_id,
+                case_id,
+                step_id,
+                status,
+                ..
+            } if self.verbose => {
+                if let Some(step_title) = step_title(snapshot, job_id, case_id.as_deref(), step_id)
+                {
+                    let duration = match case_id.as_deref() {
+                        Some(case_id) => snapshot
+                            .case_row(job_id, case_id, Some(step_id))
+                            .and_then(|row| row.duration_ms),
+                        None => snapshot
+                            .row(job_id, Some(step_id))
+                            .and_then(|row| row.duration_ms),
+                    };
+                    self.print_step_completed(step_title, *status, duration);
+                }
+            }
             Event::CaseFinished {
                 job_id,
                 case_id,
@@ -153,9 +215,11 @@ impl<W: Write> TerminalPresenter<W> {
                 if let Some(job) = find_job(snapshot, job_id) {
                     let duration = snapshot.row(job_id, None).and_then(|row| row.duration_ms);
                     if job.is_test && job.cases.is_empty() {
-                        let number = self.number_for(job_id, None);
+                        let is_empty_skipped =
+                            job.steps.is_empty() && *status == TerminalStatus::Skipped;
+                        let number = (!is_empty_skipped).then(|| self.number_for(job_id, None));
                         self.ensure_stage(job_id);
-                        self.print_completed(Some(number), &job.title, None, *status, duration);
+                        self.print_completed(number, &job.title, None, *status, duration);
                     } else if !job.is_test {
                         self.ensure_stage(job_id);
                         self.print_completed(None, &job.title, None, *status, duration);
@@ -169,35 +233,51 @@ impl<W: Write> TerminalPresenter<W> {
     pub fn on_finish(&mut self, state: &RunState, report_path: Option<&Path>) {
         self.clear_active_if_needed();
         let snapshot = state.snapshot();
-        let (mut passed, mut failed, mut skipped) = (0usize, 0usize, 0usize);
-        for job in snapshot.definition().jobs().filter(|job| job.is_test) {
-            if job.cases.is_empty() {
-                count_status(
-                    snapshot.job_status(&job.id),
-                    &mut passed,
-                    &mut failed,
-                    &mut skipped,
-                );
+        let summary = snapshot.summary();
+        let passed = summary.cases_passed;
+        let failed = summary.cases_failed;
+        let skipped = summary.cases_skipped;
+        let jobs_skipped = summary.jobs_skipped;
+        let case_word = if passed == 1 { "case" } else { "cases" };
+        let job_word = if jobs_skipped == 1 { "job" } else { "jobs" };
+        let elapsed = format_duration(summary.duration_ms);
+        let skipped_cases_part = if skipped > 0 {
+            if self.is_tty {
+                format!(", {DIM}{skipped} skipped{RESET}")
             } else {
-                for case in &job.cases {
-                    let status = snapshot
-                        .case_row(&job.id, &case.id, None)
-                        .map(|row| row.status);
-                    count_status(status, &mut passed, &mut failed, &mut skipped);
-                }
+                format!(", {skipped} skipped")
             }
-        }
-        let elapsed = format_duration(snapshot.elapsed_ms);
+        } else {
+            String::new()
+        };
+        let skipped_jobs_part = if jobs_skipped > 0 {
+            if self.is_tty {
+                format!(" {DIM}({jobs_skipped} {job_word} skipped){RESET}")
+            } else {
+                format!(" ({jobs_skipped} {job_word} skipped)")
+            }
+        } else {
+            String::new()
+        };
+        let cancelled_part = if snapshot.status == Status::Cancelled {
+            if self.is_tty {
+                format!(" {YELLOW}[cancelled]{RESET}")
+            } else {
+                " [cancelled]".to_owned()
+            }
+        } else {
+            String::new()
+        };
         let _ = writeln!(self.writer);
         if self.is_tty {
             let _ = writeln!(
                 self.writer,
-                "  {GREEN}{passed} passed{RESET}, {RED}{failed} failed{RESET}, {DIM}{skipped} skipped{RESET} ({elapsed})"
+                "  {GREEN}{passed} {case_word} passed{RESET}, {RED}{failed} failed{RESET}{skipped_cases_part}{skipped_jobs_part}{cancelled_part} ({elapsed})"
             );
         } else {
             let _ = writeln!(
                 self.writer,
-                "  {passed} passed, {failed} failed, {skipped} skipped ({elapsed})"
+                "  {passed} {case_word} passed, {failed} failed{skipped_cases_part}{skipped_jobs_part}{cancelled_part} ({elapsed})"
             );
         }
         if let Some(path) = report_path {
@@ -253,6 +333,57 @@ impl<W: Write> TerminalPresenter<W> {
         self.active_line = true;
     }
 
+    fn show_active_step(
+        &mut self,
+        number: Option<usize>,
+        job_title: &str,
+        case_title: Option<&str>,
+        step_title: &str,
+    ) {
+        if !self.is_tty {
+            return;
+        }
+        let max_line = self.width.saturating_sub(1);
+        let prefix_len = 9 + self.number_width;
+        let meta_width = DURATION_COL_WIDTH.max("running".len());
+        let body_budget = max_line.saturating_sub(prefix_len + 2 + meta_width);
+        match (number, case_title) {
+            (Some(_), Some(case_text)) => {
+                let job_col = self.job_col_width.min(body_budget.max(1));
+                let detail_budget = body_budget.saturating_sub(job_col + 2);
+                let combined = format_with_step(case_text, step_title, detail_budget);
+                self.show_active(number, job_title, Some(&combined));
+            }
+            (Some(_), None) => {
+                self.show_active(number, job_title, Some(&format!("› {step_title}")));
+            }
+            (None, _) => {
+                let combined = format_with_step(job_title, step_title, body_budget);
+                self.show_active(None, &combined, None);
+            }
+        }
+    }
+
+    fn print_step_completed(
+        &mut self,
+        step_title: &str,
+        status: TerminalStatus,
+        duration_ms: Option<u64>,
+    ) {
+        self.clear_active_if_needed();
+        let (symbol, color) = status_symbol_and_color(status);
+        let meta = format_meta(status, duration_ms);
+        if self.is_tty {
+            let _ = writeln!(
+                self.writer,
+                "        {color}{symbol}{RESET}  {DIM}{step_title} ({meta}){RESET}"
+            );
+        } else {
+            let _ = writeln!(self.writer, "        {symbol}  {step_title} ({meta})");
+        }
+        let _ = self.writer.flush();
+    }
+
     fn print_completed(
         &mut self,
         number: Option<usize>,
@@ -262,16 +393,8 @@ impl<W: Write> TerminalPresenter<W> {
         duration_ms: Option<u64>,
     ) {
         self.clear_active_if_needed();
-        let (symbol, color) = match status {
-            TerminalStatus::Passed => ("✓", GREEN),
-            TerminalStatus::Failed => ("✘", RED),
-            TerminalStatus::Skipped | _ => ("-", DIM),
-        };
-        let meta = match (status, duration_ms) {
-            (TerminalStatus::Skipped, _) => "skipped".to_owned(),
-            (_, Some(ms)) => format_duration(ms),
-            (_, None) => "—".to_owned(),
-        };
+        let (symbol, color) = status_symbol_and_color(status);
+        let meta = format_meta(status, duration_ms);
         let line = self.format_row(RowSpec {
             symbol,
             symbol_color: color,
@@ -297,7 +420,11 @@ impl<W: Write> TerminalPresenter<W> {
         let body_budget = max_line.saturating_sub(prefix_len + 2 + meta_width);
 
         let body = if row.number.is_some() {
-            let job_col = self.job_col_width.min(body_budget.max(1));
+            let job_col = if self.is_tty {
+                self.job_col_width.min(body_budget.max(1))
+            } else {
+                self.job_col_width.max(row.job_title.chars().count())
+            };
             let job_cell = pad_or_truncate(row.job_title, job_col);
             match row.case_title {
                 Some(case_text) => {
@@ -393,6 +520,43 @@ fn detect_terminal_width() -> usize {
     DEFAULT_TTY_WIDTH
 }
 
+fn format_with_step(primary: &str, step_title: &str, budget: usize) -> String {
+    const SEP: &str = " › ";
+    let sep_len = SEP.chars().count();
+    let primary_len = primary.chars().count();
+    let step_len = step_title.chars().count();
+    if primary_len + sep_len + step_len <= budget {
+        return format!("{primary}{SEP}{step_title}");
+    }
+    if budget <= sep_len + 4 {
+        return truncate_text(step_title, budget);
+    }
+    let available = budget - sep_len;
+    let step_budget = step_len.min((available / 2).max(available.saturating_sub(primary_len)));
+    let primary_budget = available.saturating_sub(step_budget);
+    format!(
+        "{}{SEP}{}",
+        truncate_text(primary, primary_budget),
+        truncate_text(step_title, step_budget)
+    )
+}
+
+fn truncate_text(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= width {
+        text.to_owned()
+    } else if width == 1 {
+        "…".to_owned()
+    } else {
+        let mut out: String = text.chars().take(width - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn pad_or_truncate(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -414,6 +578,25 @@ fn pad_or_truncate(text: &str, width: usize) -> String {
     }
 }
 
+fn status_symbol_and_color(status: TerminalStatus) -> (&'static str, &'static str) {
+    match status {
+        TerminalStatus::Passed => ("✓", GREEN),
+        TerminalStatus::Failed => ("✘", RED),
+        TerminalStatus::Cancelled => ("⊘", YELLOW),
+        TerminalStatus::Skipped | _ => ("-", DIM),
+    }
+}
+
+fn format_meta(status: TerminalStatus, duration_ms: Option<u64>) -> String {
+    match (status, duration_ms) {
+        (TerminalStatus::Skipped, _) => "skipped".to_owned(),
+        (TerminalStatus::Cancelled, Some(ms)) => format!("cancelled ({})", format_duration(ms)),
+        (TerminalStatus::Cancelled, None) => "cancelled".to_owned(),
+        (_, Some(ms)) => format_duration(ms),
+        (_, None) => "—".to_owned(),
+    }
+}
+
 fn find_job<'a>(snapshot: &'a Snapshot, job_id: &str) -> Option<&'a Job> {
     snapshot.definition().jobs().find(|job| job.id == job_id)
 }
@@ -428,19 +611,21 @@ fn case_parts<'a>(
     Some((job.title.as_str(), case.title.as_str()))
 }
 
-fn count_status(
-    status: Option<Status>,
-    passed: &mut usize,
-    failed: &mut usize,
-    skipped: &mut usize,
-) {
-    match status {
-        Some(Status::Passed) => *passed += 1,
-        Some(Status::Failed) => *failed += 1,
-        Some(Status::Skipped | Status::Pending | Status::Running | _) | None => {
-            *skipped += 1;
-        }
-    }
+fn step_title<'a>(
+    snapshot: &'a Snapshot,
+    job_id: &str,
+    case_id: Option<&str>,
+    step_id: &str,
+) -> Option<&'a str> {
+    let job = find_job(snapshot, job_id)?;
+    let steps = match case_id {
+        Some(case_id) => &job.cases.iter().find(|case| case.id == case_id)?.steps,
+        None => &job.steps,
+    };
+    steps
+        .iter()
+        .find(|step| step.id == step_id)
+        .map(|step| step.title.as_str())
 }
 
 pub fn format_duration(ms: u64) -> String {
@@ -500,7 +685,7 @@ mod tests {
     fn plain_ci_output_is_stage_grouped_column_aligned_and_ansi_free() {
         let output = render_fixture(false, 100);
         assert!(!output.contains('\x1b'));
-        assert!(output.contains("Running 3 tests using 1 worker"));
+        assert!(output.contains("Running 3 cases using 1 worker"));
         assert!(output.contains("\n  Prepare\n"));
         assert!(output.contains("\n  Regression\n"));
         assert!(output.contains("\n  Cleanup\n"));
@@ -513,8 +698,73 @@ mod tests {
         assert!(output.contains(
             "    -   3  Errors & recovery  Controlled Menu Builder writes keep draft and ignore obsolete responses   skipped"
         ));
-        assert!(output.contains("  1 passed, 1 failed, 1 skipped (6.4s)"));
+        assert!(output.contains("  1 case passed, 1 failed, 1 skipped (6.4s)"));
         assert!(output.contains("  Report: /tmp/run-1/index.html"));
+    }
+
+    #[test]
+    fn summary_separates_empty_skipped_jobs_from_skipped_cases() {
+        let lines = [
+            r#"{"type":"run_started","schema_version":3,"workers":1,"definition":{"title":"Suite","description":"Empty aspect","columns":[{"title":"Regression","jobs":[{"id":"auth","title":"Auth","is_test":true,"dependencies":[],"steps":[],"cases":[{"id":"login","title":"Sign in","steps":[]}]},{"id":"perf","title":"Performance","is_test":true,"dependencies":[],"steps":[],"cases":[]}]}]}}"#,
+            r#"{"type":"job_started","job_id":"auth","at_ms":0}"#,
+            r#"{"type":"case_started","job_id":"auth","case_id":"login","at_ms":0}"#,
+            r#"{"type":"case_finished","job_id":"auth","case_id":"login","status":"passed","at_ms":100}"#,
+            r#"{"type":"job_finished","job_id":"auth","status":"passed","at_ms":100}"#,
+            r#"{"type":"job_finished","job_id":"perf","status":"skipped","at_ms":100}"#,
+            r#"{"type":"run_finished","status":"passed","elapsed_ms":100}"#,
+        ];
+        let mut state = RunState::start(decode_line(lines[0]).unwrap()).unwrap();
+        let mut presenter = TerminalPresenter::with_width(Vec::new(), false, 100);
+        presenter.on_start(&state);
+        for line in &lines[1..] {
+            let event = decode_line(line).unwrap();
+            state.apply(event.clone()).unwrap();
+            presenter.on_event(&event, &state);
+        }
+        presenter.on_finish(&state, None);
+        let output = String::from_utf8(presenter.into_inner()).unwrap();
+        assert!(output.contains("Running 1 case using 1 worker"));
+        assert!(output.contains("  1 case passed, 0 failed (1 job skipped) (100ms)"));
+    }
+
+    #[test]
+    fn non_tty_does_not_truncate_long_job_titles_and_verbose_shows_steps() {
+        let lines = [
+            r#"{"type":"run_started","schema_version":3,"workers":1,"definition":{"title":"Long","description":"CI log readability","columns":[{"title":"Regression","jobs":[{"id":"orgs","title":"Organizations filters and pagination workflows","is_test":true,"dependencies":[],"steps":[],"cases":[{"id":"filter","title":"Filters by name and preserves sort order","steps":[]}]}]}]}}"#,
+            r#"{"type":"job_started","job_id":"orgs","at_ms":0}"#,
+            r#"{"type":"case_started","job_id":"orgs","case_id":"filter","at_ms":0}"#,
+            r#"{"type":"step_started","job_id":"orgs","case_id":"filter","step_id":"apply","title":"Apply search filter","at_ms":5}"#,
+            r#"{"type":"step_finished","job_id":"orgs","case_id":"filter","step_id":"apply","status":"passed","at_ms":85}"#,
+            r#"{"type":"case_finished","job_id":"orgs","case_id":"filter","status":"passed","at_ms":100}"#,
+            r#"{"type":"job_finished","job_id":"orgs","status":"passed","at_ms":100}"#,
+            r#"{"type":"run_finished","status":"passed","elapsed_ms":100}"#,
+        ];
+        let mut state = RunState::start(decode_line(lines[0]).unwrap()).unwrap();
+        let mut presenter = TerminalPresenter::with_options(Vec::new(), false, 80, true);
+        presenter.on_start(&state);
+        for line in &lines[1..] {
+            let event = decode_line(line).unwrap();
+            state.apply(event.clone()).unwrap();
+            presenter.on_event(&event, &state);
+        }
+        presenter.on_finish(&state, None);
+        let output = String::from_utf8(presenter.into_inner()).unwrap();
+        assert!(output.contains("Organizations filters and pagination workflows"));
+        assert!(output.contains("Filters by name and preserves sort order"));
+        assert!(output.contains("Apply search filter (80ms)"));
+
+        // TTY mode shows active step inline without exceeding terminal width.
+        let mut tty_state = RunState::start(decode_line(lines[0]).unwrap()).unwrap();
+        let mut tty = TerminalPresenter::with_options(Vec::new(), true, 90, false);
+        tty.on_start(&tty_state);
+        for line in &lines[1..] {
+            let event = decode_line(line).unwrap();
+            tty_state.apply(event.clone()).unwrap();
+            tty.on_event(&event, &tty_state);
+        }
+        tty.on_finish(&tty_state, None);
+        let tty_out = String::from_utf8(tty.into_inner()).unwrap();
+        assert!(tty_out.contains("› Apply"));
     }
 
     #[test]

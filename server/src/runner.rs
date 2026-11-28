@@ -4,6 +4,7 @@ use std::{
     ffi::OsString,
     io::{self, Write as _},
     path::{Path, PathBuf},
+    pin::Pin,
     process::{ExitStatus, Stdio},
     sync::Arc,
     time::{Duration, Instant},
@@ -14,13 +15,15 @@ use kat0_pipeline_protocol::{
     v2,
     v3::{RecordedFailure, RunState},
 };
-use tokio::{process::Command, sync::mpsc};
+use tokio::{process::Command, sync::mpsc, time::Sleep};
 
 use crate::{
     RunResult,
     bundle::Bundle,
     ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
-    prepare::reserve_report,
+    junit,
+    prepare::{OutputTarget, prepare_output, validate_flat_output_dir},
+    signal::{self, DEFAULT_SHUTDOWN_GRACE},
     ui::{
         UiMode,
         browser::{BrowserSession, DEFAULT_GRACE_PERIOD},
@@ -29,36 +32,55 @@ use crate::{
     validate::{self, Failure, FailureKind, FailureSite},
 };
 
+/// Environment variable set when `kat0-pipeline run --fail-fast` is passed.
+pub const FAIL_FAST_ENV: &str = "KAT0_PIPELINE_FAIL_FAST";
+
 pub struct RunOptions {
     pub command: OsString,
     pub args: Vec<OsString>,
     pub ui: UiMode,
     pub write_html: bool,
-    pub report_root: PathBuf,
+    pub fail_fast: bool,
+    pub verbose: bool,
+    pub output: OutputTarget,
+    pub junit_path: Option<PathBuf>,
     pub open_browser: bool,
     pub browser_grace: Duration,
+    pub shutdown_grace: Duration,
     pub bundle: Option<Arc<Bundle>>,
 }
 
 impl RunOptions {
-    pub fn new(command: OsString, args: Vec<OsString>, report_root: PathBuf) -> Self {
+    pub fn with_output(command: OsString, args: Vec<OsString>, output: OutputTarget) -> Self {
         let open_browser = std::env::var_os("PIPELINE_NO_OPEN").as_deref() != Some("1".as_ref());
         Self {
             command,
             args,
             ui: UiMode::Terminal,
             write_html: true,
-            report_root,
+            fail_fast: false,
+            verbose: false,
+            output,
+            junit_path: None,
             open_browser,
             browser_grace: DEFAULT_GRACE_PERIOD,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             bundle: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn new(command: OsString, args: Vec<OsString>, report_root: PathBuf) -> Self {
+        Self::with_output(command, args, OutputTarget::ReportRoot(report_root))
     }
 }
 
 /// Orchestrates an external test command connected over a private local IPC endpoint,
 /// streaming NDJSON v3 events into the selected UI presenter(s) and publishing final artifacts.
 pub async fn execute(options: RunOptions) -> RunResult {
+    if let OutputTarget::FlatDir(dir) = &options.output {
+        validate_flat_output_dir(dir).await?;
+    }
     let mut bundle = match options.bundle {
         Some(prebuilt) => Some(prebuilt),
         None if options.ui.uses_browser() => Some(Arc::new(Bundle::embedded()?)),
@@ -68,41 +90,71 @@ pub async fn execute(options: RunOptions) -> RunResult {
     let (socket, mut rx) = EventSocket::bind()?;
     let started_at = Instant::now();
 
-    let mut child = Command::new(&options.command)
+    let mut command = Command::new(&options.command);
+    command
         .args(&options.args)
         .env(EVENTS_SOCK_ENV, socket.path())
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| {
-            format!(
-                "Failed to start {}: {error}",
-                Path::new(&options.command).display()
-            )
-        })?;
+        .kill_on_drop(true);
+    if options.fail_fast {
+        command.env(FAIL_FAST_ENV, "1");
+    }
+    signal::configure_child_command(&mut command);
+
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "Failed to start {}: {error}",
+            Path::new(&options.command).display()
+        )
+    })?;
 
     let mut session = RunSession {
         state: None,
-        terminal: options.ui.uses_terminal().then(TerminalPresenter::stdout),
+        terminal: options
+            .ui
+            .uses_terminal()
+            .then(|| TerminalPresenter::stdout_with_options(options.verbose)),
         browser: None,
         bundle: bundle.as_ref().map(Arc::clone),
         uses_browser: options.ui.uses_browser(),
         open_browser: options.open_browser,
     };
     let mut interrupted = false;
+    let mut shutdown_deadline: Option<Pin<Box<Sleep>>> = None;
 
     let child_status: Option<ExitStatus> = loop {
         tokio::select! {
             biased;
-            ctrl_c = tokio::signal::ctrl_c() => {
-                if ctrl_c.is_ok() {
+            () = signal::next_shutdown_signal() => {
+                if !interrupted {
                     interrupted = true;
-                    let _ = child.kill().await;
-                    let status = child.wait().await.ok();
-                    break status;
+                    if !options.shutdown_grace.is_zero() && signal::send_graceful_terminate(&child) {
+                        eprintln!(
+                            "[kat0-pipeline] Cancellation requested; waiting up to {}ms for child cleanup (send signal again to force kill).",
+                            options.shutdown_grace.as_millis()
+                        );
+                        shutdown_deadline = Some(Box::pin(tokio::time::sleep(options.shutdown_grace)));
+                        continue;
+                    }
                 }
+                signal::force_kill_tree(&mut child).await;
+                let status = child.wait().await.ok();
+                break status;
+            }
+            () = async {
+                if let Some(deadline) = shutdown_deadline.as_mut() {
+                    deadline.await;
+                }
+            }, if shutdown_deadline.is_some() => {
+                eprintln!(
+                    "[kat0-pipeline] Child did not finish cleanup within {}ms; terminating process tree.",
+                    options.shutdown_grace.as_millis()
+                );
+                signal::force_kill_tree(&mut child).await;
+                let status = child.wait().await.ok();
+                break status;
             }
             message = rx.recv() => {
                 if let Some(message) = message {
@@ -140,7 +192,11 @@ pub async fn execute(options: RunOptions) -> RunResult {
 
     let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     if !state.is_finished() {
-        let terminal_snapshot = Arc::new(state.finalize_aborted(elapsed_ms).clone());
+        let terminal_snapshot = if interrupted {
+            Arc::new(state.finalize_cancelled(elapsed_ms).clone())
+        } else {
+            Arc::new(state.finalize_aborted(elapsed_ms).clone())
+        };
         if let Some(browser) = &browser {
             browser.publish(terminal_snapshot);
         }
@@ -148,7 +204,7 @@ pub async fn execute(options: RunOptions) -> RunResult {
 
     let mut failures = collect_failures(&state, child_status, interrupted);
 
-    let html_target = match reserve_report(&options.report_root).await {
+    let html_target = match prepare_output(&options.output).await {
         Ok(path) => path,
         Err(error) => {
             if let Some(terminal) = &mut terminal {
@@ -178,6 +234,16 @@ pub async fn execute(options: RunOptions) -> RunResult {
             site: FailureSite::Report(snapshot_path.clone()),
             cause: error,
         });
+    }
+    if let Some(junit_path) = &options.junit_path {
+        let xml = junit::render(state.snapshot(), state.failures());
+        if let Err(error) = junit::write_atomic(junit_path, &xml).await {
+            failures.push(Failure {
+                kind: FailureKind::ReportWrite,
+                site: FailureSite::Report(junit_path.clone()),
+                cause: error,
+            });
+        }
     }
 
     let mut published_html: Option<PathBuf> = None;
@@ -303,11 +369,11 @@ fn collect_failures(
 ) -> Vec<Failure> {
     let mut failures: Vec<Failure> = state.failures().iter().map(map_recorded_failure).collect();
 
-    if interrupted {
+    if interrupted || state.snapshot().status == Status::Cancelled {
         failures.push(Failure {
             kind: FailureKind::Execution,
             site: FailureSite::Run,
-            cause: "Execution interrupted by user signal".into(),
+            cause: "Execution cancelled".into(),
         });
     } else if state.snapshot().status == Status::Failed && failures.is_empty() {
         failures.push(Failure {
@@ -557,5 +623,107 @@ mod tests {
             .expect("must close browser promptly on reserve failure");
         assert!(result.is_err());
         assert_eq!(fs::read(&blocked_root).await.unwrap(), b"existing file");
+    }
+
+    #[tokio::test]
+    async fn flat_output_dir_writes_directly_without_nesting_and_refuses_non_empty_dir() {
+        let scratch = tempfile::tempdir().unwrap();
+        let flat = scratch.path().join("flat-report");
+        let lines = [
+            r#"{"type":"run_started","schema_version":3,"workers":1,"definition":{"title":"Flat","description":"Direct output","columns":[{"title":"Verify","jobs":[{"id":"job-1","title":"Check","is_test":true,"dependencies":[],"steps":[]}]}]}}"#,
+            r#"{"type":"job_started","job_id":"job-1","at_ms":0}"#,
+            r#"{"type":"job_finished","job_id":"job-1","status":"passed","at_ms":15}"#,
+            r#"{"type":"run_finished","status":"passed","elapsed_ms":15}"#,
+        ];
+        let script = python_sender_script(&lines, 0, false);
+        let mut options = RunOptions::with_output(
+            PYTHON_BIN.into(),
+            vec!["-c".into(), script.clone().into()],
+            OutputTarget::FlatDir(flat.clone()),
+        );
+        options.ui = UiMode::Terminal;
+        options.write_html = true;
+        options.open_browser = false;
+        options.bundle = Some(Arc::new(Bundle::for_test()));
+
+        execute(options).await.unwrap();
+        assert!(flat.join("index.html").is_file());
+        assert!(flat.join("snapshot.json").is_file());
+        let snap = decode(&fs::read(flat.join("snapshot.json")).await.unwrap()).unwrap();
+        assert_eq!(snap.status, Status::Passed);
+
+        // Re-running into the now non-empty flat directory must fail before overwriting.
+        let mut rerun = RunOptions::with_output(
+            PYTHON_BIN.into(),
+            vec!["-c".into(), script.into()],
+            OutputTarget::FlatDir(flat.clone()),
+        );
+        rerun.bundle = Some(Arc::new(Bundle::for_test()));
+        assert!(execute(rerun).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fail_fast_sets_env_var_for_child_process() {
+        let scratch = tempfile::tempdir().unwrap();
+        let lines = [
+            r#"{"type":"run_started","schema_version":3,"workers":1,"definition":{"title":"FF","description":"Fail fast","columns":[{"title":"Verify","jobs":[{"id":"j1","title":"J1","is_test":true,"dependencies":[],"steps":[]}]}]}}"#,
+            r#"{"type":"job_started","job_id":"j1","at_ms":0}"#,
+            r#"{"type":"job_finished","job_id":"j1","status":"passed","at_ms":5}"#,
+            r#"{"type":"run_finished","status":"passed","elapsed_ms":5}"#,
+        ];
+        let script = format!(
+            "import os\nassert os.environ.get('{FAIL_FAST_ENV}') == '1', 'missing fail-fast env'\n{}",
+            python_sender_script(&lines, 0, false)
+        );
+        let mut options = RunOptions::new(
+            PYTHON_BIN.into(),
+            vec!["-c".into(), script.into()],
+            scratch.path().to_owned(),
+        );
+        options.write_html = false;
+        options.fail_fast = true;
+        execute(options).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graceful_terminate_delivers_sigterm_and_allows_child_cleanup() {
+        let scratch = tempfile::tempdir().unwrap();
+        let ready = scratch.path().join("ready");
+        let cleaned = scratch.path().join("cleaned");
+        let script = format!(
+            "import signal, sys, time\n\
+             done = False\n\
+             def on_term(_signum, _frame):\n    \
+                 global done\n    \
+                 with open({cleaned:?}, 'w') as fh:\n        \
+                     fh.write('cleanup-ran')\n    \
+                 done = True\n\
+             signal.signal(signal.SIGTERM, on_term)\n\
+             with open({ready:?}, 'w') as fh:\n    \
+                 fh.write('ready')\n\
+             while not done:\n    \
+                 time.sleep(0.02)\n\
+             sys.exit(0)\n",
+            cleaned = cleaned.to_str().unwrap(),
+            ready = ready.to_str().unwrap(),
+        );
+        let mut command = Command::new(PYTHON_BIN);
+        command.args(["-c", &script]);
+        signal::configure_child_command(&mut command);
+        let mut child = command.spawn().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "child never became ready");
+        assert!(signal::send_graceful_terminate(&child));
+        let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .expect("child must exit cleanly after SIGTERM")
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&cleaned).await.unwrap(), "cleanup-ran");
     }
 }

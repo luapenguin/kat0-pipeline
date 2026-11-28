@@ -173,48 +173,104 @@ fn job_details(snapshot: ReadSignal<Snapshot>, job_id: String) -> impl IntoView 
             job_id.with_value(|id| {
                 lookup_job(run.definition(), location, id).map(|job| {
                     let case_steps: usize = job.cases.iter().map(|case| case.steps.len()).sum();
-                    (job.steps.len(), job.cases.len(), case_steps)
+                    let attachments = run
+                        .attachments()
+                        .iter()
+                        .filter(|record| record.job_id == *id)
+                        .count();
+                    (job.steps.len(), job.cases.len(), case_steps, attachments)
                 })
             })
         })
     });
     move || {
         structure.track();
-        let job = snapshot.with_untracked(|run| {
-            job_id.with_value(|id| lookup_job(run.definition(), location, id).cloned())
+        let (job, job_attachments) = snapshot.with_untracked(|run| {
+            job_id.with_value(|id| {
+                let job = lookup_job(run.definition(), location, id).cloned()?;
+                let attachments: Vec<_> = run
+                    .attachments()
+                    .iter()
+                    .filter(|record| record.job_id == *id)
+                    .cloned()
+                    .collect();
+                Some((job, attachments))
+            })
         })?;
         let has_steps = !job.steps.is_empty();
         let has_cases = !job.cases.is_empty();
         let has_entries = has_steps || has_cases;
+        let direct_attachments: Vec<_> = job_attachments
+            .iter()
+            .filter(|record| record.case_id.is_none() && record.step_id.is_none())
+            .map(|record| record.attachment.clone())
+            .collect();
         Some(view! {
             <div class="row">
                 <h2 class="detail-title">{job.title}</h2>
                 <span class="metrics"><Metrics snapshot job_id/></span>
             </div>
+            {render_attachments(direct_attachments)}
             <ol class="steps" role="list" hidden=!has_steps>
-                {job.steps.into_iter().map(|step| view! {
-                    <li><div class="row">
-                        <span class="step-title">{step.title}</span>
-                        <span class="metrics"><Metrics snapshot job_id step=step.id/></span>
-                    </div></li>
+                {job.steps.into_iter().map(|step| {
+                    let step_attachments: Vec<_> = job_attachments
+                        .iter()
+                        .filter(|record| {
+                            record.case_id.is_none()
+                                && record.step_id.as_deref() == Some(step.id.as_str())
+                        })
+                        .map(|record| record.attachment.clone())
+                        .collect();
+                    view! {
+                        <li>
+                            <div class="row">
+                                <span class="step-title">{step.title}</span>
+                                <span class="metrics"><Metrics snapshot job_id step=step.id/></span>
+                            </div>
+                            {render_attachments(step_attachments)}
+                        </li>
+                    }
                 }).collect_view()}
             </ol>
             <ol class="cases" role="list" hidden=!has_cases>
                 {job.cases.into_iter().map(|case| {
                     let case_id = case.id;
                     let has_case_steps = !case.steps.is_empty();
+                    let case_attachments: Vec<_> = job_attachments
+                        .iter()
+                        .filter(|record| {
+                            record.case_id.as_deref() == Some(case_id.as_str())
+                                && record.step_id.is_none()
+                        })
+                        .map(|record| record.attachment.clone())
+                        .collect();
                     view! {
                         <li class="case">
                             <div class="row">
                                 <span class="case-title">{case.title}</span>
                                 <span class="metrics"><Metrics snapshot job_id case=case_id.clone()/></span>
                             </div>
+                            {render_attachments(case_attachments)}
                             <ol class="steps" role="list" hidden=!has_case_steps>
-                                {case.steps.into_iter().map(|step| view! {
-                                    <li><div class="row">
-                                        <span class="step-title">{step.title}</span>
-                                        <span class="metrics"><Metrics snapshot job_id case=case_id.clone() step=step.id/></span>
-                                    </div></li>
+                                {case.steps.into_iter().map(|step| {
+                                    let step_attachments: Vec<_> = job_attachments
+                                        .iter()
+                                        .filter(|record| {
+                                            record.case_id.as_deref() == Some(case_id.as_str())
+                                                && record.step_id.as_deref()
+                                                    == Some(step.id.as_str())
+                                        })
+                                        .map(|record| record.attachment.clone())
+                                        .collect();
+                                    view! {
+                                        <li>
+                                            <div class="row">
+                                                <span class="step-title">{step.title}</span>
+                                                <span class="metrics"><Metrics snapshot job_id case=case_id.clone() step=step.id/></span>
+                                            </div>
+                                            {render_attachments(step_attachments)}
+                                        </li>
+                                    }
                                 }).collect_view()}
                             </ol>
                         </li>
@@ -224,6 +280,24 @@ fn job_details(snapshot: ReadSignal<Snapshot>, job_id: String) -> impl IntoView 
             <p class="empty-steps" hidden=has_entries>"No steps recorded."</p>
         })
     }
+}
+
+fn render_attachments(
+    attachments: Vec<kat0_pipeline_protocol::model::Attachment>,
+) -> impl IntoView {
+    (!attachments.is_empty()).then(move || {
+        view! {
+            <ul class="attachments" role="list">
+                {attachments.into_iter().map(|item| view! {
+                    <li class="attachment">
+                        <span class="attachment-label">{item.label}</span>
+                        <code class="attachment-path">{item.path}</code>
+                        <span class="attachment-mime">{item.mime_type}</span>
+                    </li>
+                }).collect_view()}
+            </ul>
+        }
+    })
 }
 
 fn find_job_location(definition: &Definition, job_id: &str) -> Option<(usize, usize)> {

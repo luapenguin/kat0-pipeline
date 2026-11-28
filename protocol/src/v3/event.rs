@@ -23,6 +23,8 @@ pub enum TerminalStatus {
     Failed,
     /// Item was skipped.
     Skipped,
+    /// Item was cancelled before completing.
+    Cancelled,
 }
 
 impl From<TerminalStatus> for Status {
@@ -31,6 +33,7 @@ impl From<TerminalStatus> for Status {
             TerminalStatus::Passed => Self::Passed,
             TerminalStatus::Failed => Self::Failed,
             TerminalStatus::Skipped => Self::Skipped,
+            TerminalStatus::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -44,6 +47,8 @@ pub enum RunOutcome {
     Passed,
     /// At least one item failed or the run ended unsuccessfully.
     Failed,
+    /// The run was cancelled before completing all work.
+    Cancelled,
 }
 
 impl From<RunOutcome> for Status {
@@ -51,6 +56,7 @@ impl From<RunOutcome> for Status {
         match outcome {
             RunOutcome::Passed => Self::Passed,
             RunOutcome::Failed => Self::Failed,
+            RunOutcome::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -148,6 +154,25 @@ pub enum Event {
     Tick {
         /// Monotonic elapsed time in milliseconds.
         elapsed_ms: u64,
+    },
+    /// Attaches validated relative evidence metadata (such as a screenshot or diff) to a job, case, or step.
+    AttachmentAdded {
+        /// Parent job identifier.
+        job_id: String,
+        /// Optional parent case identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        case_id: Option<String>,
+        /// Optional step identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_id: Option<String>,
+        /// Display label shown in the report UI.
+        label: String,
+        /// Allowlisted MIME type.
+        mime_type: String,
+        /// Safe relative POSIX path.
+        path: String,
+        /// Monotonic timestamp in milliseconds since run start.
+        at_ms: u64,
     },
     /// Finalizes the entire run. No further events are accepted afterwards.
     RunFinished {

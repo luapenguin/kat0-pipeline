@@ -9,7 +9,10 @@ use std::{
     env,
     future::Future,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -27,10 +30,15 @@ use tokio::{
     time::{self, MissedTickBehavior, timeout},
 };
 
-use crate::error::{BoxError, RunResult, classify_error, wrap_failure};
+use crate::{
+    error::{BoxError, RunResult, classify_error, wrap_failure},
+    redact::{Redactor, RedactorFn},
+};
 
 /// Environment variable set by the pipeline orchestrator pointing to the NDJSON v3 IPC endpoint.
 pub const EVENTS_SOCK_ENV: &str = "KAT0_PIPELINE_EVENTS_SOCK";
+/// Environment variable set by `kat0-pipeline run --fail-fast` to request stopping on first failure.
+pub const FAIL_FAST_ENV: &str = "KAT0_PIPELINE_FAIL_FAST";
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WIRE_CHANNEL_CAPACITY: usize = 1_024;
@@ -99,7 +107,119 @@ impl ReporterInner {
 
 struct ReporterShared {
     orchestrated: bool,
+    fail_fast: bool,
+    has_failed: AtomicBool,
+    redactor: Redactor,
     inner: Mutex<ReporterInner>,
+}
+
+/// Fluent builder for configuring a [`Reporter`] with secret redaction, fail-fast policy,
+/// and optional explicit IPC endpoint.
+pub struct ReporterBuilder {
+    definition: Definition,
+    workers: u16,
+    socket_path: Option<PathBuf>,
+    use_env_socket: bool,
+    secrets: Vec<String>,
+    transforms: Vec<RedactorFn>,
+    fail_fast: Option<bool>,
+}
+
+impl ReporterBuilder {
+    /// Overrides the IPC socket path instead of reading [`EVENTS_SOCK_ENV`].
+    pub fn socket_path(mut self, path: Option<&Path>) -> Self {
+        self.socket_path = path.map(Path::to_path_buf);
+        self.use_env_socket = false;
+        self
+    }
+
+    /// Registers a literal secret string to be masked as `[REDACTED]` before errors or titles
+    /// leave the reporter.
+    pub fn redact_secret(mut self, secret: impl Into<String>) -> Self {
+        let secret = secret.into();
+        if !secret.is_empty() {
+            self.secrets.push(secret);
+        }
+        self
+    }
+
+    /// Registers multiple literal secrets to be masked as `[REDACTED]`.
+    pub fn redact_secrets<I, S>(mut self, secrets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for secret in secrets {
+            self = self.redact_secret(secret);
+        }
+        self
+    }
+
+    /// Registers a custom redaction transformation applied to error messages and dynamic titles.
+    pub fn with_redactor(
+        mut self,
+        redactor: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.transforms.push(Arc::new(redactor));
+        self
+    }
+
+    /// Explicitly sets whether [`Reporter::fail_fast`] is enabled (overrides [`FAIL_FAST_ENV`]).
+    pub fn fail_fast(mut self, enabled: bool) -> Self {
+        self.fail_fast = Some(enabled);
+        self
+    }
+
+    /// Starts the configured [`Reporter`].
+    pub async fn start(self) -> RunResult<Reporter> {
+        let redactor = Redactor::new(self.secrets, self.transforms);
+        let mut definition = self.definition;
+        sanitize_definition(&mut definition, &redactor);
+
+        let socket_path = if self.use_env_socket {
+            env::var_os(EVENTS_SOCK_ENV).map(PathBuf::from)
+        } else {
+            self.socket_path
+        };
+        let fail_fast = self.fail_fast.unwrap_or_else(env_fail_fast);
+        Reporter::start_configured(
+            definition,
+            self.workers,
+            socket_path.as_deref(),
+            redactor,
+            fail_fast,
+        )
+        .await
+    }
+}
+
+fn env_fail_fast() -> bool {
+    env::var(FAIL_FAST_ENV)
+        .ok()
+        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn sanitize_definition(definition: &mut Definition, redactor: &Redactor) {
+    if redactor.is_empty() {
+        return;
+    }
+    definition.title = redactor.sanitize(&definition.title);
+    definition.description = redactor.sanitize(&definition.description);
+    for column in &mut definition.columns {
+        column.title = redactor.sanitize(&column.title);
+        for job in &mut column.jobs {
+            job.title = redactor.sanitize(&job.title);
+            for step in &mut job.steps {
+                step.title = redactor.sanitize(&step.title);
+            }
+            for case in &mut job.cases {
+                case.title = redactor.sanitize(&case.title);
+                for step in &mut case.steps {
+                    step.title = redactor.sanitize(&step.title);
+                }
+            }
+        }
+    }
 }
 
 /// Clonable, thread-safe NDJSON v3 event emitter backed by [`RunState`].
@@ -182,6 +302,7 @@ impl Drop for ScopeGuard<'_> {
         let Some(scope) = self.scope.take() else {
             return;
         };
+        self.reporter.mark_failed();
         let mut inner = self.reporter.lock_inner();
         if inner.state.is_finished() {
             return;
@@ -218,10 +339,22 @@ impl Drop for ScopeGuard<'_> {
 }
 
 impl Reporter {
+    /// Creates a [`ReporterBuilder`] to configure secret redaction, fail-fast, or socket path.
+    pub fn builder(definition: Definition, workers: u16) -> ReporterBuilder {
+        ReporterBuilder {
+            definition,
+            workers,
+            socket_path: None,
+            use_env_socket: true,
+            secrets: Vec::new(),
+            transforms: Vec::new(),
+            fail_fast: None,
+        }
+    }
+
     /// Starts a new run and connects to [`EVENTS_SOCK_ENV`] when set.
     pub async fn start(definition: Definition, workers: u16) -> RunResult<Self> {
-        let sock = env::var_os(EVENTS_SOCK_ENV).map(PathBuf::from);
-        Self::start_with_socket(definition, workers, sock.as_deref()).await
+        Self::builder(definition, workers).start().await
     }
 
     /// Starts a new run using an explicit optional local IPC endpoint path.
@@ -229,6 +362,19 @@ impl Reporter {
         definition: Definition,
         workers: u16,
         socket_path: Option<&Path>,
+    ) -> RunResult<Self> {
+        Self::builder(definition, workers)
+            .socket_path(socket_path)
+            .start()
+            .await
+    }
+
+    async fn start_configured(
+        definition: Definition,
+        workers: u16,
+        socket_path: Option<&Path>,
+        redactor: Redactor,
+        fail_fast: bool,
     ) -> RunResult<Self> {
         let start_event = Event::RunStarted {
             schema_version: SCHEMA_VERSION,
@@ -247,8 +393,9 @@ impl Reporter {
                 }
                 Err(error) => {
                     eprintln!(
-                        "[pipeline-reporter] Failed to connect to {}: {error}; continuing standalone.",
-                        path.display()
+                        "[pipeline-reporter] Failed to connect to {}: {}; continuing standalone.",
+                        path.display(),
+                        redactor.sanitize(&error.to_string())
                     );
                     warned_ipc = true;
                     (None, None)
@@ -269,6 +416,9 @@ impl Reporter {
         Ok(Self {
             shared: Arc::new(ReporterShared {
                 orchestrated,
+                fail_fast,
+                has_failed: AtomicBool::new(false),
+                redactor,
                 inner: Mutex::new(inner),
             }),
         })
@@ -281,9 +431,33 @@ impl Reporter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn mark_failed(&self) {
+        self.shared.has_failed.store(true, Ordering::Release);
+    }
+
     /// Returns `true` when this reporter connected to a parent pipeline IPC endpoint.
     pub fn is_orchestrated(&self) -> bool {
         self.shared.orchestrated
+    }
+
+    /// Returns `true` when fail-fast mode is enabled (via [`ReporterBuilder::fail_fast`] or [`FAIL_FAST_ENV`]).
+    pub fn fail_fast(&self) -> bool {
+        self.shared.fail_fast
+    }
+
+    /// Returns `true` once any job, case, or step has failed during this run.
+    pub fn has_failed(&self) -> bool {
+        self.shared.has_failed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when fail-fast mode is enabled and a failure has already been recorded.
+    pub fn should_stop(&self) -> bool {
+        self.fail_fast() && self.has_failed()
+    }
+
+    /// Applies the configured secret redactor to `text`.
+    pub fn redact(&self, text: &str) -> String {
+        self.shared.redactor.sanitize(text)
     }
 
     /// Returns a cloned point-in-time [`Snapshot`] of the current run state.
@@ -357,6 +531,7 @@ impl Reporter {
         let status = if outcome.is_ok() {
             TerminalStatus::Passed
         } else {
+            self.mark_failed();
             TerminalStatus::Failed
         };
         {
@@ -368,7 +543,7 @@ impl Reporter {
                 at_ms,
             })?;
         }
-        outcome.map_err(|source| wrap_failure(job_id, None, None, source))
+        outcome.map_err(|source| wrap_failure(job_id, None, None, source, &self.shared.redactor))
     }
 
     /// Executes `action` within a cancellation-safe `case_started` / `case_finished` envelope.
@@ -379,13 +554,14 @@ impl Reporter {
         title: Option<&str>,
         action: impl Future<Output = Result<T, E>>,
     ) -> RunResult<T> {
+        let sanitized_title = title.map(|raw| self.redact(raw));
         {
             let mut inner = self.lock_inner();
             let at_ms = inner.now_ms();
             inner.emit(Event::CaseStarted {
                 job_id: job_id.to_owned(),
                 case_id: case_id.to_owned(),
-                title: title.map(str::to_owned),
+                title: sanitized_title,
                 at_ms,
             })?;
         }
@@ -394,7 +570,10 @@ impl Reporter {
         guard.disarm();
         let (status, kind) = match &outcome {
             Ok(_) => (TerminalStatus::Passed, None),
-            Err(error) => (TerminalStatus::Failed, Some(classify_error(error.as_ref()))),
+            Err(error) => {
+                self.mark_failed();
+                (TerminalStatus::Failed, Some(classify_error(error.as_ref())))
+            }
         };
         {
             let mut inner = self.lock_inner();
@@ -407,7 +586,9 @@ impl Reporter {
                 kind,
             })?;
         }
-        outcome.map_err(|source| wrap_failure(job_id, Some(case_id), None, source))
+        outcome.map_err(|source| {
+            wrap_failure(job_id, Some(case_id), None, source, &self.shared.redactor)
+        })
     }
 
     /// Executes `action` within a cancellation-safe `step_started` / `step_finished` envelope.
@@ -419,6 +600,7 @@ impl Reporter {
         title: Option<&str>,
         action: impl Future<Output = Result<T, E>>,
     ) -> RunResult<T> {
+        let sanitized_title = title.map(|raw| self.redact(raw));
         {
             let mut inner = self.lock_inner();
             let at_ms = inner.now_ms();
@@ -426,7 +608,7 @@ impl Reporter {
                 job_id: job_id.to_owned(),
                 case_id: case_id.map(str::to_owned),
                 step_id: step_id.to_owned(),
-                title: title.map(str::to_owned),
+                title: sanitized_title,
                 at_ms,
             })?;
         }
@@ -442,7 +624,10 @@ impl Reporter {
         guard.disarm();
         let (status, kind) = match &outcome {
             Ok(_) => (TerminalStatus::Passed, None),
-            Err(error) => (TerminalStatus::Failed, Some(classify_error(error.as_ref()))),
+            Err(error) => {
+                self.mark_failed();
+                (TerminalStatus::Failed, Some(classify_error(error.as_ref())))
+            }
         };
         {
             let mut inner = self.lock_inner();
@@ -456,7 +641,15 @@ impl Reporter {
                 kind,
             })?;
         }
-        outcome.map_err(|source| wrap_failure(job_id, case_id, Some(step_id), source))
+        outcome.map_err(|source| {
+            wrap_failure(
+                job_id,
+                case_id,
+                Some(step_id),
+                source,
+                &self.shared.redactor,
+            )
+        })
     }
 
     /// Marks `job_id` as skipped.
@@ -483,17 +676,51 @@ impl Reporter {
         })
     }
 
+    /// Attaches validated relative evidence metadata (such as a screenshot or diff) to a job,
+    /// case, or step, redacting the label with the configured [`Redactor`].
+    pub async fn attach(
+        &self,
+        job_id: &str,
+        case_id: Option<&str>,
+        step_id: Option<&str>,
+        label: &str,
+        mime_type: &str,
+        path: &str,
+    ) -> RunResult {
+        let sanitized_label = self.redact(label);
+        let mut inner = self.lock_inner();
+        let at_ms = inner.now_ms();
+        inner.emit(Event::AttachmentAdded {
+            job_id: job_id.to_owned(),
+            case_id: case_id.map(str::to_owned),
+            step_id: step_id.map(str::to_owned),
+            label: sanitized_label,
+            mime_type: mime_type.to_owned(),
+            path: path.to_owned(),
+            at_ms,
+        })
+    }
+
     /// Finalizes the run, flushes and closes the IPC writer task, and returns the terminal [`Snapshot`].
     pub async fn finish(&self, passed: bool) -> RunResult<Snapshot> {
+        let outcome = if passed {
+            RunOutcome::Passed
+        } else {
+            RunOutcome::Failed
+        };
+        self.finish_with_outcome(outcome).await
+    }
+
+    /// Finalizes the run as [`RunOutcome::Cancelled`], flushes IPC, and returns the terminal [`Snapshot`].
+    pub async fn finish_cancelled(&self) -> RunResult<Snapshot> {
+        self.finish_with_outcome(RunOutcome::Cancelled).await
+    }
+
+    async fn finish_with_outcome(&self, status: RunOutcome) -> RunResult<Snapshot> {
         let (wire_tx, writer_task, snapshot) = {
             let mut inner = self.lock_inner();
             if !inner.state.is_finished() {
                 let elapsed_ms = inner.now_ms();
-                let status = if passed {
-                    RunOutcome::Passed
-                } else {
-                    RunOutcome::Failed
-                };
                 inner.emit(Event::RunFinished { status, elapsed_ms })?;
             }
             (
@@ -1005,5 +1232,70 @@ mod tests {
         reporter.tick().await.unwrap();
         let final_snapshot = reporter.finish(true).await.unwrap();
         assert_eq!(final_snapshot.status, Status::Passed);
+    }
+
+    #[tokio::test]
+    async fn builder_redacts_secrets_tracks_fail_fast_and_supports_cancelled_finish() {
+        let definition = PipelineBuilder::new("Suite for s3cr3t-pass", "Uses s3cr3t-pass")
+            .stage("Verify", |stage| {
+                stage.test_job("func", "Auth", |job| {
+                    job.case("login", "Sign in", |_| {});
+                });
+            })
+            .build()
+            .unwrap();
+
+        let reporter = Reporter::builder(definition, 1)
+            .socket_path(None)
+            .redact_secret("s3cr3t-pass")
+            .with_redactor(crate::redact::redact_common_credentials)
+            .fail_fast(true)
+            .start()
+            .await
+            .unwrap();
+
+        assert!(reporter.fail_fast());
+        assert!(!reporter.has_failed());
+        assert!(!reporter.should_stop());
+
+        let err = reporter
+            .with_job("func", async |job| {
+                job.with_case("login", None, async |case| {
+                    case.step("bad", "Try s3cr3t-pass", async {
+                        Err::<(), _>(TypedFailure::assertion(
+                            "auth failed with s3cr3t-pass at https://admin:pw@example.com Bearer tok123",
+                        ))
+                    })
+                    .await
+                })
+                .await
+            })
+            .await
+            .expect_err("step must fail");
+
+        assert!(reporter.has_failed());
+        assert!(reporter.should_stop());
+        assert_eq!(classify_error(err.as_ref()), FailureKind::Assertion);
+        let display = format!("{err}");
+        let debug = format!("{err:?}");
+        for rendered in [&display, &debug] {
+            assert!(
+                !rendered.contains("s3cr3t-pass"),
+                "leaked secret: {rendered}"
+            );
+            assert!(
+                !rendered.contains("admin:pw"),
+                "leaked url cred: {rendered}"
+            );
+            assert!(!rendered.contains("tok123"), "leaked bearer: {rendered}");
+        }
+        assert!(display.contains("[REDACTED]"));
+
+        let snap = reporter.finish_cancelled().await.unwrap();
+        assert_eq!(snap.status, Status::Cancelled);
+        let encoded =
+            String::from_utf8(kat0_pipeline_protocol::v2::encode(&snap).unwrap()).unwrap();
+        assert!(!encoded.contains("s3cr3t-pass"));
+        assert!(encoded.contains("[REDACTED]"));
     }
 }
