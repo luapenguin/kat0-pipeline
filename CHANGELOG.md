@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `kat0-pipeline-protocol`:
-  - `RunSummary` (`Snapshot::summary()`) emitted and verified at the root of v2 `snapshot.json` documents (retrocompatible with earlier v2 snapshots omitting `summary`), separating executed test cases from skipped empty test jobs.
+  - `RunSummary` (`Snapshot::summary()`) emitted and verified at the root of v2 `snapshot.json` documents (retrocompatible with earlier v2 snapshots omitting `summary` or `cases_cancelled`), separating executed test cases (`cases_passed`, `cases_failed`, `cases_skipped`, `cases_cancelled`) from skipped empty test jobs.
   - `Status::Cancelled`, `TerminalStatus::Cancelled`, `RunOutcome::Cancelled`, and `RunState::finalize_cancelled(...)`.
   - Bounded evidence metadata (`Attachment`, `AttachmentRecord`, `Event::AttachmentAdded`, `Snapshot::attachments_for(...)`) with strict MIME allowlist, relative POSIX path validation, and quotas (`MAX_ATTACHMENTS_PER_ITEM`, `MAX_TOTAL_ATTACHMENTS`, `MAX_ATTACHMENT_PATH_BYTES`, `MAX_ATTACHMENT_MIME_BYTES`).
 - `kat0-pipeline-reporter`:
@@ -27,12 +27,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Enhanced `--ui terminal` readability: untruncated job titles in non-TTY/CI logs, live active step display with smart TTY budget preservation, and `--verbose` step lines.
   - Graceful `SIGINT`/`SIGTERM` cancellation via safe `rustix::process` + Unix `process_group(0)` with `--shutdown-grace-ms` (default 15 000 ms) draining `Cleanup` events before escalating to process-group `SIGKILL`.
   - `--fail-fast` propagating `KAT0_PIPELINE_FAIL_FAST=1`.
-  - Zero-dependency JUnit XML 1.0 exporter via `kat0-pipeline export --junit <FILE> <SNAPSHOT_JSON>` and `kat0-pipeline run --junit <FILE>`.
+  - Zero-dependency JUnit XML 1.0 exporter via `kat0-pipeline export --junit <FILE> <SNAPSHOT_JSON>` and `kat0-pipeline run --junit <FILE>` (with upfront target validation before spawning the child command and accurate failure counts for `Status::Cancelled`).
 - `kat0-pipeline-playwright`:
   - Generic `with_context<T>` and `with_page<T>` returning `RunResult<T>`.
   - `FirefoxSession::pinned_executable(revision)` validating revision format, `PLAYWRIGHT_BROWSERS_PATH`/platform cache resolution, and executable permissions with `FailureKind::Startup`.
 - `kat0-pipeline-client`:
   - Visual `Cancelled` status badge/icon and offline CSP-compliant evidence attachment rendering in job/case/step details.
+
+### Changed
+
+- `kat0-pipeline` HTTP loopback CSP now pins the embedded module loader script with a zero-dependency SHA-256 digest (`script-src 'sha256-...' data: 'wasm-unsafe-eval'`), removing `script-src 'unsafe-inline'` and scoping inline styles to `style-src-attr 'unsafe-inline'` with `style-src-elem data:`.
+- `kat0-pipeline-client` light-mode `--pass` and passed icon tokens unified on `#0f7a42` (`>= 5.0:1` WCAG 2.2 AA contrast on surface, background, and hover), `#timeline` detail titles upgraded to `<h3>` under `<h2>Job details</h2>`, and direct map/slice indexing in `graph.rs` replaced with fallible `.get(...)` lookups.
+- `kat0-pipeline import` now reports `Status::Cancelled` v2 snapshots as unsuccessful runs (matching `kat0-pipeline run`).
+- GitHub Actions `release.yml` now runs `cargo-deny`, shared fixture parity, and `< 10 MiB` `.crate` size checks; `ci.yml` also runs MSRV, panel reproducibility, and Firefox E2E jobs on `push` to `main`.
 
 ## [0.1.0] - 2026-11-26
 

@@ -158,7 +158,7 @@ Every line is a JSON object tagged by `"type"` (snake_case):
 {"type":"job_finished","job_id":"setup","status":"passed","at_ms":120}
 ```
 
-- `status` in `job_finished`: `"passed" | "failed" | "skipped"`.
+- `status` in `job_finished`: `"passed" | "failed" | "skipped" | "cancelled"`.
 
 ### 4.3 `case_started` / `case_finished`
 
@@ -168,6 +168,7 @@ Every line is a JSON object tagged by `"type"` (snake_case):
 ```
 
 - `title` is optional: if `case_id` was not predeclared in `definition`, providing `title` registers the case dynamically under `job_id`.
+- `status` in `case_finished`: `"passed" | "failed" | "skipped" | "cancelled"`.
 - `kind` is optional and only valid when `status` is `"failed"`.
 
 ### 4.4 `step_started` / `step_finished`
@@ -179,6 +180,7 @@ Every line is a JSON object tagged by `"type"` (snake_case):
 
 - Omit `case_id` for direct job steps; include `case_id` for steps belonging to a nested case.
 - Providing `title` dynamically registers an undeclared step.
+- `status` in `step_finished`: `"passed" | "failed" | "skipped" | "cancelled"`.
 - `kind` is optional in `step_finished` and only valid when `status` is `"failed"`.
 
 ### 4.5 `tick`
@@ -228,6 +230,7 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
     "cases_passed": 1,
     "cases_failed": 0,
     "cases_skipped": 0,
+    "cases_cancelled": 0,
     "jobs_skipped": 0,
     "duration_ms": 450
   },
@@ -247,7 +250,7 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
 }
 ```
 
-- `summary` is emitted at the document root by `v2::encode` and verified against `snapshot` on `v2::decode` (optional on decode for compatibility with earlier v2 files).
+- `summary` is emitted at the document root by `v2::encode` and verified against `snapshot` on `v2::decode` (both `summary` and `summary.cases_cancelled` are optional on decode for compatibility with earlier v2 files).
 - Each `Row` obeys strict timing invariants:
   - `pending` / `skipped`: `started_ms` and `duration_ms` must be omitted (`None`).
   - `running`: `started_ms <= elapsed_ms`, `duration_ms` omitted.

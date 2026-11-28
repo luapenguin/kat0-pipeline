@@ -96,17 +96,40 @@ jobs:
           -p kat0-pipeline
           -p xtask
 
+      - name: Verify shared fixtures parity
+        run: cmp -s protocol/fixtures/web_regression_v3.ndjson server/fixtures/web_regression_v3.ndjson
+
       - name: Verify embedded panel manifest
         run: cargo run --locked -p xtask -- verify-panel --manifest-only
 
-      - name: Verify core publishable crate manifests include LICENSE and README
+      - name: Supply-chain and license audit (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --locked
+
+      - name: Verify core publishable crates (LICENSE, README, < 10 MiB)
         shell: bash
         run: |
           set -euo pipefail
+          max_bytes=$((10 * 1024 * 1024))
           for pkg in kat0-pipeline-protocol kat0-pipeline-reporter kat0-pipeline; do
             files="$(cargo package --list --locked -p "${pkg}")"
             grep -qx 'LICENSE' <<< "${files}" || { echo "${pkg} is missing LICENSE"; exit 1; }
             grep -qx 'README.md' <<< "${files}" || { echo "${pkg} is missing README.md"; exit 1; }
+          done
+          cargo package --locked -p kat0-pipeline-protocol
+          cargo package --locked --no-verify \
+            -p kat0-pipeline-protocol \
+            -p kat0-pipeline-reporter \
+            -p kat0-pipeline
+          for crate in target/package/*.crate; do
+            size="$(stat -c%s "${crate}")"
+            echo "${crate}: ${size} bytes"
+            if (( size >= max_bytes )); then
+              echo "${crate} exceeds crates.io 10 MiB limit" >&2
+              exit 1
+            fi
           done
 
   build:
