@@ -25,8 +25,25 @@ use crate::{
     wire,
 };
 
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline' data: 'wasm-unsafe-eval'; style-src data: 'unsafe-inline'; connect-src 'self' data:; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
+#[derive(Clone)]
+struct SecurityState {
+    expected_host: Arc<str>,
+    csp: HeaderValue,
+}
+
+fn build_csp_header(script_hash: Option<&str>) -> io::Result<HeaderValue> {
+    let script_src = match script_hash {
+        Some(hash) => format!("{hash} data: 'wasm-unsafe-eval'"),
+        None => "'none'".to_owned(),
+    };
+    let policy = format!(
+        "default-src 'none'; script-src {script_src}; style-src data:; style-src-elem data:; style-src-attr 'unsafe-inline'; connect-src 'self' data:; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+    );
+    HeaderValue::from_str(&policy)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
 
 /// Cloneable signal triggered before Axum waits for open connections to drain.
 #[derive(Clone)]
@@ -57,7 +74,11 @@ pub struct LocalServer {
 }
 
 impl LocalServer {
-    pub fn start(build_router: impl FnOnce(ShutdownSignal) -> Router) -> io::Result<Self> {
+    pub fn start(
+        script_hash: Option<&str>,
+        build_router: impl FnOnce(ShutdownSignal) -> Router,
+    ) -> io::Result<Self> {
+        let csp = build_csp_header(script_hash)?;
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
@@ -65,10 +86,12 @@ impl LocalServer {
         let origin = format!("http://{bound_host}");
         let listener = TcpListener::from_std(listener)?;
         let (shutdown, receiver) = watch::channel(false);
-        let expected_host: Arc<str> = Arc::from(bound_host);
-        let app = build_router(ShutdownSignal(receiver.clone())).layer(
-            middleware::from_fn_with_state(expected_host, security_guard),
-        );
+        let security = SecurityState {
+            expected_host: Arc::from(bound_host),
+            csp,
+        };
+        let app = build_router(ShutdownSignal(receiver.clone()))
+            .layer(middleware::from_fn_with_state(security, security_guard));
         let mut stopped = ShutdownSignal(receiver);
         let task = runtime.spawn(async move {
             axum::serve(listener, app)
@@ -226,7 +249,7 @@ fn render_panel(bundle: &Bundle, snapshot: &Snapshot) -> Response {
 /// Enforces strict loopback `Host` matching (DNS rebinding protection), blocks cross-site
 /// browser reads on live endpoints, and attaches baseline security headers to every response.
 async fn security_guard(
-    State(expected_host): State<Arc<str>>,
+    State(security): State<SecurityState>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -234,9 +257,12 @@ async fn security_guard(
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|host| host.eq_ignore_ascii_case(&expected_host));
+        .is_some_and(|host| host.eq_ignore_ascii_case(&security.expected_host));
     if !host_ok {
-        return apply_security_headers(StatusCode::MISDIRECTED_REQUEST.into_response());
+        return apply_security_headers(
+            StatusCode::MISDIRECTED_REQUEST.into_response(),
+            &security.csp,
+        );
     }
 
     let path = request.uri().path();
@@ -247,13 +273,13 @@ async fn security_guard(
             .and_then(|value| value.to_str().ok())
         && !matches!(fetch_site, "same-origin" | "none")
     {
-        return apply_security_headers(StatusCode::FORBIDDEN.into_response());
+        return apply_security_headers(StatusCode::FORBIDDEN.into_response(), &security.csp);
     }
 
-    apply_security_headers(next.run(request).await)
+    apply_security_headers(next.run(request).await, &security.csp)
 }
 
-fn apply_security_headers(mut response: Response) -> Response {
+fn apply_security_headers(mut response: Response, csp: &HeaderValue) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
@@ -265,10 +291,7 @@ fn apply_security_headers(mut response: Response) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
-    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp.clone());
     response
 }
 
@@ -404,7 +427,11 @@ mod tests {
     async fn live_sse_streams_watch_updates_closes_on_terminal_and_serves_late_clients() {
         let (tx, rx) = watch::channel(published(Status::Running, 100));
         let bundle = Arc::new(Bundle::for_test());
-        let server = LocalServer::start(move |shutdown| live_routes(rx, bundle, shutdown)).unwrap();
+        let hash = bundle.loader_csp_hash().to_owned();
+        let server = LocalServer::start(Some(&hash), move |shutdown| {
+            live_routes(rx, bundle, shutdown)
+        })
+        .unwrap();
 
         let (headers, mut stream) = open_sse(&server).await;
         assert!(headers.starts_with("HTTP/1.1 200"));
@@ -454,7 +481,11 @@ mod tests {
     async fn live_sse_enforces_client_cap_and_closes_promptly_on_server_shutdown() {
         let (_tx, rx) = watch::channel(published(Status::Running, 100));
         let bundle = Arc::new(Bundle::for_test());
-        let server = LocalServer::start(move |shutdown| live_routes(rx, bundle, shutdown)).unwrap();
+        let hash = bundle.loader_csp_hash().to_owned();
+        let server = LocalServer::start(Some(&hash), move |shutdown| {
+            live_routes(rx, bundle, shutdown)
+        })
+        .unwrap();
 
         let mut streams = Vec::with_capacity(MAX_CLIENTS);
         for _ in 0..MAX_CLIENTS {
@@ -517,7 +548,7 @@ mod tests {
         fs::write(&path, bytes).await.unwrap();
         let initial = wire::decode(bytes).unwrap();
         let bundle = Arc::new(Bundle::for_test());
-        let server = LocalServer::start(|shutdown| {
+        let server = LocalServer::start(Some(bundle.loader_csp_hash()), |shutdown| {
             file_routes(path.clone(), initial.clone(), Arc::clone(&bundle), shutdown)
         })
         .unwrap();
@@ -643,7 +674,7 @@ mod tests {
     async fn close_notifies_long_lived_handlers_before_timeout() {
         let entered = Arc::new(Notify::new());
         let entered_handler = Arc::clone(&entered);
-        let server = LocalServer::start(move |shutdown| {
+        let server = LocalServer::start(None, move |shutdown| {
             Router::new().route(
                 "/hold",
                 get(move || {
@@ -701,10 +732,14 @@ mod tests {
     async fn enforces_security_headers_host_validation_and_fetch_metadata() {
         let (_tx, rx) = watch::channel(published(Status::Running, 100));
         let bundle = Arc::new(Bundle::for_test());
-        let server = LocalServer::start(move |shutdown| live_routes(rx, bundle, shutdown)).unwrap();
+        let expected_hash = bundle.loader_csp_hash().to_owned();
+        let server = LocalServer::start(Some(&expected_hash), move |shutdown| {
+            live_routes(rx, bundle, shutdown)
+        })
+        .unwrap();
         let host = server.origin().strip_prefix("http://").unwrap();
 
-        // Valid request carries full security header baseline.
+        // Valid request carries full security header baseline with hash-pinned script CSP.
         let ok = request(&server, "/").await;
         assert!(ok.starts_with("HTTP/1.1 200"));
         let lower = ok.to_ascii_lowercase();
@@ -713,6 +748,15 @@ mod tests {
         assert!(lower.contains("x-frame-options: deny"));
         assert!(lower.contains("referrer-policy: no-referrer"));
         assert!(lower.contains("content-security-policy: default-src 'none'"));
+        assert!(ok.contains(&format!(
+            "script-src {expected_hash} data: 'wasm-unsafe-eval'"
+        )));
+        assert!(!lower.contains("script-src 'unsafe-inline'"));
+        assert!(!lower.contains("style-src 'unsafe-inline'"));
+        assert!(!lower.contains("style-src-elem 'unsafe-inline'"));
+        assert!(
+            lower.contains("style-src data:; style-src-elem data:; style-src-attr 'unsafe-inline'")
+        );
 
         // Mismatched Host header (DNS rebinding) is rejected with 421.
         let rebind = raw_request(
@@ -727,19 +771,21 @@ mod tests {
                 .contains("x-frame-options: deny")
         );
 
-        // Cross-site browser fetch to /snapshot or /events is rejected with 403.
-        for path in ["/snapshot", "/events"] {
-            let cross = raw_request(
-                &server,
-                &format!(
-                    "GET {path} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
-                ),
-            )
-            .await;
-            assert!(
-                cross.starts_with("HTTP/1.1 403"),
-                "expected 403 for cross-site {path}, got: {cross}"
-            );
+        // Cross-site and same-site browser fetches to /snapshot or /events are rejected with 403.
+        for site in ["cross-site", "same-site"] {
+            for path in ["/snapshot", "/events"] {
+                let blocked = raw_request(
+                    &server,
+                    &format!(
+                        "GET {path} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: {site}\r\nConnection: close\r\n\r\n"
+                    ),
+                )
+                .await;
+                assert!(
+                    blocked.starts_with("HTTP/1.1 403"),
+                    "expected 403 for {site} {path}, got: {blocked}"
+                );
+            }
         }
 
         // Same-origin fetch to /snapshot succeeds.
@@ -753,5 +799,17 @@ mod tests {
         assert!(same_origin.starts_with("HTTP/1.1 200"));
 
         server.close().await.unwrap();
+
+        // A server started without a panel bundle denies inline scripts completely.
+        let strict =
+            LocalServer::start(None, |_| Router::new().route("/", get(|| async { "ok" }))).unwrap();
+        let strict_resp = request(&strict, "/").await;
+        assert!(strict_resp.starts_with("HTTP/1.1 200"));
+        assert!(
+            strict_resp
+                .to_ascii_lowercase()
+                .contains("script-src 'none'")
+        );
+        strict.close().await.unwrap();
     }
 }

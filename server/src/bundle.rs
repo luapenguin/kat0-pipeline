@@ -8,7 +8,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kat0_pipeline_protocol::model::Snapshot;
 
-use crate::RunResult;
+use crate::{RunResult, sha256};
 
 const TEMPLATE: &str = include_str!("../assets/index.html");
 const PANEL_JS: &[u8] = include_bytes!("../assets/panel.js");
@@ -26,12 +26,18 @@ pub struct Bundle {
     html: String,
     live_at: usize,
     snapshot_at: usize,
+    loader_csp_hash: String,
 }
 
 impl Bundle {
     /// Builds the self-contained panel bundle from assets embedded at compile time.
     pub fn embedded() -> RunResult<Self> {
         Self::from_assets(TEMPLATE, PANEL_JS, PANEL_WASM, PANEL_CSS)
+    }
+
+    /// Returns the CSP SHA-256 source expression (`'sha256-<base64>'`) for the inline loader script.
+    pub fn loader_csp_hash(&self) -> &str {
+        &self.loader_csp_hash
     }
 
     pub fn render(&self, snapshot: &Snapshot, live: bool) -> RunResult<String> {
@@ -70,7 +76,8 @@ impl Bundle {
             CSS_SLOT,
             &data_url("text/css;charset=utf-8", css),
         )?;
-        replace_unique(&mut html, LOADER_SLOT, &inline_loader(js, wasm)?)?;
+        let (loader_element, loader_csp_hash) = inline_loader(js, wasm)?;
+        replace_unique(&mut html, LOADER_SLOT, &loader_element)?;
 
         let live_at =
             unique_offset(&html, &format!(r#"{PANEL_PREFIX}false""#))? + PANEL_PREFIX.len();
@@ -83,6 +90,7 @@ impl Bundle {
             html,
             live_at,
             snapshot_at,
+            loader_csp_hash,
         })
     }
 }
@@ -105,12 +113,18 @@ fn publish_report(path: &Path, html: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn inline_loader(js: &[u8], wasm: &[u8]) -> RunResult<String> {
+fn inline_loader(js: &[u8], wasm: &[u8]) -> RunResult<(String, String)> {
     let js_url = serde_json::to_string(&data_url("text/javascript", js))?;
     let wasm_url = serde_json::to_string(&data_url("application/wasm", wasm))?;
-    Ok(format!(
-        r#"<script type="module">import({js_url}).then((mod)=>mod.default({{module_or_path:{wasm_url}}}).then(()=>mod.hydrate()));</script>"#
-    ))
+    let script_body = format!(
+        r#"import({js_url}).then((mod)=>mod.default({{module_or_path:{wasm_url}}}).then(()=>mod.hydrate()));"#
+    );
+    let csp_hash = format!(
+        "'sha256-{}'",
+        STANDARD.encode(sha256::digest(script_body.as_bytes()))
+    );
+    let element = format!(r#"<script type="module">{script_body}</script>"#);
+    Ok((element, csp_hash))
 }
 
 fn unique_offset(text: &str, marker: &str) -> RunResult<usize> {
@@ -154,6 +168,8 @@ mod tests {
         assert!(bundle.html.contains("mod.hydrate()"));
         assert!(!bundle.html.contains(r#"rel="modulepreload""#));
         assert!(!bundle.html.contains(r#"rel="preload""#));
+        assert!(bundle.loader_csp_hash().starts_with("'sha256-"));
+        assert!(bundle.loader_csp_hash().ends_with('\''));
     }
 
     #[test]
@@ -172,6 +188,16 @@ mod tests {
         );
         assert!(!bundle.html.contains(r#"rel="modulepreload""#));
         assert!(!bundle.html.contains(r#"rel="preload""#));
+        let expected_body = concat!(
+            r#"import("data:text/javascript;base64,anM=")"#,
+            r#".then((mod)=>mod.default({module_or_path:"data:application/wasm;base64,AGFzbQ=="})"#,
+            r#".then(()=>mod.hydrate()));"#
+        );
+        let expected_hash = format!(
+            "'sha256-{}'",
+            STANDARD.encode(sha256::digest(expected_body.as_bytes()))
+        );
+        assert_eq!(bundle.loader_csp_hash(), expected_hash);
     }
 
     #[test]

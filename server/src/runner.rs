@@ -755,4 +755,116 @@ mod tests {
         assert!(status.success());
         assert_eq!(fs::read_to_string(&cleaned).await.unwrap(), "cleanup-ran");
     }
+
+    #[tokio::test]
+    async fn redacted_secrets_never_leak_into_errors_snapshot_html_or_junit() {
+        use kat0_pipeline_protocol::builder::PipelineBuilder;
+        use kat0_pipeline_reporter::{Reporter, TypedFailure, redact_common_credentials};
+
+        let raw_secret = "s3cr3t-api-key-98765";
+        let raw_db_creds = "admin:p@ssword";
+        let raw_bearer = "eyJheader.payload.sig999";
+
+        let definition = PipelineBuilder::new(
+            format!("Suite using {raw_secret}"),
+            format!("Connects via postgres://{raw_db_creds}@db.internal:5432/app"),
+        )
+        .stage("Tests", |stage| {
+            stage.test_job("auth", format!("Auth ({raw_secret})"), |_| {});
+        })
+        .build()
+        .unwrap();
+
+        let (socket, mut rx) = EventSocket::bind().unwrap();
+        let reporter = Reporter::builder(definition, 1)
+            .socket_path(Some(socket.path()))
+            .redact_secret(raw_secret)
+            .with_redactor(redact_common_credentials)
+            .start()
+            .await
+            .unwrap();
+
+        let failure = reporter
+            .with_job("auth", async |job| {
+                job.with_case(
+                    "login",
+                    Some(format!("Login with Bearer {raw_bearer}").as_str()),
+                    async |case| {
+                        case.attach(
+                            &format!("Token {raw_secret} / Bearer {raw_bearer}"),
+                            "image/png",
+                            "evidence/login.png",
+                        )
+                        .await?;
+                        case.step(
+                            "verify",
+                            Some(format!("Verify {raw_secret}").as_str()),
+                            async {
+                                Err::<(), _>(TypedFailure::assertion(format!(
+                                    "failed with {raw_secret} at postgres://{raw_db_creds}@db:5432 Bearer {raw_bearer}"
+                                )))
+                            },
+                        )
+                        .await
+                    },
+                )
+                .await
+            })
+            .await
+            .expect_err("step must fail");
+        let _ = reporter.finish(false).await.unwrap();
+
+        socket.close().await;
+        let mut session = RunSession {
+            state: None,
+            terminal: None,
+            browser: None,
+            bundle: None,
+            uses_browser: false,
+            open_browser: false,
+        };
+        session.drain(&mut rx);
+        let state = session.state.expect("run_started received over IPC");
+
+        let scratch = tempfile::tempdir().unwrap();
+        let snapshot_path = scratch.path().join("snapshot.json");
+        let html_path = scratch.path().join("index.html");
+        let junit_path = scratch.path().join("results.xml");
+
+        write_snapshot_atomic(&snapshot_path, state.snapshot())
+            .await
+            .unwrap();
+        Bundle::embedded()
+            .unwrap()
+            .save(state.snapshot(), &html_path)
+            .await
+            .unwrap();
+        let junit_xml = junit::render(state.snapshot(), state.failures());
+        junit::write_atomic(&junit_path, &junit_xml).await.unwrap();
+
+        let outputs = [
+            ("error", failure.to_string()),
+            (
+                "snapshot.json",
+                fs::read_to_string(&snapshot_path).await.unwrap(),
+            ),
+            ("index.html", fs::read_to_string(&html_path).await.unwrap()),
+            (
+                "results.xml",
+                fs::read_to_string(&junit_path).await.unwrap(),
+            ),
+        ];
+        for (name, content) in &outputs {
+            for secret in [raw_secret, raw_db_creds, raw_bearer] {
+                assert!(
+                    !content.contains(secret),
+                    "secret {secret:?} leaked into {name}"
+                );
+            }
+            assert!(
+                content.contains("[REDACTED]"),
+                "expected [REDACTED] marker in {name}"
+            );
+        }
+    }
 }
