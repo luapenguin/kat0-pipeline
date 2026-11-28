@@ -6,7 +6,8 @@ Security fixes are provided for the latest release on the active minor series:
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | Yes |
+| `0.2.x` | Yes |
+| `0.1.x` | No |
 
 ## Reporting a Vulnerability
 
