@@ -43,6 +43,7 @@ pub(crate) fn status_label(status: Status) -> &'static str {
         Status::Passed => "Passed",
         Status::Failed => "Failed",
         Status::Skipped => "Not run",
+        Status::Cancelled => "Cancelled",
         _ => "Unknown",
     }
 }
@@ -54,6 +55,7 @@ pub(crate) fn status_class(status: Status) -> &'static str {
         Status::Passed => "status passed",
         Status::Failed => "status failed",
         Status::Skipped => "status skipped",
+        Status::Cancelled => "status cancelled",
         _ => "status pending",
     }
 }

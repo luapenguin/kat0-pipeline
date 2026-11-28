@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Platform-isolated graceful shutdown signal handling and child termination without `unsafe`.
+
+use std::time::Duration;
+
+use tokio::process::{Child, Command};
+
+/// Default grace period given to an orchestrated child to run its `Cleanup` stage after `SIGINT`/`SIGTERM`.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
+/// Upper bound accepted for `--shutdown-grace-ms`.
+pub const MAX_SHUTDOWN_GRACE_MS: u64 = 120_000;
+
+/// Places the child process in its own process group on Unix so a final `SIGKILL` escalation
+/// reaps any orphaned grandchild processes (browsers, upstream servers, test fixtures).
+pub fn configure_child_command(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+    }
+}
+
+/// Waits for the next user or orchestrator termination signal (`SIGINT`, and `SIGTERM` on Unix).
+pub async fn next_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Sends a graceful termination signal (`SIGTERM` on Unix via safe `rustix::process::kill_process`)
+/// to the child process so it can execute its `Cleanup` stage and publish a final snapshot.
+///
+/// Returns `true` when graceful termination was requested (or the child already exited) and the
+/// caller should wait up to the configured shutdown grace period.
+pub fn send_graceful_terminate(child: &Child) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process};
+
+        let Some(raw_pid) = child.id() else {
+            return true;
+        };
+        let Ok(raw_i32) = i32::try_from(raw_pid) else {
+            return false;
+        };
+        let Some(pid) = Pid::from_raw(raw_i32) else {
+            return false;
+        };
+        match kill_process(pid, Signal::TERM) {
+            Ok(()) => true,
+            Err(err) if err == rustix::io::Errno::SRCH => true,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+        false
+    }
+}
+
+/// Forcefully terminates the child (and its entire process group on Unix) after the grace period
+/// expires or a second cancellation signal arrives.
+pub async fn force_kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+
+        if let Some(raw_pid) = child.id()
+            && let Ok(raw_i32) = i32::try_from(raw_pid)
+            && let Some(pgid) = Pid::from_raw(raw_i32)
+        {
+            let _ = kill_process_group(pgid, Signal::KILL);
+        }
+    }
+    let _ = child.kill().await;
+}

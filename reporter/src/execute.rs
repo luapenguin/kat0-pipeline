@@ -18,13 +18,13 @@ pub async fn join(
 }
 
 /// Runs `work` on a resource and guarantees `cleanup` runs afterwards, preserving both errors.
-pub async fn with_cleanup<R>(
+pub async fn with_cleanup<R, T>(
     mut resource: R,
-    work: impl AsyncFnOnce(&mut R) -> RunResult,
+    work: impl AsyncFnOnce(&mut R) -> RunResult<T>,
     cleanup: impl AsyncFnOnce(R) -> RunResult,
-) -> RunResult {
+) -> RunResult<T> {
     let result = work(&mut resource).await;
-    combine(result, cleanup(resource).await)
+    combine_value(result, cleanup(resource).await)
 }
 
 /// Combines two [`RunResult`] values without discarding either error.
@@ -32,6 +32,18 @@ pub fn combine(first: RunResult, second: RunResult) -> RunResult {
     match (first, second) {
         (Ok(()), other) | (other, Ok(())) => other,
         (Err(first), Err(second)) => Err(CombinedError::new(first, second).into()),
+    }
+}
+
+/// Combines a value-bearing primary result with a cleanup result without discarding either error.
+pub fn combine_value<T>(primary: RunResult<T>, cleanup: RunResult) -> RunResult<T> {
+    match (primary, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(cleanup_err)) => Err(cleanup_err),
+        (Err(primary_err), Ok(())) => Err(primary_err),
+        (Err(primary_err), Err(cleanup_err)) => {
+            Err(CombinedError::new(primary_err, cleanup_err).into())
+        }
     }
 }
 
@@ -43,9 +55,14 @@ pub async fn within<T, E: Into<BoxError>>(
     timeout(limit, work)
         .await
         .map_err(|_| {
+            let label = if limit.subsec_millis() == 0 && limit.as_secs() > 0 {
+                format!("{}s", limit.as_secs())
+            } else {
+                format!("{}ms", limit.as_millis())
+            };
             io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("Operation exceeded the {}s deadline", limit.as_secs()),
+                format!("Operation exceeded the {label} deadline"),
             )
         })?
         .map_err(Into::into)

@@ -32,6 +32,8 @@ pub enum Status {
     Failed,
     /// Skipped (not executed).
     Skipped,
+    /// Terminated early due to cancellation.
+    Cancelled,
 }
 
 /// Typed classification for a recorded failure without leaking raw diagnostics.
@@ -55,9 +57,9 @@ impl Status {
         if passed { Self::Passed } else { Self::Failed }
     }
 
-    /// Returns `true` when the status represents a finished run ([`Status::Passed`] or [`Status::Failed`]).
+    /// Returns `true` when the status represents a finished run ([`Status::Passed`], [`Status::Failed`], or [`Status::Cancelled`]).
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Passed | Self::Failed)
+        matches!(self, Self::Passed | Self::Failed | Self::Cancelled)
     }
 
     /// Transitions [`Status::Pending`] to [`Status::Skipped`], leaving other statuses unchanged.
@@ -140,11 +142,21 @@ impl Definition {
     }
 
     /// Number of test items shown in the Tests tab: counts individual cases when present,
-    /// or one entry per test job without nested cases.
+    /// skipping empty test-job containers (`cases` and `steps` both empty) when the pipeline
+    /// declares nested cases, or counting one entry per test job in flat job-only suites.
     pub fn test_case_count(&self) -> usize {
+        let has_nested_cases = self.jobs().any(|job| job.is_test && !job.cases.is_empty());
         self.jobs()
             .filter(|job| job.is_test)
-            .map(|job| job.cases.len().max(1))
+            .map(|job| {
+                if !job.cases.is_empty() {
+                    job.cases.len()
+                } else if has_nested_cases && job.steps.is_empty() {
+                    0
+                } else {
+                    1
+                }
+            })
             .sum()
     }
 
@@ -329,6 +341,54 @@ pub struct JobState {
     pub cases: BTreeMap<String, CaseState>,
 }
 
+/// Aggregate test counts derived from a [`Snapshot`], separating individual test cases from
+/// skipped empty test jobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSummary {
+    /// Total number of test cases (including executed case-less test jobs).
+    pub cases_total: usize,
+    /// Number of test cases that passed.
+    pub cases_passed: usize,
+    /// Number of test cases that failed.
+    pub cases_failed: usize,
+    /// Number of test cases that were skipped.
+    pub cases_skipped: usize,
+    /// Number of empty test jobs (without cases or steps) that were skipped.
+    pub jobs_skipped: usize,
+    /// Elapsed run duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Bounded metadata for an evidence attachment (such as a screenshot or visual diff)
+/// associated with a job, case, or step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attachment {
+    /// Display label rendered in the report UI.
+    pub label: String,
+    /// Allowlisted MIME type (e.g. `image/png`, `image/webp`, `image/jpeg`, `text/plain`, `application/json`).
+    pub mime_type: String,
+    /// Safe relative POSIX path without `..`, leading `/`, drive prefixes, or URL schemes.
+    pub path: String,
+}
+
+/// Attachment entry bound to a specific job, optional case, and optional step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentRecord {
+    /// Parent job identifier.
+    pub job_id: String,
+    /// Optional parent case identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    /// Optional step identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// Validated attachment metadata.
+    pub attachment: Attachment,
+}
+
 /// Complete point-in-time state of a pipeline execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -339,6 +399,8 @@ pub struct Snapshot {
     /// Monotonic elapsed duration of the run in milliseconds.
     pub elapsed_ms: u64,
     jobs: BTreeMap<String, JobState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<AttachmentRecord>,
 }
 
 impl Snapshot {
@@ -386,6 +448,7 @@ impl Snapshot {
             status: Status::Running,
             elapsed_ms: 0,
             jobs,
+            attachments: Vec::new(),
         })
     }
 
@@ -401,6 +464,7 @@ impl Snapshot {
             status,
             elapsed_ms,
             jobs,
+            attachments: Vec::new(),
         };
         validate_snapshot(&snapshot)?;
         Ok(snapshot)
@@ -424,6 +488,32 @@ impl Snapshot {
         &mut self.jobs
     }
 
+    /// Returns all recorded evidence attachments in arrival order.
+    pub fn attachments(&self) -> &[AttachmentRecord] {
+        &self.attachments
+    }
+
+    /// Iterates over attachments bound to a specific `(job_id, case_id, step_id)` target.
+    pub fn attachments_for<'a>(
+        &'a self,
+        job_id: &'a str,
+        case_id: Option<&'a str>,
+        step_id: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a Attachment> {
+        self.attachments
+            .iter()
+            .filter(move |record| {
+                record.job_id == job_id
+                    && record.case_id.as_deref() == case_id
+                    && record.step_id.as_deref() == step_id
+            })
+            .map(|record| &record.attachment)
+    }
+
+    pub(crate) fn attachments_mut(&mut self) -> &mut Vec<AttachmentRecord> {
+        &mut self.attachments
+    }
+
     /// Looks up a job row (`step = None`) or a direct step row (`step = Some(step_id)`).
     pub fn row(&self, job: &str, step: Option<&str>) -> Option<&Row> {
         let job = self.jobs.get(job)?;
@@ -445,6 +535,54 @@ impl Snapshot {
     /// Returns the current [`Status`] of `job`, if present.
     pub fn job_status(&self, job: &str) -> Option<Status> {
         self.row(job, None).map(|row| row.status)
+    }
+
+    /// Computes aggregate test counts separating test cases from empty skipped test jobs.
+    pub fn summary(&self) -> RunSummary {
+        let has_nested_cases = self
+            .definition
+            .jobs()
+            .any(|job| job.is_test && !job.cases.is_empty());
+        let mut summary = RunSummary {
+            cases_total: 0,
+            cases_passed: 0,
+            cases_failed: 0,
+            cases_skipped: 0,
+            jobs_skipped: 0,
+            duration_ms: self.elapsed_ms,
+        };
+        for job in self.definition.jobs().filter(|job| job.is_test) {
+            if !job.cases.is_empty() {
+                for case in &job.cases {
+                    summary.cases_total += 1;
+                    match self.case_row(&job.id, &case.id, None).map(|row| row.status) {
+                        Some(Status::Passed) => summary.cases_passed += 1,
+                        Some(Status::Failed) => summary.cases_failed += 1,
+                        Some(Status::Skipped) => summary.cases_skipped += 1,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            let status = self.job_status(&job.id);
+            if job.steps.is_empty() {
+                if status == Some(Status::Skipped) {
+                    summary.jobs_skipped += 1;
+                    continue;
+                }
+                if has_nested_cases && status == Some(Status::Pending) {
+                    continue;
+                }
+            }
+            summary.cases_total += 1;
+            match status {
+                Some(Status::Passed) => summary.cases_passed += 1,
+                Some(Status::Failed) => summary.cases_failed += 1,
+                Some(Status::Skipped) => summary.cases_skipped += 1,
+                _ => {}
+            }
+        }
+        summary
     }
 
     /// Returns the most specific running job/case/step label for live status summaries.
@@ -641,6 +779,84 @@ mod tests {
                 .map(|row| row.status),
             Some(Status::Running)
         );
+
+        // Empty skipped test job is counted under `jobs_skipped`, not `cases_skipped`.
+        let mut with_empty_aspect = Definition {
+            title: "Suite".into(),
+            description: "Separates skipped empty jobs from test cases".into(),
+            columns: vec![Column {
+                title: "Regression".into(),
+                jobs: vec![
+                    Job {
+                        id: "auth".into(),
+                        title: "Auth".into(),
+                        is_test: true,
+                        dependencies: vec![],
+                        steps: vec![],
+                        cases: vec![
+                            Case {
+                                id: "login".into(),
+                                title: "Login".into(),
+                                steps: vec![],
+                            },
+                            Case {
+                                id: "logout".into(),
+                                title: "Logout".into(),
+                                steps: vec![],
+                            },
+                        ],
+                    },
+                    Job {
+                        id: "performance".into(),
+                        title: "Performance".into(),
+                        is_test: true,
+                        dependencies: vec![],
+                        steps: vec![],
+                        cases: vec![],
+                    },
+                ],
+            }],
+        };
+        assert_eq!(with_empty_aspect.test_case_count(), 2);
+        let mut snap = Snapshot::new(with_empty_aspect.clone()).unwrap();
+        snap.elapsed_ms = 500;
+        snap.status = Status::Passed;
+        let auth = snap.jobs_mut().get_mut("auth").unwrap();
+        auth.row = Row {
+            status: Status::Passed,
+            started_ms: Some(0),
+            duration_ms: Some(500),
+        };
+        auth.cases.get_mut("login").unwrap().row = Row {
+            status: Status::Passed,
+            started_ms: Some(0),
+            duration_ms: Some(250),
+        };
+        auth.cases.get_mut("logout").unwrap().row = Row {
+            status: Status::Skipped,
+            started_ms: None,
+            duration_ms: None,
+        };
+        snap.jobs_mut().get_mut("performance").unwrap().row = Row {
+            status: Status::Skipped,
+            started_ms: None,
+            duration_ms: None,
+        };
+        assert_eq!(
+            snap.summary(),
+            RunSummary {
+                cases_total: 2,
+                cases_passed: 1,
+                cases_failed: 0,
+                cases_skipped: 1,
+                jobs_skipped: 1,
+                duration_ms: 500,
+            }
+        );
+
+        // Flat test job without nested cases still counts as 1 test item when executed.
+        with_empty_aspect.columns[0].jobs.remove(0);
+        assert_eq!(with_empty_aspect.test_case_count(), 1);
     }
 
     #[test]

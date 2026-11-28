@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `kat0-pipeline-protocol`:
+  - `RunSummary` (`Snapshot::summary()`) emitted and verified at the root of v2 `snapshot.json` documents (retrocompatible with earlier v2 snapshots omitting `summary`), separating executed test cases from skipped empty test jobs.
+  - `Status::Cancelled`, `TerminalStatus::Cancelled`, `RunOutcome::Cancelled`, and `RunState::finalize_cancelled(...)`.
+  - Bounded evidence metadata (`Attachment`, `AttachmentRecord`, `Event::AttachmentAdded`, `Snapshot::attachments_for(...)`) with strict MIME allowlist, relative POSIX path validation, and quotas (`MAX_ATTACHMENTS_PER_ITEM`, `MAX_TOTAL_ATTACHMENTS`, `MAX_ATTACHMENT_PATH_BYTES`, `MAX_ATTACHMENT_MIME_BYTES`).
+- `kat0-pipeline-reporter`:
+  - Scoped `JobReporter` and `CaseReporter` handles via additive `Reporter::with_job`, `Reporter::with_case`, and `JobReporter::with_case` with integrated `step_within(...)` and `with_default_timeout(...)`.
+  - Concise `TypedFailure::{assertion, timeout, startup, execution}` constructors and `.boxed()`.
+  - Orchestrator-aware `SnapshotSink` (`SnapshotFile::for_reporter`) avoiding duplicate `snapshot.json` files when `reporter.is_orchestrated()` is `true`.
+  - Centralized secret redaction via `Reporter::builder(...).redact_secret(...).with_redactor(...)`, `Redactor`, and `redact_common_credentials`.
+  - Fail-fast support (`FAIL_FAST_ENV`, `Reporter::{fail_fast, has_failed, should_stop}`) and `Reporter::finish_cancelled()`.
+  - Optional domain-agnostic `PipelineHarness` with `#[inline(never)]` `box_case` dispatch (preventing debug stack overflows on large async suites), guaranteed `cleanup`, `--filter`/`--list`/`--fail-fast`/`--workers`, and bounded parallel job execution.
+  - Generic `execute::with_cleanup<R, T>` and `execute::combine_value`.
+- `kat0-pipeline` CLI:
+  - Flat `--output-dir <DIR>` (mutually exclusive with `--report-dir`) rejecting non-empty directories upfront and publishing atomically with `persist_noclobber`.
+  - Separate case vs skipped empty job summaries (`42 cases passed, 0 failed (1 job skipped)`).
+  - Enhanced `--ui terminal` readability: untruncated job titles in non-TTY/CI logs, live active step display with smart TTY budget preservation, and `--verbose` step lines.
+  - Graceful `SIGINT`/`SIGTERM` cancellation via safe `rustix::process` + Unix `process_group(0)` with `--shutdown-grace-ms` (default 15 000 ms) draining `Cleanup` events before escalating to process-group `SIGKILL`.
+  - `--fail-fast` propagating `KAT0_PIPELINE_FAIL_FAST=1`.
+  - Zero-dependency JUnit XML 1.0 exporter via `kat0-pipeline export --junit <FILE> <SNAPSHOT_JSON>` and `kat0-pipeline run --junit <FILE>`.
+- `kat0-pipeline-playwright`:
+  - Generic `with_context<T>` and `with_page<T>` returning `RunResult<T>`.
+  - `FirefoxSession::pinned_executable(revision)` validating revision format, `PLAYWRIGHT_BROWSERS_PATH`/platform cache resolution, and executable permissions with `FailureKind::Startup`.
+- `kat0-pipeline-client`:
+  - Visual `Cancelled` status badge/icon and offline CSP-compliant evidence attachment rendering in job/case/step details.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

@@ -19,6 +19,7 @@ playwright-rs = { version = "0.21", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

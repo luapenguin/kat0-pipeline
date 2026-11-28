@@ -1141,6 +1141,7 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "kat0-pipeline-protocol",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -1177,6 +1178,7 @@ version = "0.1.0"
 dependencies = [
  "kat0-pipeline-reporter",
  "playwright-rs",
+ "tempfile",
  "tokio",
 ]
 

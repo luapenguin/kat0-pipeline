@@ -4,6 +4,7 @@ use std::{ffi::OsString, path::Path};
 
 use crate::RunResult;
 
+mod export;
 mod live;
 mod preview;
 mod publication;
@@ -24,6 +25,7 @@ USAGE:
 
 COMMANDS:
     run       Orchestrate a command over NDJSON v3 IPC and render live/offline progress
+    export    Export a validated v2 snapshot JSON file to CI formats (JUnit XML)
     sample    Generate a standalone offline sample HTML report (no tests executed)
     import    Import a finished v1 or v2 JSON result into a standalone HTML report
     serve     Serve a v2 snapshot JSON file on loopback with SSE live updates
@@ -56,6 +58,7 @@ prints the origin URL to stdout, and shuts down cleanly on stdin EOF.";
 enum Action {
     Print(&'static str),
     Run(run::RunCommand),
+    Export(export::ExportCommand),
     Sample,
     Import(OsString),
     Serve(OsString),
@@ -69,6 +72,7 @@ pub(crate) async fn dispatch() -> RunResult {
             Ok(())
         }
         Action::Run(command) => run::execute(command).await,
+        Action::Export(command) => export::execute(command).await,
         Action::Sample => preview::report().await,
         Action::Import(path) => publication::import_report(Path::new(&path)).await,
         Action::Serve(path) => live::serve(Path::new(&path)).await,
@@ -88,6 +92,7 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         }
         [cmd, rest @ ..] if cmd == "help" => match rest {
             [sub] if sub == "run" => Ok(Action::Print(run::HELP)),
+            [sub] if sub == "export" => Ok(Action::Print(export::HELP)),
             [sub] if sub == "sample" => Ok(Action::Print(SAMPLE_HELP)),
             [sub] if sub == "import" => Ok(Action::Print(IMPORT_HELP)),
             [sub] if sub == "serve" => Ok(Action::Print(SERVE_HELP)),
@@ -96,6 +101,10 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         [cmd, rest @ ..] if cmd == "run" => match run::parse(rest)? {
             run::ParsedRun::Help => Ok(Action::Print(run::HELP)),
             run::ParsedRun::Command(parsed) => Ok(Action::Run(parsed)),
+        },
+        [cmd, rest @ ..] if cmd == "export" => match export::parse(rest)? {
+            export::ParsedExport::Help => Ok(Action::Print(export::HELP)),
+            export::ParsedExport::Command(parsed) => Ok(Action::Export(parsed)),
         },
         [cmd] if cmd == "sample" => Ok(Action::Sample),
         [cmd, flag] if cmd == "sample" && is_help(flag) => Ok(Action::Print(SAMPLE_HELP)),
@@ -123,6 +132,14 @@ mod tests {
         assert_eq!(parse(&os(&["-h"])), Ok(Action::Print(MAIN_HELP)));
         assert_eq!(parse(&os(&["help", "run"])), Ok(Action::Print(run::HELP)));
         assert_eq!(parse(&os(&["run", "--help"])), Ok(Action::Print(run::HELP)));
+        assert_eq!(
+            parse(&os(&["help", "export"])),
+            Ok(Action::Print(export::HELP))
+        );
+        assert_eq!(
+            parse(&os(&["export", "--help"])),
+            Ok(Action::Print(export::HELP))
+        );
         assert_eq!(
             parse(&os(&["sample", "-h"])),
             Ok(Action::Print(SAMPLE_HELP))

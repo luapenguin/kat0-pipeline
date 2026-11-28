@@ -9,7 +9,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::{error::Error, time::Duration};
+use std::{
+    env,
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use kat0_pipeline_reporter::{
     BoxError, RunResult, TypedFailure, execute, protocol::model::FailureKind,
@@ -81,6 +87,20 @@ impl FirefoxSession {
         }
     }
 
+    /// Locates and validates a pinned Playwright Firefox executable for `revision`
+    /// (for example `"1495"` or `"firefox-1495"`), respecting `PLAYWRIGHT_BROWSERS_PATH`
+    /// when set and returning [`FailureKind::Startup`] if missing or non-executable.
+    pub fn pinned_executable(revision: &str) -> RunResult<PathBuf> {
+        let env_root = env::var_os("PLAYWRIGHT_BROWSERS_PATH")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty() && path != Path::new("0"));
+        resolve_pinned_executable(
+            revision,
+            env_root.as_deref(),
+            default_browsers_root().as_deref(),
+        )
+    }
+
     /// Returns a reference to the running Firefox [`Browser`].
     pub fn browser(&self) -> &Browser {
         &self.browser
@@ -94,14 +114,106 @@ impl FirefoxSession {
     }
 }
 
+fn default_browsers_root() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches/ms-playwright"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        env::var_os("XDG_CACHE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(|cache| PathBuf::from(cache).join("ms-playwright"))
+            .or_else(|| {
+                env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/ms-playwright"))
+            })
+    }
+    #[cfg(windows)]
+    {
+        env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(|dir| PathBuf::from(dir).join("ms-playwright"))
+            .or_else(|| {
+                env::var_os("USERPROFILE")
+                    .map(|home| PathBuf::from(home).join(r"AppData\Local\ms-playwright"))
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+fn resolve_pinned_executable(
+    revision: &str,
+    env_browsers_root: Option<&Path>,
+    default_root: Option<&Path>,
+) -> RunResult<PathBuf> {
+    let normalized = revision.strip_prefix("firefox-").unwrap_or(revision);
+    if normalized.is_empty()
+        || normalized.len() > 64
+        || !normalized
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(TypedFailure::startup(format!(
+            "Invalid Playwright Firefox revision {revision:?}: expected ASCII [A-Za-z0-9_-]"
+        ))
+        .boxed());
+    }
+    let root = env_browsers_root.or(default_root).ok_or_else(|| {
+        TypedFailure::startup(
+            "Unable to determine Playwright browser cache directory (set PLAYWRIGHT_BROWSERS_PATH)",
+        )
+        .boxed()
+    })?;
+
+    let relative = if cfg!(target_os = "macos") {
+        Path::new("firefox/Nightly.app/Contents/MacOS/firefox")
+    } else if cfg!(windows) {
+        Path::new("firefox/firefox.exe")
+    } else {
+        Path::new("firefox/firefox")
+    };
+    let executable = root.join(format!("firefox-{normalized}")).join(relative);
+
+    let metadata = fs::metadata(&executable).map_err(|error| {
+        TypedFailure::startup(format!(
+            "Pinned Playwright Firefox revision {normalized:?} not found at {}: {error}. \
+             Install browsers via playwright_rs::install_browsers.",
+            executable.display()
+        ))
+        .boxed()
+    })?;
+    if !metadata.is_file() {
+        return Err(TypedFailure::startup(format!(
+            "Pinned Playwright Firefox path is not a regular file: {}",
+            executable.display()
+        ))
+        .boxed());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(TypedFailure::startup(format!(
+                "Pinned Playwright Firefox binary is not executable: {}",
+                executable.display()
+            ))
+            .boxed());
+        }
+    }
+    Ok(executable)
+}
+
 /// Opens an isolated [`BrowserContext`], executes `work`, and guarantees `context.close()`.
-pub async fn with_context(
+pub async fn with_context<T>(
     browser: &Browser,
     options: Option<BrowserContextOptions>,
     open_timeout: Duration,
     close_timeout: Duration,
-    work: impl AsyncFnOnce(&BrowserContext) -> RunResult,
-) -> RunResult {
+    work: impl AsyncFnOnce(&BrowserContext) -> RunResult<T>,
+) -> RunResult<T> {
     let context = match options {
         Some(options) => {
             execute::within(
@@ -122,13 +234,13 @@ pub async fn with_context(
 
 /// Opens an isolated [`BrowserContext`] and a fresh [`Page`], executes `work`, and guarantees
 /// `context.close()`.
-pub async fn with_page(
+pub async fn with_page<T>(
     browser: &Browser,
     options: Option<BrowserContextOptions>,
     open_timeout: Duration,
     close_timeout: Duration,
-    work: impl AsyncFnOnce(Page) -> RunResult,
-) -> RunResult {
+    work: impl AsyncFnOnce(Page) -> RunResult<T>,
+) -> RunResult<T> {
     with_context(
         browser,
         options,
@@ -193,6 +305,50 @@ mod tests {
         assert_eq!(
             reporter_classify(assertion.as_ref()),
             FailureKind::Assertion
+        );
+    }
+
+    #[test]
+    fn pinned_executable_validates_revision_existence_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Reject path traversal and empty revisions as Startup failures.
+        for bad in ["", "../etc", "1495/../../bin/sh", "rev with spaces"] {
+            let err = resolve_pinned_executable(bad, Some(dir.path()), None).unwrap_err();
+            assert_eq!(reporter_classify(err.as_ref()), FailureKind::Startup);
+        }
+
+        // Missing binary returns Startup failure.
+        let missing = resolve_pinned_executable("1495", Some(dir.path()), None).unwrap_err();
+        assert_eq!(reporter_classify(missing.as_ref()), FailureKind::Startup);
+
+        let rel = if cfg!(target_os = "macos") {
+            "firefox-1495/firefox/Nightly.app/Contents/MacOS/firefox"
+        } else if cfg!(windows) {
+            "firefox-1495/firefox/firefox.exe"
+        } else {
+            "firefox-1495/firefox/firefox"
+        };
+        let bin = dir.path().join(rel);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+            let non_exec = resolve_pinned_executable("1495", Some(dir.path()), None).unwrap_err();
+            assert_eq!(reporter_classify(non_exec.as_ref()), FailureKind::Startup);
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(
+            resolve_pinned_executable("1495", Some(dir.path()), None).unwrap(),
+            bin
+        );
+        assert_eq!(
+            resolve_pinned_executable("firefox-1495", None, Some(dir.path())).unwrap(),
+            bin
         );
     }
 }

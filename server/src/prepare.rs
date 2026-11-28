@@ -6,6 +6,15 @@ use std::{
     path::{Path, PathBuf, absolute},
 };
 
+/// Destination layout for published run artifacts (`snapshot.json` and optional `index.html`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputTarget {
+    /// Create a unique `run-*/` directory beneath this root.
+    ReportRoot(PathBuf),
+    /// Write `snapshot.json` and `index.html` directly into this empty/new directory.
+    FlatDir(PathBuf),
+}
+
 #[derive(Debug)]
 pub struct ReserveError {
     root: PathBuf,
@@ -26,6 +35,69 @@ impl fmt::Display for ReserveError {
 impl Error for ReserveError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.source)
+    }
+}
+
+/// Verifies before executing a child command that a flat `--output-dir` is either missing
+/// or an existing empty directory so existing artifacts are never overwritten.
+pub async fn validate_flat_output_dir(output_dir: &Path) -> Result<(), ReserveError> {
+    let dir = output_dir.to_owned();
+    tokio::task::spawn_blocking(move || check_flat_dir_empty(&dir, false))
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result)
+        .map_err(|source| ReserveError {
+            root: output_dir.to_owned(),
+            source,
+        })
+}
+
+/// Prepares the output destination (`index.html` target path) according to [`OutputTarget`].
+pub async fn prepare_output(target: &OutputTarget) -> Result<PathBuf, ReserveError> {
+    match target {
+        OutputTarget::ReportRoot(root) => reserve_report(root).await,
+        OutputTarget::FlatDir(output_dir) => {
+            let dir = output_dir.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let dir = absolute(dir)?;
+                check_flat_dir_empty(&dir, true)?;
+                Ok(dir.join("index.html"))
+            })
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+            .map_err(|source| ReserveError {
+                root: output_dir.to_owned(),
+                source,
+            })
+        }
+    }
+}
+
+fn check_flat_dir_empty(dir: &Path, create_if_missing: bool) -> io::Result<()> {
+    match fs::metadata(dir) {
+        Ok(metadata) => {
+            if !metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Output path exists and is not a directory",
+                ));
+            }
+            if fs::read_dir(dir)?.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Refusing to write into non-empty --output-dir",
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if create_if_missing {
+                fs::create_dir_all(dir)?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -75,5 +147,36 @@ mod tests {
         tokio::fs::write(&root, b"existing file").await.unwrap();
         assert!(reserve_report(&root).await.is_err());
         assert_eq!(tokio::fs::read(&root).await.unwrap(), b"existing file");
+    }
+
+    #[tokio::test]
+    async fn flat_output_dir_creates_missing_accepts_empty_and_rejects_non_empty() {
+        let scratch = tempfile::tempdir().unwrap();
+
+        let fresh = scratch.path().join("nested/flat-out");
+        validate_flat_output_dir(&fresh).await.unwrap();
+        assert!(!fresh.exists());
+        let html = prepare_output(&OutputTarget::FlatDir(fresh.clone()))
+            .await
+            .unwrap();
+        assert_eq!(html, fresh.join("index.html"));
+        assert!(fresh.is_dir());
+
+        // Existing empty directory is accepted.
+        validate_flat_output_dir(&fresh).await.unwrap();
+
+        // Non-empty directory is refused without touching existing files.
+        let marker = fresh.join("existing.txt");
+        tokio::fs::write(&marker, b"keep").await.unwrap();
+        assert!(validate_flat_output_dir(&fresh).await.is_err());
+        assert!(
+            prepare_output(&OutputTarget::FlatDir(fresh.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(tokio::fs::read(&marker).await.unwrap(), b"keep");
+
+        // Regular file is refused.
+        assert!(validate_flat_output_dir(&marker).await.is_err());
     }
 }

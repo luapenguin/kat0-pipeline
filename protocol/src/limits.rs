@@ -30,3 +30,11 @@ pub const MAX_TOTAL_CASES: usize = 2_048;
 pub const MAX_TOTAL_STEPS: usize = 8_192;
 /// Maximum number of typed failures retained in memory by [`crate::v3::RunState`].
 pub const MAX_RECORDED_FAILURES: usize = 1_024;
+/// Maximum number of attachments allowed on a single job, case, or step.
+pub const MAX_ATTACHMENTS_PER_ITEM: usize = 8;
+/// Maximum total number of attachments allowed across an entire pipeline run.
+pub const MAX_TOTAL_ATTACHMENTS: usize = 256;
+/// Maximum UTF-8 byte length for an attachment relative path.
+pub const MAX_ATTACHMENT_PATH_BYTES: usize = 256;
+/// Maximum UTF-8 byte length for an attachment MIME type.
+pub const MAX_ATTACHMENT_MIME_BYTES: usize = 64;
