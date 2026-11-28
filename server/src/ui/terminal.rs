@@ -32,8 +32,9 @@ const MAX_JOB_COL_WIDTH: usize = 28;
 const DURATION_COL_WIDTH: usize = 8;
 
 /// Stage-grouped, column-aligned live terminal presenter.
-/// Uses single-line in-place ANSI updates when attached to a TTY (preventing line-wrap
-/// corruption on `\r\x1b[K`) and untruncated plain aligned lines in CI/redirected logs.
+/// Uses single-line in-place ANSI updates when attached to an interactive TTY (preventing
+/// line-wrap corruption on `\r\x1b[K`) and untruncated plain aligned lines in non-TTY,
+/// `TERM=dumb`, or `CI` logs.
 pub struct TerminalPresenter<W: Write = io::Stdout> {
     writer: W,
     is_tty: bool,
@@ -51,7 +52,10 @@ pub struct TerminalPresenter<W: Write = io::Stdout> {
 impl TerminalPresenter<io::Stdout> {
     pub fn stdout_with_options(verbose: bool) -> Self {
         let stdout = io::stdout();
-        let is_tty = stdout.is_terminal();
+        let term = env::var("TERM").ok();
+        let ci = env::var("CI").ok();
+        let is_tty =
+            should_use_interactive_tty(stdout.is_terminal(), term.as_deref(), ci.as_deref());
         let width = if is_tty {
             detect_terminal_width()
         } else {
@@ -492,6 +496,26 @@ struct RowSpec<'a> {
     meta: &'a str,
 }
 
+fn should_use_interactive_tty(stdout_is_tty: bool, term: Option<&str>, ci: Option<&str>) -> bool {
+    if !stdout_is_tty {
+        return false;
+    }
+    if term.is_some_and(|value| value.trim().eq_ignore_ascii_case("dumb")) {
+        return false;
+    }
+    if ci.is_some_and(is_truthy_env) {
+        return false;
+    }
+    true
+}
+
+fn is_truthy_env(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("0")
+        && !trimmed.eq_ignore_ascii_case("false")
+}
+
 fn detect_terminal_width() -> usize {
     if let Ok(raw) = env::var("COLUMNS")
         && let Ok(cols) = raw.trim().parse::<usize>()
@@ -765,6 +789,105 @@ mod tests {
         tty.on_finish(&tty_state, None);
         let tty_out = String::from_utf8(tty.into_inner()).unwrap();
         assert!(tty_out.contains("› Apply"));
+    }
+
+    #[test]
+    fn interactive_tty_detection_disables_redraw_for_non_tty_dumb_term_and_ci() {
+        assert!(!should_use_interactive_tty(
+            false,
+            Some("xterm-256color"),
+            None
+        ));
+        assert!(!should_use_interactive_tty(true, Some("dumb"), None));
+        assert!(!should_use_interactive_tty(true, Some(" DUMB "), None));
+        assert!(!should_use_interactive_tty(
+            true,
+            Some("xterm-256color"),
+            Some("true")
+        ));
+        assert!(!should_use_interactive_tty(
+            true,
+            Some("xterm-256color"),
+            Some("1")
+        ));
+        assert!(!should_use_interactive_tty(true, None, Some("yes")));
+
+        assert!(should_use_interactive_tty(
+            true,
+            Some("xterm-256color"),
+            None
+        ));
+        assert!(should_use_interactive_tty(
+            true,
+            Some("xterm-256color"),
+            Some("")
+        ));
+        assert!(should_use_interactive_tty(
+            true,
+            Some("xterm-256color"),
+            Some("0")
+        ));
+        assert!(should_use_interactive_tty(
+            true,
+            Some("xterm-256color"),
+            Some("false")
+        ));
+        assert!(should_use_interactive_tty(
+            true,
+            Some("xterm-256color"),
+            Some("FALSE")
+        ));
+        assert!(should_use_interactive_tty(true, None, None));
+    }
+
+    #[test]
+    fn non_tty_prints_full_case_titles_without_running_carriage_returns() {
+        let lines = [
+            r#"{"type":"run_started","schema_version":3,"workers":1,"definition":{"title":"Access","description":"CI log cleanliness","columns":[{"title":"Regression","jobs":[{"id":"access","title":"Access management","is_test":true,"dependencies":[],"steps":[],"cases":[{"id":"c1","title":"Access management loads authenticated editors and custom viewer permissions","steps":[]},{"id":"c2","title":"Access editors, custom viewers, and role revocation keep audit history","steps":[]}]}]}]}}"#,
+            r#"{"type":"job_started","job_id":"access","at_ms":0}"#,
+            r#"{"type":"case_started","job_id":"access","case_id":"c1","at_ms":0}"#,
+            r#"{"type":"step_started","job_id":"access","case_id":"c1","step_id":"s1","title":"Open permissions tab","at_ms":10}"#,
+            r#"{"type":"step_finished","job_id":"access","case_id":"c1","step_id":"s1","status":"passed","at_ms":50}"#,
+            r#"{"type":"case_finished","job_id":"access","case_id":"c1","status":"passed","at_ms":60}"#,
+            r#"{"type":"case_started","job_id":"access","case_id":"c2","at_ms":60}"#,
+            r#"{"type":"case_finished","job_id":"access","case_id":"c2","status":"failed","at_ms":120}"#,
+            r#"{"type":"job_finished","job_id":"access","status":"failed","at_ms":120}"#,
+            r#"{"type":"run_finished","status":"failed","elapsed_ms":120}"#,
+        ];
+        let mut state = RunState::start(decode_line(lines[0]).unwrap()).unwrap();
+        // Narrow nominal width ensures non-TTY mode never falls back to TTY truncation.
+        let mut presenter = TerminalPresenter::with_width(Vec::new(), false, MIN_TTY_WIDTH);
+        presenter.on_start(&state);
+        for line in &lines[1..] {
+            let event = decode_line(line).unwrap();
+            state.apply(event.clone()).unwrap();
+            presenter.on_event(&event, &state);
+        }
+        presenter.on_finish(&state, None);
+        let output = String::from_utf8(presenter.into_inner()).unwrap();
+
+        assert!(
+            !output.contains('\r'),
+            "non-TTY log must not emit CR redraws"
+        );
+        assert!(
+            !output.contains('\x1b'),
+            "non-TTY log must not emit ANSI escapes"
+        );
+        assert!(
+            !output.contains("running"),
+            "non-TTY log must omit intermediate running lines"
+        );
+        assert!(
+            !output.contains('…'),
+            "non-TTY log must not truncate titles"
+        );
+        assert!(output.contains(
+            "✓   1  Access management  Access management loads authenticated editors and custom viewer permissions"
+        ));
+        assert!(output.contains(
+            "✘   2  Access management  Access editors, custom viewers, and role revocation keep audit history"
+        ));
     }
 
     #[test]
