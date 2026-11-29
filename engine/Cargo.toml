@@ -17,6 +17,7 @@ kat0-pipeline-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

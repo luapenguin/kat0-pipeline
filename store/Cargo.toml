@@ -7,17 +7,21 @@ license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/kat0-pipeline-store"
 readme.workspace = true
-description = "Local content-addressed artifact store (CAS) with SHA-256 verification, atomic staging, quotas, and TTL pruning for kat0-pipeline"
-keywords = ["pipeline", "artifacts", "cas", "sha256", "storage"]
+description = "Local content-addressed artifact store (CAS), SQLite run history index, and encrypted secrets vault for kat0-pipeline"
+keywords = ["pipeline", "artifacts", "sqlite", "history", "secrets"]
 categories = ["development-tools::testing", "filesystem"]
 include = ["Cargo.toml", "LICENSE", "src/**"]
 
 [dependencies]
+chacha20poly1305.workspace = true
+getrandom.workspace = true
 kat0-pipeline-engine.workspace = true
 kat0-pipeline-protocol.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

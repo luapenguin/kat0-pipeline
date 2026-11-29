@@ -17,7 +17,7 @@ default-members = ["server"]
 [workspace.package]
 version = "0.5.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "AGPL-3.0-only"
 repository = "https://github.com/luapenguin/kat0-pipeline"
 readme = "README.md"
@@ -34,6 +34,10 @@ toml = { version = "1", default-features = false, features = ["parse", "serde"] 
 leptos = { version = "=0.8.20", default-features = false }
 tempfile = "3"
 tokio = { version = "1", default-features = false }
+zeroize = { version = "1", features = ["derive"] }
+getrandom = "0.4"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

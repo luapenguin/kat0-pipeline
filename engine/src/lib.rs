@@ -48,11 +48,14 @@ pub mod artifact;
 pub mod dag;
 pub mod error;
 pub mod expr;
+pub mod flaky;
+pub mod history;
 pub mod matrix;
 pub mod merge;
 pub mod rerun;
 pub mod retry;
 pub mod reusable;
+pub mod secret;
 pub mod sha256;
 pub mod shard;
 pub mod workflow;
@@ -71,6 +74,14 @@ pub use artifact::{
 pub use dag::{DagJobSpec, DagPlan, DagScheduler, JobOutcome, ScheduleAction, SchedulerOptions};
 pub use error::EngineError;
 pub use expr::{Condition, EvalContext};
+pub use flaky::{
+    CaseRunObservation, DEFAULT_FLAKY_THRESHOLD, DEFAULT_FLAKY_WINDOW, FlakyCaseStats, FlakyReport,
+    QUARANTINE_SCHEMA_VERSION, QuarantineEntry, QuarantinePolicy, analyze_flaky_history,
+};
+pub use history::{
+    CaseRunRecord, CaseStatusChange, DurationDelta, HistoryDiff, HistoryFilter, JobRunRecord,
+    RunDetail, RunRecord, compute_history_diff,
+};
 pub use kat0_pipeline_protocol as protocol;
 pub use matrix::{ExpandedMatrixEntry, MatrixSpec, interpolate_matrix};
 pub use merge::merge_snapshots;
@@ -82,6 +93,10 @@ pub use reusable::{
     MemoryWorkflowSource, WORKFLOW_LOCKFILE_SCHEMA_VERSION, WorkflowInputSpec, WorkflowLockEntry,
     WorkflowLockfile, WorkflowOutputSpec, WorkflowSource, interpolate_inputs,
     normalize_workflow_ref, resolve_workflow,
+};
+pub use secret::{
+    MemorySecretProvider, REDACTED_MARKER, SecretAuditRecord, SecretProvider, SecretRedactor,
+    SecretString, resolve_job_secrets, validate_secret_name, validate_secret_value,
 };
 pub use shard::{ShardItem, ShardSpec, ShardStrategy, assign_shard, durations_from_snapshot};
 pub use workflow::{

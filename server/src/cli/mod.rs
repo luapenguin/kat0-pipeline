@@ -6,11 +6,14 @@ use crate::RunResult;
 
 mod exec;
 mod export;
+mod history;
 mod live;
 mod merge;
 mod preview;
 mod publication;
 mod run;
+mod stats;
+mod vault;
 
 const VERSION_LINE: &str = concat!(
     "kat0-pipeline ",
@@ -30,6 +33,9 @@ COMMANDS:
     exec      Execute a declarative TOML or JSON workflow DAG with matrix, sharding, conditions, and retries
     merge     Merge multiple sharded v2 snapshot JSON files into a single snapshot, HTML report, and JUnit XML
     export    Export a validated v2 snapshot JSON file to CI formats (JUnit XML)
+    history   List, inspect, diff, and prune persisted SQLite run history
+    stats     Compute historical flaky test scores across recent runs
+    vault     Manage encrypted local secrets (ChaCha20-Poly1305)
     sample    Generate a standalone offline sample HTML report (no tests executed)
     import    Import a finished v1 or v2 JSON result into a standalone HTML report
     serve     Serve a v2 snapshot JSON file on loopback with SSE live updates
@@ -58,13 +64,16 @@ USAGE:
 Validates a v2 snapshot JSON file, serves the interactive panel over loopback HTTP/SSE,
 prints the origin URL to stdout, and shuts down cleanly on stdin EOF.";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Action {
     Print(&'static str),
-    Run(run::RunCommand),
+    Run(Box<run::RunCommand>),
     Exec(Box<exec::ExecCommand>),
     Merge(merge::MergeCommand),
     Export(export::ExportCommand),
+    History(history::HistoryCommand),
+    Stats(stats::StatsCommand),
+    Vault(vault::VaultCommand),
     Sample,
     Import(OsString),
     Serve(OsString),
@@ -77,10 +86,13 @@ pub(crate) async fn dispatch() -> RunResult {
             println!("{text}");
             Ok(())
         }
-        Action::Run(command) => run::execute(command).await,
+        Action::Run(command) => run::execute(*command).await,
         Action::Exec(command) => exec::execute(*command).await,
         Action::Merge(command) => merge::execute(command).await,
         Action::Export(command) => export::execute(command).await,
+        Action::History(command) => history::execute(command).await,
+        Action::Stats(command) => stats::execute(command).await,
+        Action::Vault(command) => vault::execute(command).await,
         Action::Sample => preview::report().await,
         Action::Import(path) => publication::import_report(Path::new(&path)).await,
         Action::Serve(path) => live::serve(Path::new(&path)).await,
@@ -103,6 +115,9 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
             [sub] if sub == "exec" => Ok(Action::Print(exec::HELP)),
             [sub] if sub == "merge" => Ok(Action::Print(merge::HELP)),
             [sub] if sub == "export" => Ok(Action::Print(export::HELP)),
+            [sub] if sub == "history" => Ok(Action::Print(history::HELP)),
+            [sub] if sub == "stats" => Ok(Action::Print(stats::HELP)),
+            [sub] if sub == "vault" => Ok(Action::Print(vault::HELP)),
             [sub] if sub == "sample" => Ok(Action::Print(SAMPLE_HELP)),
             [sub] if sub == "import" => Ok(Action::Print(IMPORT_HELP)),
             [sub] if sub == "serve" => Ok(Action::Print(SERVE_HELP)),
@@ -110,7 +125,7 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         },
         [cmd, rest @ ..] if cmd == "run" => match run::parse(rest)? {
             run::ParsedRun::Help => Ok(Action::Print(run::HELP)),
-            run::ParsedRun::Command(parsed) => Ok(Action::Run(parsed)),
+            run::ParsedRun::Command(parsed) => Ok(Action::Run(Box::new(parsed))),
         },
         [cmd, rest @ ..] if cmd == "exec" => match exec::parse(rest)? {
             exec::ParsedExec::Help => Ok(Action::Print(exec::HELP)),
@@ -123,6 +138,18 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         [cmd, rest @ ..] if cmd == "export" => match export::parse(rest)? {
             export::ParsedExport::Help => Ok(Action::Print(export::HELP)),
             export::ParsedExport::Command(parsed) => Ok(Action::Export(parsed)),
+        },
+        [cmd, rest @ ..] if cmd == "history" => match history::parse(rest)? {
+            history::ParsedHistory::Help => Ok(Action::Print(history::HELP)),
+            history::ParsedHistory::Command(parsed) => Ok(Action::History(parsed)),
+        },
+        [cmd, rest @ ..] if cmd == "stats" => match stats::parse(rest)? {
+            stats::ParsedStats::Help => Ok(Action::Print(stats::HELP)),
+            stats::ParsedStats::Command(parsed) => Ok(Action::Stats(parsed)),
+        },
+        [cmd, rest @ ..] if cmd == "vault" => match vault::parse(rest)? {
+            vault::ParsedVault::Help => Ok(Action::Print(vault::HELP)),
+            vault::ParsedVault::Command(parsed) => Ok(Action::Vault(parsed)),
         },
         [cmd] if cmd == "sample" => Ok(Action::Sample),
         [cmd, flag] if cmd == "sample" && is_help(flag) => Ok(Action::Print(SAMPLE_HELP)),

@@ -29,7 +29,8 @@ OPTIONS:
     --junit <FILE>              Also export results as JUnit XML to <FILE> (refuses overwriting existing files)
     --fail-fast                 Set KAT0_PIPELINE_FAIL_FAST=1 so producers stop on the first failure
     --shard <K/N>               Set KAT0_PIPELINE_SHARD=<K/N> for deterministic sharded execution
-    --rerun-failed <SNAPSHOT>   Compute a rerun plan from a prior v2 snapshot and pass it via KAT0_PIPELINE_SELECTION_FILE
+    --rerun-failed <SNAPSHOT>   Compute a rerun plan from a prior v2 snapshot (or `latest` with --history-db) and pass it via KAT0_PIPELINE_SELECTION_FILE
+    --history-db <PATH>         Persist run metrics into SQLite history DB (stateless if omitted)
     --verbose                   Show individual step lines in terminal output
     --grace-ms <MS>             Loopback server grace period after completion (0..=60000, default 2000)
     --shutdown-grace-ms <MS>    Grace period after SIGINT/SIGTERM for child Cleanup (0..=120000, default 15000)
@@ -49,6 +50,7 @@ pub(super) struct RunCommand {
     pub(super) fail_fast: bool,
     pub(super) shard: Option<ShardSpec>,
     pub(super) rerun_failed: Option<PathBuf>,
+    pub(super) history_db: Option<PathBuf>,
     pub(super) verbose: bool,
     pub(super) grace: Duration,
     pub(super) shutdown_grace: Duration,
@@ -65,6 +67,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
     let mut fail_fast = false;
     let mut shard: Option<ShardSpec> = None;
     let mut rerun_failed: Option<PathBuf> = None;
+    let mut history_db: Option<PathBuf> = None;
     let mut verbose = false;
     let mut grace = DEFAULT_GRACE_PERIOD;
     let mut shutdown_grace = DEFAULT_SHUTDOWN_GRACE;
@@ -116,6 +119,13 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
                     .get(index + 1)
                     .ok_or_else(|| "Missing snapshot path for --rerun-failed".to_owned())?;
                 rerun_failed = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--history-db") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing path for --history-db".to_owned())?;
+                history_db = Some(PathBuf::from(value));
                 index += 2;
             }
             Some("--verbose") => {
@@ -207,6 +217,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
         fail_fast,
         shard,
         rerun_failed,
+        history_db,
         verbose,
         grace,
         shutdown_grace,
@@ -224,6 +235,7 @@ pub(super) async fn execute(parsed: RunCommand) -> RunResult {
     options.fail_fast = parsed.fail_fast;
     options.shard = parsed.shard;
     options.rerun_failed = parsed.rerun_failed;
+    options.history_db = parsed.history_db;
     options.verbose = parsed.verbose;
     options.junit_path = parsed.junit_path;
     if parsed.no_open {

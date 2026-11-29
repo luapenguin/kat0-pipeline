@@ -40,8 +40,16 @@
 #![warn(missing_docs)]
 
 pub mod cas;
+pub mod history;
+pub mod vault;
 
 pub use cas::{LocalCasStore, RUN_ARTIFACTS_MANIFEST_SCHEMA_VERSION, RunArtifactsManifest};
+pub use history::{HISTORY_SCHEMA_VERSION, HistoryStore, PruneReport, RunMetadata};
 pub use kat0_pipeline_engine::{
     ArtifactDescriptor, ArtifactPutRequest, ArtifactQuota, ArtifactStore, EngineError,
+    SecretAuditRecord, SecretProvider, SecretString,
+};
+pub use vault::{
+    ChainedSecretProvider, DEFAULT_PBKDF2_ITERATIONS, EncryptedVaultProvider, EnvAllowlistProvider,
+    VAULT_KEY_ENV, VAULT_SCHEMA_VERSION, VaultEnvelope, decrypt_envelope_json,
 };

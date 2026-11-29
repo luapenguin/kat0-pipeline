@@ -35,9 +35,11 @@ OPTIONS:
     --shard <K/N>               Run only deterministic shard K of N (e.g. 2/4)
     --shard-strategy <MODE>     Sharding strategy: hash (default), round-robin, or duration
     --shard-timings <SNAPSHOT>  Prior v2 snapshot JSON supplying durations for --shard-strategy duration
-    --rerun-failed <SNAPSHOT>   Rerun only failed/cancelled jobs from a prior v2 snapshot plus transitive needs
+    --rerun-failed <SNAPSHOT>   Rerun only failed/cancelled jobs from a prior v2 snapshot (or `latest` with --history-db)
     --artifact-store <DIR>      Directory for the local content-addressed artifact store (CAS)
     --lockfile <FILE>           SHA-256 lockfile pinning reusable workflows (defaults to .kat0/workflows.lock if present)
+    --history-db <PATH>         Persist run metrics/audit into SQLite history DB (e.g. .kat0/history.db; stateless if omitted)
+    --vault <FILE>              Encrypted local secrets vault (ChaCha20-Poly1305; key via KAT0_PIPELINE_VAULT_KEY)
     --var <KEY=VALUE>           Set or override a workflow variable exposed via vars.<KEY> (repeatable)
     --verbose                   Show individual step lines in terminal output
     --grace-ms <MS>             Loopback server grace period after completion (0..=60000, default 2000)
@@ -63,6 +65,8 @@ pub(super) struct ExecCommand {
     pub(super) rerun_failed: Option<PathBuf>,
     pub(super) artifact_store: Option<PathBuf>,
     pub(super) lockfile_path: Option<PathBuf>,
+    pub(super) history_db: Option<PathBuf>,
+    pub(super) vault_path: Option<PathBuf>,
     pub(super) vars: BTreeMap<String, String>,
     pub(super) verbose: bool,
     pub(super) grace: Duration,
@@ -84,6 +88,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
     let mut rerun_failed: Option<PathBuf> = None;
     let mut artifact_store: Option<PathBuf> = None;
     let mut lockfile_path: Option<PathBuf> = None;
+    let mut history_db: Option<PathBuf> = None;
+    let mut vault_path: Option<PathBuf> = None;
     let mut vars = BTreeMap::new();
     let mut verbose = false;
     let mut grace = DEFAULT_GRACE_PERIOD;
@@ -183,6 +189,20 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
                     .get(index + 1)
                     .ok_or_else(|| "Missing path for --lockfile".to_owned())?;
                 lockfile_path = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--history-db") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing path for --history-db".to_owned())?;
+                history_db = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--vault") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing path for --vault".to_owned())?;
+                vault_path = Some(PathBuf::from(value));
                 index += 2;
             }
             Some("--var") => {
@@ -298,6 +318,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
         rerun_failed,
         artifact_store,
         lockfile_path,
+        history_db,
+        vault_path,
         vars,
         verbose,
         grace,
@@ -322,6 +344,8 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
     options.rerun_failed = parsed.rerun_failed;
     options.artifact_store = parsed.artifact_store;
     options.lockfile_path = parsed.lockfile_path;
+    options.history_db = parsed.history_db;
+    options.vault_path = parsed.vault_path;
     options.vars_override = parsed.vars;
     options.verbose = parsed.verbose;
     options.junit_path = parsed.junit_path;

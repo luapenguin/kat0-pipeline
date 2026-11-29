@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     process::{ExitStatus, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use kat0_pipeline_engine::{ShardSpec, compute_rerun_plan};
@@ -16,6 +16,7 @@ use kat0_pipeline_protocol::{
     v2,
     v3::{RecordedFailure, RunState},
 };
+use kat0_pipeline_store::{HistoryStore, RunMetadata};
 use tokio::{process::Command, sync::mpsc, time::Sleep};
 
 use crate::{
@@ -49,6 +50,7 @@ pub struct RunOptions {
     pub fail_fast: bool,
     pub shard: Option<ShardSpec>,
     pub rerun_failed: Option<PathBuf>,
+    pub history_db: Option<PathBuf>,
     pub verbose: bool,
     pub output: OutputTarget,
     pub junit_path: Option<PathBuf>,
@@ -69,6 +71,7 @@ impl RunOptions {
             fail_fast: false,
             shard: None,
             rerun_failed: None,
+            history_db: None,
             verbose: false,
             output,
             junit_path: None,
@@ -100,10 +103,33 @@ pub async fn execute(options: RunOptions) -> RunResult {
         None => None,
     };
 
-    // Validate --rerun-failed upfront and stage a private selection JSON file for the child.
-    let selection_guard = match &options.rerun_failed {
-        Some(snapshot_path) => {
-            let previous = wire::read(snapshot_path).await?;
+    let history_store = match &options.history_db {
+        Some(path) => Some(HistoryStore::open(path)?),
+        None => None,
+    };
+
+    // Validate --rerun-failed upfront (supports `<SNAPSHOT>` or `latest` with --history-db)
+    // and stage a private selection JSON file for the child.
+    let (parent_run_id, selection_guard) = match &options.rerun_failed {
+        Some(target) => {
+            let (parent_id, snapshot_path) = if target.as_os_str() == "latest" {
+                let store = history_store.as_ref().ok_or(
+                    "--rerun-failed latest requires --history-db <PATH> to resolve the latest run",
+                )?;
+                let latest = store.latest_run()?.ok_or(
+                    "No previous runs recorded in history database for --rerun-failed latest",
+                )?;
+                let snap_str = latest.snapshot_path.ok_or_else(|| {
+                    format!(
+                        "Latest run {:?} has no persisted snapshot_path for --rerun-failed latest",
+                        latest.run_id
+                    )
+                })?;
+                (Some(latest.run_id), PathBuf::from(snap_str))
+            } else {
+                (None, target.clone())
+            };
+            let previous = wire::read(&snapshot_path).await?;
             let selection = compute_rerun_plan(&previous, previous.definition())?;
             let bytes = selection.encode_json()?;
             let dir = tempfile::Builder::new()
@@ -111,10 +137,14 @@ pub async fn execute(options: RunOptions) -> RunResult {
                 .tempdir()?;
             let file_path = dir.path().join("selection.json");
             tokio::fs::write(&file_path, bytes).await?;
-            Some((dir, file_path))
+            (parent_id, Some((dir, file_path)))
         }
-        None => None,
+        None => (None, None),
     };
+    let run_started_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
 
     let (socket, mut rx) = EventSocket::bind()?;
     let started_at = Instant::now();
@@ -269,6 +299,19 @@ pub async fn execute(options: RunOptions) -> RunResult {
             site: FailureSite::Report(snapshot_path.clone()),
             cause: error,
         });
+    } else if let Some(store) = &history_store {
+        let meta = RunMetadata {
+            run_id: format!("run-{run_started_unix_ms}"),
+            started_at_ms: run_started_unix_ms,
+            git_sha: None,
+            git_branch: None,
+            trigger: "run".to_owned(),
+            snapshot_path: Some(snapshot_path.display().to_string()),
+            parent_run_id,
+        };
+        if let Err(err) = store.record_run(&meta, state.snapshot(), &[], &[]) {
+            eprintln!("[kat0-pipeline] Failed to record run into history DB: {err}");
+        }
     }
     if let Some(junit_path) = &options.junit_path {
         let xml = junit::render(state.snapshot(), state.failures());
