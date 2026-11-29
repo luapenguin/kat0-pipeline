@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "total_bytes": 416088,
+  "total_bytes": 467548,
   "assets": [
     {
       "file": "panel.js",
@@ -9,13 +9,13 @@
     },
     {
       "file": "panel.wasm",
-      "bytes": 389187,
-      "sha256": "0133813e2f48430c58b19415adc5800865dc653936db3e70b780dd3adb0fc28c"
+      "bytes": 439593,
+      "sha256": "ac0e7a2356b5b6a7eb4ca35969ebcc8cb5d1cca23a7ac1185b8057fa0e7ae390"
     },
     {
       "file": "report.css",
-      "bytes": 7607,
-      "sha256": "0e75eee8ad0fce7e8ab9603270cb24d41926d4532f4e9a3bd6404bbb8bb75c9f"
+      "bytes": 8661,
+      "sha256": "f633e34cbb5fb02cf10fa3b0a101c46a5198fc5f75ed2a3c454da9236bd12c1d"
     }
   ]
 }

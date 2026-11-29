@@ -2,6 +2,8 @@
 
 //! Fluent builders for constructing and validating [`Definition`] topologies.
 
+use std::collections::BTreeMap;
+
 use crate::model::{Case, Column, Definition, DefinitionError, Job, Step};
 
 /// Builder for a validated [`Definition`].
@@ -120,6 +122,8 @@ impl StageBuilder {
             dependencies: Vec::new(),
             steps: Vec::new(),
             cases: Vec::new(),
+            matrix_group: None,
+            matrix_values: BTreeMap::new(),
         };
         configure(&mut job);
         self.jobs.push(Job {
@@ -129,6 +133,8 @@ impl StageBuilder {
             dependencies: job.dependencies,
             steps: job.steps,
             cases: job.cases,
+            matrix_group: job.matrix_group,
+            matrix_values: job.matrix_values,
         });
         self
     }
@@ -143,9 +149,22 @@ pub struct JobBuilder {
     dependencies: Vec<String>,
     steps: Vec<Step>,
     cases: Vec<Case>,
+    matrix_group: Option<String>,
+    matrix_values: BTreeMap<String, String>,
 }
 
 impl JobBuilder {
+    /// Assigns a logical matrix group identifier shared across jobs expanded from one matrix.
+    pub fn matrix_group(&mut self, group: impl Into<String>) -> &mut Self {
+        self.matrix_group = Some(group.into());
+        self
+    }
+
+    /// Assigns a matrix axis key/value pair for this job.
+    pub fn matrix_value(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
+        self.matrix_values.insert(key.into(), value.into());
+        self
+    }
     /// Declares a dependency on a job ID from an earlier stage.
     pub fn depends_on(&mut self, job_id: impl Into<String>) -> &mut Self {
         self.dependencies.push(job_id.into());

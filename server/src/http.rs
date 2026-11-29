@@ -387,6 +387,8 @@ mod tests {
                     dependencies: vec![],
                     steps: vec![],
                     cases: vec![],
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
                 }],
             }],
         };

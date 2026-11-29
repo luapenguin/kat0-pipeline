@@ -53,3 +53,17 @@ pub const MAX_JOB_OUTPUTS: usize = 64;
 pub const MAX_OUTPUT_VALUE_BYTES: usize = 4_096;
 /// Maximum byte size accepted for a declarative workflow document (TOML or JSON).
 pub const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
+/// Maximum number of axes declared in a single job matrix specification.
+pub const MAX_MATRIX_AXES: usize = 8;
+/// Maximum number of values allowed per matrix axis.
+pub const MAX_MATRIX_VALUES_PER_AXIS: usize = 32;
+/// Maximum number of expanded combinations allowed for a single matrix job.
+pub const MAX_MATRIX_COMBINATIONS: usize = 64;
+/// Maximum UTF-8 byte length for a matrix axis name.
+pub const MAX_MATRIX_KEY_BYTES: usize = 64;
+/// Maximum UTF-8 byte length for a matrix axis value.
+pub const MAX_MATRIX_VALUE_BYTES: usize = 128;
+/// Maximum total shard count accepted for deterministic sharding (`1..=MAX_SHARDS`).
+pub const MAX_SHARDS: u16 = 256;
+/// Maximum number of shard snapshot files accepted by a single `merge` operation.
+pub const MAX_MERGE_SNAPSHOTS: usize = 256;

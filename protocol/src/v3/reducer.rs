@@ -831,13 +831,25 @@ impl RunState {
             )));
         }
         complete_row(&mut job.row, status, at_ms, reason, job_id)?;
+        let inherited_reason = (status == TerminalStatus::Skipped)
+            .then_some(reason)
+            .flatten();
         for step_row in job.steps.values_mut() {
-            step_row.status.skip_if_pending();
+            if step_row.status == Status::Pending {
+                step_row.status = Status::Skipped;
+                step_row.skip_reason = inherited_reason;
+            }
         }
         for case in job.cases.values_mut() {
-            case.row.status.skip_if_pending();
+            if case.row.status == Status::Pending {
+                case.row.status = Status::Skipped;
+                case.row.skip_reason = inherited_reason;
+            }
             for step_row in case.steps.values_mut() {
-                step_row.status.skip_if_pending();
+                if step_row.status == Status::Pending {
+                    step_row.status = Status::Skipped;
+                    step_row.skip_reason = inherited_reason;
+                }
             }
         }
         if status == TerminalStatus::Failed {
@@ -1342,6 +1354,8 @@ mod tests {
                                 },
                             ],
                             cases: vec![],
+                            matrix_group: None,
+                            matrix_values: BTreeMap::new(),
                         }],
                     },
                     Column {
@@ -1357,6 +1371,8 @@ mod tests {
                                 title: "Case 1".into(),
                                 steps: vec![],
                             }],
+                            matrix_group: None,
+                            matrix_values: BTreeMap::new(),
                         }],
                     },
                 ],
@@ -1735,6 +1751,8 @@ mod tests {
                         dependencies: vec![],
                         steps: vec![],
                         cases: vec![],
+                        matrix_group: None,
+                        matrix_values: BTreeMap::new(),
                     })
                     .collect(),
             }],
@@ -1853,6 +1871,8 @@ mod tests {
                         dependencies: vec![],
                         steps: vec![],
                         cases: vec![],
+                        matrix_group: None,
+                        matrix_values: BTreeMap::new(),
                     })
                     .collect(),
             }],

@@ -152,6 +152,35 @@ button { color: inherit; font: inherit; cursor: pointer; }
 }
 .job-expander svg { inline-size: 1.125rem; }
 .job[aria-expanded="true"] .job-expander svg { transform: rotate(180deg); }
+.matrix-group {
+  border: 1px dashed var(--line);
+  border-radius: 1rem;
+  background: var(--background);
+  padding: .35rem;
+}
+.matrix-group-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .5rem;
+  inline-size: 100%;
+  min-block-size: 3.1rem;
+  padding: .3rem .4rem .3rem .65rem;
+  border: 1px solid var(--line);
+  border-radius: 99rem;
+  background: var(--surface);
+  color: var(--text);
+  text-align: start;
+}
+.matrix-group-header:hover { background: var(--hover); }
+.matrix-group-header[aria-expanded="true"] .job-expander svg { transform: rotate(180deg); }
+.matrix-group-text { display: flex; flex-direction: column; min-inline-size: 0; }
+.matrix-group-name { font-weight: 650; font-size: .95rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.matrix-group-summary { color: var(--muted); font-size: .75rem; }
+.matrix-group-jobs { margin-block-start: .5rem; }
+.matrix-group-jobs[hidden] { display: none; }
+.matrix-tags { display: flex; flex-wrap: wrap; gap: .3rem .45rem; margin: 0 .875rem .5rem; }
+.badge.matrix-tag { color: var(--text); background: var(--background); font-family: ui-monospace, monospace; font-weight: 500; }
 .list-panel, .timeline { max-inline-size: 48rem; padding: 1rem; }
 .list-panel > .job-list { max-inline-size: 27rem; }
 .list-panel > .progress + .progress { margin-block-start: .75rem; }

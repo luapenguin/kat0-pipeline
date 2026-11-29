@@ -150,7 +150,156 @@ pub(super) async fn check(browser: &Browser, renderer: &Renderer) -> TestResult 
         return Err("Exported JUnit XML did not contain expected testcase".into());
     }
 
-    check_declarative_exec_workflow(browser, renderer).await
+    check_declarative_exec_workflow(browser, renderer).await?;
+    check_matrix_shard_merge_and_rerun(browser, renderer).await
+}
+
+async fn check_matrix_shard_merge_and_rerun(browser: &Browser, renderer: &Renderer) -> TestResult {
+    let workflow_path = renderer.root().join("matrix-e2e.toml");
+    let fail_flag = renderer.root().join("matrix-beta-fail.flag");
+    fs::write(&fail_flag, b"fail").await?;
+    let flag_str = fail_flag
+        .to_str()
+        .ok_or("Flag path is not valid UTF-8")?
+        .replace('\\', "/");
+
+    let workflow = format!(
+        r#"
+schema_version = 1
+title = "Matrix Shard Merge E2E"
+description = "Verifies collapsible matrix groups, sharding, merge, and rerun-failed"
+workers = 2
+
+[jobs.prepare]
+title = "Prepare"
+stage = "Prepare"
+is_test = false
+steps = [{{ id = "init", title = "Init", run = "echo ready" }}]
+
+[jobs.suite]
+title = "Suite ${{{{ matrix.env }}}}"
+stage = "Verify"
+needs = ["prepare"]
+steps = [
+  {{ id = "run", title = "Run ${{{{ matrix.env }}}}", run = "if [ \"${{{{ matrix.env }}}}\" = \"beta\" ] && [ -f '{flag_str}' ]; then exit 1; else exit 0; fi" }},
+]
+
+[jobs.suite.matrix]
+max_parallel = 2
+
+[jobs.suite.matrix.axes]
+env = ["alpha", "beta", "gamma"]
+"#
+    );
+    fs::write(&workflow_path, workflow).await?;
+
+    let shard1_dir = renderer.root().join("matrix-shard-1");
+    let shard2_dir = renderer.root().join("matrix-shard-2");
+    // Round-robin over [suite__alpha, suite__beta, suite__gamma]:
+    // shard 1/2 owns alpha & gamma (passes); shard 2/2 owns beta (fails).
+    let _ = renderer
+        .exec_workflow_args(
+            &workflow_path,
+            &shard1_dir,
+            &["--shard", "1/2", "--shard-strategy", "round-robin"],
+            false,
+        )
+        .await?;
+    let _ = renderer
+        .exec_workflow_args(
+            &workflow_path,
+            &shard2_dir,
+            &["--shard", "2/2", "--shard-strategy", "round-robin"],
+            true,
+        )
+        .await?;
+
+    let merged_dir = renderer.root().join("matrix-merged");
+    let merged_junit = renderer.root().join("matrix-merged.xml");
+    let snap1 = shard1_dir.join("snapshot.json");
+    let snap2 = shard2_dir.join("snapshot.json");
+    let merged_html = renderer
+        .merge_snapshots(&[&snap1, &snap2], &merged_dir, &merged_junit, true)
+        .await?;
+
+    // Verify merged report in Firefox: collapsible matrix group + matrix axis tags.
+    check_panel(browser, ReportLocation::Saved(&merged_html), async |page| {
+        check_heading(
+            page,
+            "Matrix Shard Merge E2E",
+            "Verifies collapsible matrix groups, sharding, merge, and rerun-failed",
+        )
+        .await?;
+        expect(page.locator("#status:visible"))
+            .to_have_text("Failed")
+            .await?;
+
+        let group = page.locator(r#".matrix-group[data-matrix-group="suite"]"#);
+        expect(group.locator(".matrix-group-summary:visible"))
+            .to_contain_text("3 matrix · 1 failed")
+            .await?;
+        expect(page.locator("#panel-pipeline-job-suite__beta"))
+            .to_be_visible()
+            .await?;
+
+        // Collapse and expand the matrix group via its accessible header button.
+        let toggle = group.locator(".matrix-group-header");
+        toggle.click(None).await?;
+        expect(toggle.clone())
+            .to_have_attribute("aria-expanded", "false")
+            .await?;
+        expect(page.locator("#panel-pipeline-job-suite__beta"))
+            .to_be_hidden()
+            .await?;
+
+        toggle.click(None).await?;
+        expect(toggle)
+            .to_have_attribute("aria-expanded", "true")
+            .await?;
+        expect(page.locator("#panel-pipeline-job-suite__beta"))
+            .to_be_visible()
+            .await?;
+
+        // Open details for suite__beta and verify matrix axis tag pill renders.
+        page.locator("#panel-pipeline-job-suite__beta")
+            .click(None)
+            .await?;
+        expect(page.locator("#timeline .matrix-tag:visible"))
+            .to_have_text("env=beta")
+            .await?;
+        Ok(())
+    })
+    .await?;
+
+    // Fix beta and run --rerun-failed against the merged snapshot.
+    fs::remove_file(&fail_flag).await?;
+    let merged_snap = merged_dir.join("snapshot.json");
+    let merged_snap_str = merged_snap
+        .to_str()
+        .ok_or("Merged snapshot path is not valid UTF-8")?;
+    let rerun_dir = renderer.root().join("matrix-rerun");
+    let rerun_html = renderer
+        .exec_workflow_args(
+            &workflow_path,
+            &rerun_dir,
+            &["--rerun-failed", merged_snap_str],
+            false,
+        )
+        .await?;
+
+    check_panel(browser, ReportLocation::Saved(&rerun_html), async |page| {
+        expect(page.locator("#status:visible"))
+            .to_have_text("Passed")
+            .await?;
+        expect(page.locator("#panel-pipeline-job-suite__alpha .skip-reason:visible"))
+            .to_have_text("filtered")
+            .await?;
+        expect(page.locator("#panel-pipeline-job-suite__gamma .skip-reason:visible"))
+            .to_have_text("filtered")
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
 async fn check_declarative_exec_workflow(browser: &Browser, renderer: &Renderer) -> TestResult {

@@ -163,6 +163,78 @@ impl Renderer {
         Ok(())
     }
 
+    pub(super) async fn exec_workflow_args(
+        &self,
+        workflow: &Path,
+        output_dir: &Path,
+        extra_args: &[&str],
+        expect_failure: bool,
+    ) -> TestResult<PathBuf> {
+        let output = within(
+            CLI_TIMEOUT,
+            "exec workflow",
+            self.command()
+                .env("PIPELINE_NO_OPEN", "1")
+                .args(["exec", "--ui", "terminal", "--output-dir"])
+                .arg(output_dir)
+                .args(extra_args)
+                .arg(workflow)
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await?;
+        let ok = if expect_failure {
+            output.status.code().is_some_and(|code| code != 0)
+        } else {
+            output.status.success()
+        };
+        if !ok {
+            return Err(format!("kat0-pipeline exec unexpected status ({})", output.status).into());
+        }
+        let html = fs::canonicalize(output_dir.join("index.html")).await?;
+        if !html.starts_with(&self.root) || !html.is_file() {
+            return Err("kat0-pipeline exec did not generate index.html in --output-dir".into());
+        }
+        Ok(html)
+    }
+
+    pub(super) async fn merge_snapshots(
+        &self,
+        inputs: &[&Path],
+        output_dir: &Path,
+        junit_path: &Path,
+        expect_failure: bool,
+    ) -> TestResult<PathBuf> {
+        let output = within(
+            CLI_TIMEOUT,
+            "merge snapshots",
+            self.command()
+                .args(["merge", "--output-dir"])
+                .arg(output_dir)
+                .arg("--junit")
+                .arg(junit_path)
+                .args(inputs)
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await?;
+        let ok = if expect_failure {
+            output.status.code().is_some_and(|code| code != 0)
+        } else {
+            output.status.success()
+        };
+        if !ok {
+            return Err(
+                format!("kat0-pipeline merge unexpected status ({})", output.status).into(),
+            );
+        }
+        let html = fs::canonicalize(output_dir.join("index.html")).await?;
+        if !html.starts_with(&self.root) || !html.is_file() {
+            return Err("kat0-pipeline merge did not generate index.html in --output-dir".into());
+        }
+        Ok(html)
+    }
+
     pub(super) async fn exec_workflow(
         &self,
         workflow: &Path,

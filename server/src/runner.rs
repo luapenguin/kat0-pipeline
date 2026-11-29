@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use kat0_pipeline_engine::{ShardSpec, compute_rerun_plan};
 use kat0_pipeline_protocol::{
     model::{FailureKind as ProtocolFailureKind, Snapshot, Status},
     v2,
@@ -30,10 +31,15 @@ use crate::{
         terminal::TerminalPresenter,
     },
     validate::{self, Failure, FailureKind, FailureSite},
+    wire,
 };
 
 /// Environment variable set when `kat0-pipeline run --fail-fast` is passed.
 pub const FAIL_FAST_ENV: &str = "KAT0_PIPELINE_FAIL_FAST";
+/// Environment variable set when `kat0-pipeline run --shard <K/N>` is passed.
+pub const SHARD_ENV: &str = "KAT0_PIPELINE_SHARD";
+/// Environment variable set when `kat0-pipeline run --rerun-failed <SNAPSHOT>` is passed.
+pub const SELECTION_FILE_ENV: &str = "KAT0_PIPELINE_SELECTION_FILE";
 
 pub struct RunOptions {
     pub command: OsString,
@@ -41,6 +47,8 @@ pub struct RunOptions {
     pub ui: UiMode,
     pub write_html: bool,
     pub fail_fast: bool,
+    pub shard: Option<ShardSpec>,
+    pub rerun_failed: Option<PathBuf>,
     pub verbose: bool,
     pub output: OutputTarget,
     pub junit_path: Option<PathBuf>,
@@ -59,6 +67,8 @@ impl RunOptions {
             ui: UiMode::Terminal,
             write_html: true,
             fail_fast: false,
+            shard: None,
+            rerun_failed: None,
             verbose: false,
             output,
             junit_path: None,
@@ -90,6 +100,22 @@ pub async fn execute(options: RunOptions) -> RunResult {
         None => None,
     };
 
+    // Validate --rerun-failed upfront and stage a private selection JSON file for the child.
+    let selection_guard = match &options.rerun_failed {
+        Some(snapshot_path) => {
+            let previous = wire::read(snapshot_path).await?;
+            let selection = compute_rerun_plan(&previous, previous.definition())?;
+            let bytes = selection.encode_json()?;
+            let dir = tempfile::Builder::new()
+                .prefix("kat0-selection-")
+                .tempdir()?;
+            let file_path = dir.path().join("selection.json");
+            tokio::fs::write(&file_path, bytes).await?;
+            Some((dir, file_path))
+        }
+        None => None,
+    };
+
     let (socket, mut rx) = EventSocket::bind()?;
     let started_at = Instant::now();
 
@@ -103,6 +129,12 @@ pub async fn execute(options: RunOptions) -> RunResult {
         .kill_on_drop(true);
     if options.fail_fast {
         command.env(FAIL_FAST_ENV, "1");
+    }
+    if let Some(shard) = options.shard {
+        command.env(SHARD_ENV, shard.to_string());
+    }
+    if let Some((_, selection_path)) = &selection_guard {
+        command.env(SELECTION_FILE_ENV, selection_path);
     }
     signal::configure_child_command(&mut command);
 
@@ -711,6 +743,72 @@ mod tests {
         );
         options.write_html = false;
         options.fail_fast = true;
+        execute(options).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shard_and_rerun_failed_propagate_env_vars_to_child() {
+        use kat0_pipeline_protocol::{
+            builder::PipelineBuilder,
+            model::{JobState, Row},
+        };
+
+        let scratch = tempfile::tempdir().unwrap();
+        let prev_def = PipelineBuilder::new("Prev", "Failed snapshot")
+            .stage("Verify", |s| {
+                s.test_job("j1", "J1", |_| {});
+                s.test_job("j2", "J2", |_| {});
+            })
+            .build()
+            .unwrap();
+        let prev_snap = Snapshot::from_parts(
+            prev_def,
+            Status::Failed,
+            10,
+            std::collections::BTreeMap::from([
+                (
+                    "j1".into(),
+                    JobState {
+                        row: Row::completed(Status::Passed, 0, 5),
+                        steps: Default::default(),
+                        cases: Default::default(),
+                    },
+                ),
+                (
+                    "j2".into(),
+                    JobState {
+                        row: Row::completed(Status::Failed, 5, 5),
+                        steps: Default::default(),
+                        cases: Default::default(),
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+        let prev_path = scratch.path().join("prev.json");
+        fs::write(&prev_path, v2::encode(&prev_snap).unwrap())
+            .await
+            .unwrap();
+
+        let lines = [
+            r#"{"type":"run_started","schema_version":3,"workers":1,"definition":{"title":"Env","description":"Shard+Rerun","columns":[{"title":"Verify","jobs":[{"id":"j1","title":"J1","is_test":true,"dependencies":[],"steps":[]},{"id":"j2","title":"J2","is_test":true,"dependencies":[],"steps":[]}]}]}}"#,
+            r#"{"type":"job_finished","job_id":"j1","status":"skipped","at_ms":0,"reason":"filtered"}"#,
+            r#"{"type":"job_started","job_id":"j2","at_ms":0}"#,
+            r#"{"type":"job_finished","job_id":"j2","status":"passed","at_ms":5}"#,
+            r#"{"type":"run_finished","status":"passed","elapsed_ms":5}"#,
+        ];
+        let script = format!(
+            "import json, os\nassert os.environ.get('{SHARD_ENV}') == '2/4', 'missing shard env'\nsel_path = os.environ.get('{SELECTION_FILE_ENV}')\nassert sel_path and os.path.isfile(sel_path), 'missing selection file'\nwith open(sel_path) as fh:\n    sel = json.load(fh)\nassert sel['selected_jobs'] == ['j2'], f'unexpected selection: {{sel}}'\n{}",
+            python_sender_script(&lines, 0, false)
+        );
+        let mut options = RunOptions::new(
+            PYTHON_BIN.into(),
+            vec!["-c".into(), script.into()],
+            scratch.path().join("reports"),
+        );
+        options.write_html = false;
+        options.shard = Some(ShardSpec::new(2, 4).unwrap());
+        options.rerun_failed = Some(prev_path);
         execute(options).await.unwrap();
     }
 

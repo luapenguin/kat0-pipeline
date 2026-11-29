@@ -2,6 +2,8 @@
 
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
 
+use kat0_pipeline_engine::{ShardSpec, ShardStrategy};
+
 use crate::{
     RunResult,
     exec::{self, ExecOptions},
@@ -30,6 +32,10 @@ OPTIONS:
     --junit <FILE>              Also export results as JUnit XML to <FILE> (refuses overwriting existing files)
     --workers <N>               Override maximum parallel jobs (>= 1)
     --fail-fast                 Stop starting non-always() jobs after the first failure
+    --shard <K/N>               Run only deterministic shard K of N (e.g. 2/4)
+    --shard-strategy <MODE>     Sharding strategy: hash (default), round-robin, or duration
+    --shard-timings <SNAPSHOT>  Prior v2 snapshot JSON supplying durations for --shard-strategy duration
+    --rerun-failed <SNAPSHOT>   Rerun only failed/cancelled jobs from a prior v2 snapshot plus transitive needs
     --var <KEY=VALUE>           Set or override a workflow variable exposed via vars.<KEY> (repeatable)
     --verbose                   Show individual step lines in terminal output
     --grace-ms <MS>             Loopback server grace period after completion (0..=60000, default 2000)
@@ -49,6 +55,10 @@ pub(super) struct ExecCommand {
     pub(super) no_open: bool,
     pub(super) fail_fast: bool,
     pub(super) workers: Option<u16>,
+    pub(super) shard: Option<ShardSpec>,
+    pub(super) shard_strategy: ShardStrategy,
+    pub(super) shard_timings: Option<PathBuf>,
+    pub(super) rerun_failed: Option<PathBuf>,
     pub(super) vars: BTreeMap<String, String>,
     pub(super) verbose: bool,
     pub(super) grace: Duration,
@@ -64,6 +74,10 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
     let mut no_open = false;
     let mut fail_fast = false;
     let mut workers: Option<u16> = None;
+    let mut shard: Option<ShardSpec> = None;
+    let mut shard_strategy = ShardStrategy::ConsistentHash;
+    let mut shard_timings: Option<PathBuf> = None;
+    let mut rerun_failed: Option<PathBuf> = None;
     let mut vars = BTreeMap::new();
     let mut verbose = false;
     let mut grace = DEFAULT_GRACE_PERIOD;
@@ -116,6 +130,39 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
                     return Err("--workers must be at least 1".to_owned());
                 }
                 workers = Some(parsed);
+                index += 2;
+            }
+            Some("--shard") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing <index>/<total> for --shard".to_owned())?;
+                shard = Some(ShardSpec::parse(raw).map_err(|error| error.to_string())?);
+                index += 2;
+            }
+            Some("--shard-strategy") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| {
+                        "Missing strategy for --shard-strategy (round-robin, hash, duration)"
+                            .to_owned()
+                    })?;
+                shard_strategy = ShardStrategy::parse(raw).map_err(|error| error.to_string())?;
+                index += 2;
+            }
+            Some("--shard-timings") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing snapshot path for --shard-timings".to_owned())?;
+                shard_timings = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--rerun-failed") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing snapshot path for --rerun-failed".to_owned())?;
+                rerun_failed = Some(PathBuf::from(value));
                 index += 2;
             }
             Some("--var") => {
@@ -225,6 +272,10 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
         no_open,
         fail_fast,
         workers,
+        shard,
+        shard_strategy,
+        shard_timings,
+        rerun_failed,
         vars,
         verbose,
         grace,
@@ -243,6 +294,10 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
         options.fail_fast_override = Some(true);
     }
     options.workers_override = parsed.workers;
+    options.shard = parsed.shard;
+    options.shard_strategy = parsed.shard_strategy;
+    options.shard_timings = parsed.shard_timings;
+    options.rerun_failed = parsed.rerun_failed;
     options.vars_override = parsed.vars;
     options.verbose = parsed.verbose;
     options.junit_path = parsed.junit_path;

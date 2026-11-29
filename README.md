@@ -9,11 +9,11 @@ Live terminal and browser pipeline runner, NDJSON v3 event protocol, and standal
 This workspace contains eight crates sharing a single `Cargo.lock` and producing a single CLI binary (`kat0-pipeline`):
 
 - [`protocol`](protocol/src/lib.rs) (`kat0-pipeline-protocol`): pure `serde` library with zero I/O or async runtime dependencies. Defines the hierarchical `Job -> Case -> Step` model (`Definition`, `Snapshot`, `RunSummary`, `Status` including `Cancelled`, `FailureKind`, `SkipReason`, `AttemptRecord`, `Attachment`), `PipelineBuilder`, size/security quotas, v2 snapshot codec (with verified root `summary` including `cases_flaky` and `retries_total`), and NDJSON v3 event/reducer state machine with bounded retries.
-- [`engine`](engine/src/lib.rs) (`kat0-pipeline-engine`): pure, I/O-free orchestration domain engine (Layer 1) with zero Tokio or browser dependencies. Provides arbitrary acyclic DAG planning and automatic topological stage layout (`DagPlan`, `DagScheduler`), safe bounded conditional expressions (`Condition`, `EvalContext`), deterministic retry policies and budgets (`RetryPolicy`, `BackoffStrategy`, `RetryBudget`), and the declarative TOML (primary) + JSON (secondary) workflow compiler (`WorkflowDoc`).
-- [`reporter`](reporter/src/lib.rs) (`kat0-pipeline-reporter`): async producer library (Tokio + private Unix socket / Windows Named Pipe IPC) with zero `axum`, `leptos`, or `playwright-rs` dependencies. Provides clonable `Send + Sync` `Reporter` + `ReporterBuilder` (secret redaction & `--fail-fast`), scoped `JobReporter`/`CaseReporter` (`with_job`/`with_case`, `step_within`, `step_with_retry`, `with_case_retry`, default timeouts, attachments), `TypedFailure` constructors, orchestrator-aware `SnapshotSink`, DAG-powered `PipelineHarness` (`needs`, `when`/`when_fn`, `--retries`, `--filter`/`--list`/`--fail-fast`/`--workers`), and execution combinators (`execute::retry`, `execute::within`, `execute::with_cleanup`).
-- [`playwright`](playwright/src/lib.rs) (`kat0-pipeline-playwright`): optional, independent adapter crate isolating `playwright-rs` error classification (`classify_error`, `assertion_error`, `startup_error`), browser-agnostic context/page lifecycle helpers (`with_context<T>`, `with_page<T>` working with any `&Browser`), and Firefox session/pinned-binary helpers (`FirefoxSession::launch`, `FirefoxSession::pinned_executable`).
-- [`server`](server/src/main.rs) (`kat0-pipeline`): host-only CLI binary (`run`, `exec`, `export`, `sample`, `import`, `serve`) with embedded WASM/JS/CSS panel assets (no `leptos` or `playwright-rs` dependency, no runtime Cargo/WASM build required).
-- [`client`](client/src/lib.rs) (`kat0-pipeline-client`, `publish = false`): Leptos CSR WASM panel rendering live SSE (`/events`, `/snapshot` resync), `Cancelled` status, `Flaky` badges, prior retry attempts, structured skip reasons, evidence attachments, and standalone offline reports.
+- [`engine`](engine/src/lib.rs) (`kat0-pipeline-engine`): pure, I/O-free orchestration domain engine (Layer 1) with zero Tokio or browser dependencies. Provides arbitrary acyclic DAG planning and automatic topological stage layout (`DagPlan`, `DagScheduler`), safe bounded conditional expressions (`Condition`, `EvalContext` including `matrix.<key>`), deterministic retry policies and budgets (`RetryPolicy`, `BackoffStrategy`, `RetryBudget`), deterministic matrix expansion (`MatrixSpec`), sharding (`ShardSpec`, `ShardStrategy::{RoundRobin, ConsistentHash, DurationWeighted}`), failed-task rerun planning (`compute_rerun_plan`), snapshot merging (`merge_snapshots`), and the declarative TOML (primary) + JSON (secondary) workflow compiler (`WorkflowDoc`).
+- [`reporter`](reporter/src/lib.rs) (`kat0-pipeline-reporter`): async producer library (Tokio + private Unix socket / Windows Named Pipe IPC) with zero `axum`, `leptos`, or `playwright-rs` dependencies. Provides clonable `Send + Sync` `Reporter` + `ReporterBuilder` (secret redaction & `--fail-fast`), scoped `JobReporter`/`CaseReporter`, generic scoped fixtures (`FixtureRegistry` with `Run`/`Worker`/`Job`/`Case` scopes and guaranteed LIFO async teardown), `TypedFailure` constructors, orchestrator-aware `SnapshotSink`, DAG-powered `PipelineHarness` (`matrix_job`, `needs`, `when`/`when_fn`, `--retries`, `--shard`, `--rerun-failed`, `--filter`/`--list`/`--fail-fast`/`--workers`), and execution combinators (`execute::retry`, `execute::within`, `execute::with_cleanup`).
+- [`playwright`](playwright/src/lib.rs) (`kat0-pipeline-playwright`): optional, independent adapter crate isolating `playwright-rs` error classification (`classify_error`, `assertion_error`, `startup_error`), browser-agnostic context/page lifecycle helpers (`with_context<T>`, `with_page<T>`), composable `Fixture` wrappers (`BrowserFixture`, `StorageStateFixture`, `ContextFixture`, `PageFixture`, `with_trace_on_failure`), and Firefox session/pinned-binary helpers (`FirefoxSession::launch`, `FirefoxSession::pinned_executable`).
+- [`server`](server/src/main.rs) (`kat0-pipeline`): host-only CLI binary (`run`, `exec`, `merge`, `export`, `sample`, `import`, `serve`) with embedded WASM/JS/CSS panel assets (no `leptos` or `playwright-rs` dependency, no runtime Cargo/WASM build required).
+- [`client`](client/src/lib.rs) (`kat0-pipeline-client`, `publish = false`): Leptos CSR WASM panel rendering live SSE (`/events`, `/snapshot` resync), collapsible matrix job groups, matrix axis badges, `Cancelled` status, `Flaky` badges, prior retry attempts, structured skip reasons, evidence attachments, and standalone offline reports.
 - [`xtask`](xtask/src/main.rs) (`publish = false`): reproducible build and SHA-256 verification of the embedded panel assets under [`server/assets/`](server/assets/).
 - [`e2e`](e2e/README.md) (`kat0-pipeline-e2e`, `publish = false`): Firefox browser verification suite for the offline report, live SSE viewer, orchestrated `run`, and declarative `exec` workflows.
 
@@ -59,6 +59,8 @@ Options for `run`:
 - `--output-dir <DIR>`: writes `index.html` and `snapshot.json` directly into `<DIR>` without a `run-*/` subdirectory (must be empty/new; mutually exclusive with `--report-dir`)
 - `--junit <FILE>`: also exports results as JUnit XML 1.0 to `<FILE>` (atomic, refuses overwriting existing files)
 - `--fail-fast`: sets `KAT0_PIPELINE_FAIL_FAST=1` so producers can stop dispatching after the first failure and proceed to `Cleanup`
+- `--shard <K/N>`: sets `KAT0_PIPELINE_SHARD=<K/N>` for deterministic sharded execution
+- `--rerun-failed <SNAPSHOT>`: computes a minimal failed-task rerun plan from a prior v2 snapshot and passes it to the child via `KAT0_PIPELINE_SELECTION_FILE`
 - `--verbose`: prints individual step lines in `--ui terminal` output
 - `--grace-ms <MS>`: loopback server grace period after completion (`0..=60000`, default `2000`)
 - `--shutdown-grace-ms <MS>`: grace period after `SIGINT`/`SIGTERM` for the child process to finish `Cleanup` before process-group `SIGKILL` (`0..=120000`, default `15000`)
@@ -72,6 +74,16 @@ Run a declarative TOML (`kat0-pipeline.toml`, primary) or JSON workflow with int
 ```sh
 kat0-pipeline exec --ui terminal --workers 2 --var env=ci kat0-pipeline.toml
 kat0-pipeline exec --ui both --output-dir target/ci-report --junit target/junit.xml kat0-pipeline.toml
+kat0-pipeline exec --shard 1/2 --shard-strategy duration --shard-timings prev/snapshot.json kat0-pipeline.toml
+kat0-pipeline exec --rerun-failed prev/snapshot.json kat0-pipeline.toml
+```
+
+### Merge sharded snapshots (`merge`)
+
+Combine multiple sharded v2 `snapshot.json` files into a single validated `snapshot.json`, standalone offline `index.html`, and optional JUnit XML:
+
+```sh
+kat0-pipeline merge shard1/snapshot.json shard2/snapshot.json --output-dir target/merged --junit target/merged.xml
 ```
 
 ### Export a v2 snapshot to JUnit XML (`export`)

@@ -2,11 +2,13 @@
 
 #![no_main]
 
-use kat0_pipeline_engine::{Condition, EvalContext, WorkflowDoc};
+use kat0_pipeline_engine::{Condition, EvalContext, RerunSelection, ShardSpec, WorkflowDoc};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    let _ = RerunSelection::decode_json(data);
     if let Ok(text) = std::str::from_utf8(data) {
+        let _ = ShardSpec::parse(text);
         if let Ok(cond) = Condition::parse(text) {
             let _ = cond.evaluate(&EvalContext::default());
         }

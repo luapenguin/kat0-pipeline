@@ -14,12 +14,14 @@ use std::{
 };
 
 use kat0_pipeline_engine::{
-    Condition, DagJobSpec, DagPlan, EvalContext, JobOutcome, RetryBudget, RetryPolicy,
-    ScheduleAction, SchedulerOptions,
+    Condition, DagJobSpec, DagPlan, EvalContext, JobOutcome, MatrixSpec, RerunSelection,
+    RetryBudget, RetryPolicy, ScheduleAction, SchedulerOptions, ShardItem, ShardSpec,
+    ShardStrategy, assign_shard, compute_rerun_plan, durations_from_snapshot,
 };
 use kat0_pipeline_protocol::{
-    limits::MAX_RETRIES_PER_ITEM,
+    limits::{MAX_RETRIES_PER_ITEM, MAX_SNAPSHOT_BYTES},
     model::{Case, SkipReason, Snapshot, Status},
+    v2,
 };
 use tokio::task::JoinSet;
 
@@ -27,7 +29,7 @@ use crate::{
     error::{BoxError, RunResult, classify_error},
     execute,
     redact::RedactorFn,
-    reporter::Reporter,
+    reporter::{Reporter, SELECTION_FILE_ENV, SHARD_ENV},
     scoped::{CaseReporter, JobReporter},
     snapshot::SnapshotFile,
 };
@@ -155,16 +157,42 @@ pub struct HarnessArgs {
     pub workers: Option<u16>,
     /// Optional default retry count for failed test cases (`0..=MAX_RETRIES_PER_ITEM`).
     pub retries: Option<u16>,
+    /// Optional deterministic shard partition (`<index>/<total>`, falls back to `KAT0_PIPELINE_SHARD`).
+    pub shard: Option<ShardSpec>,
+    /// Strategy used when [`Self::shard`] is active (defaults to [`ShardStrategy::ConsistentHash`]).
+    pub shard_strategy: ShardStrategy,
+    /// Optional prior v2 snapshot supplying historical durations for [`ShardStrategy::DurationWeighted`].
+    pub shard_timings: Option<PathBuf>,
+    /// Optional prior v2 snapshot to rerun only failed/cancelled cases and their transitive `needs`.
+    pub rerun_failed: Option<PathBuf>,
+    /// Optional JSON selection file path (defaults to `KAT0_PIPELINE_SELECTION_FILE` when set).
+    pub selection_file: Option<PathBuf>,
 }
 
 impl HarnessArgs {
-    /// Parses harness arguments from `std::env::args_os().skip(1)`.
+    /// Parses harness arguments from `std::env::args_os().skip(1)` and picks up `KAT0_PIPELINE_SHARD`
+    /// and `KAT0_PIPELINE_SELECTION_FILE` when not explicitly set via CLI flags.
     pub fn from_env() -> Result<Self, String> {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-        Self::parse(&args)
+        let mut parsed = Self::parse(&args)?;
+        if parsed.shard.is_none()
+            && let Ok(raw) = std::env::var(SHARD_ENV)
+            && !raw.trim().is_empty()
+        {
+            parsed.shard = Some(ShardSpec::parse(&raw).map_err(|e| e.to_string())?);
+        }
+        if parsed.rerun_failed.is_none()
+            && parsed.selection_file.is_none()
+            && let Some(path) = std::env::var_os(SELECTION_FILE_ENV)
+            && !path.is_empty()
+        {
+            parsed.selection_file = Some(PathBuf::from(path));
+        }
+        Ok(parsed)
     }
 
-    /// Parses harness arguments (`--filter`, `--list`, `--fail-fast`, `--report-dir`, `--workers`, `--retries`).
+    /// Parses harness arguments (`--filter`, `--list`, `--fail-fast`, `--report-dir`, `--workers`,
+    /// `--retries`, `--shard`, `--shard-strategy`, `--shard-timings`, `--rerun-failed`).
     pub fn parse(args: &[OsString]) -> Result<Self, String> {
         let mut parsed = Self::default();
         let mut index = 0;
@@ -225,9 +253,42 @@ impl HarnessArgs {
                     parsed.retries = Some(retries);
                     index += 2;
                 }
+                Some("--shard") => {
+                    let raw = args
+                        .get(index + 1)
+                        .and_then(|value| value.to_str())
+                        .ok_or_else(|| "Missing <index>/<total> after --shard".to_owned())?;
+                    parsed.shard = Some(ShardSpec::parse(raw).map_err(|e| e.to_string())?);
+                    index += 2;
+                }
+                Some("--shard-strategy") => {
+                    let raw = args
+                        .get(index + 1)
+                        .and_then(|value| value.to_str())
+                        .ok_or_else(|| {
+                            "Missing strategy after --shard-strategy (round-robin, hash, duration)"
+                                .to_owned()
+                        })?;
+                    parsed.shard_strategy = ShardStrategy::parse(raw).map_err(|e| e.to_string())?;
+                    index += 2;
+                }
+                Some("--shard-timings") => {
+                    let value = args
+                        .get(index + 1)
+                        .ok_or_else(|| "Missing snapshot path after --shard-timings".to_owned())?;
+                    parsed.shard_timings = Some(PathBuf::from(value));
+                    index += 2;
+                }
+                Some("--rerun-failed") => {
+                    let value = args
+                        .get(index + 1)
+                        .ok_or_else(|| "Missing snapshot path after --rerun-failed".to_owned())?;
+                    parsed.rerun_failed = Some(PathBuf::from(value));
+                    index += 2;
+                }
                 Some(other) => {
                     return Err(format!(
-                        "Unrecognized harness option {other:?}. Supported: --filter <PAT>, --list, --fail-fast, --report-dir <DIR>, --workers <N>, --retries <N>"
+                        "Unrecognized harness option {other:?}. Supported: --filter <PAT>, --list, --fail-fast, --report-dir <DIR>, --workers <N>, --retries <N>, --shard <K/N>, --shard-strategy <MODE>, --shard-timings <SNAPSHOT>, --rerun-failed <SNAPSHOT>"
                     ));
                 }
                 None => return Err("Non-UTF-8 harness argument".to_owned()),
@@ -287,6 +348,10 @@ struct RegisteredJob<Ctx> {
     job_retry: RetryPolicy,
     default_case_retry: Option<RetryPolicy>,
     cases: Vec<RegisteredCase<Ctx>>,
+    matrix_group: Option<String>,
+    matrix_values: BTreeMap<String, String>,
+    matrix_max_parallel: Option<u16>,
+    matrix_fail_fast: Option<bool>,
 }
 
 struct PrepareSpec<Ctx> {
@@ -549,8 +614,65 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
             job_retry,
             default_case_retry,
             cases,
+            matrix_group: None,
+            matrix_values: BTreeMap::new(),
+            matrix_max_parallel: None,
+            matrix_fail_fast: None,
         });
         self
+    }
+
+    /// Expands a [`MatrixSpec`] into concrete test jobs, invoking `configure` for each matrix point
+    /// with its resolved axis values. Downstream jobs referencing `base_id` in `.needs(...)`
+    /// automatically depend on all expanded matrix jobs.
+    pub fn matrix_job(
+        mut self,
+        base_id: impl Into<String>,
+        base_title: impl Into<String>,
+        matrix: MatrixSpec,
+        mut configure: impl FnMut(&BTreeMap<String, String>, &mut HarnessJobBuilder<'_, Ctx>),
+    ) -> RunResult<Self> {
+        let base_id = base_id.into();
+        let base_title = base_title.into();
+        let entries = matrix.expand(&base_id, &base_title)?;
+        for entry in entries {
+            let mut stage = None;
+            let mut is_test = true;
+            let mut needs = Vec::new();
+            let mut condition = None;
+            let mut predicate = None;
+            let mut job_retry = RetryPolicy::none();
+            let mut default_case_retry = None;
+            let mut cases = Vec::new();
+            let mut builder = HarnessJobBuilder {
+                stage: &mut stage,
+                is_test: &mut is_test,
+                needs: &mut needs,
+                condition: &mut condition,
+                predicate: &mut predicate,
+                job_retry: &mut job_retry,
+                default_case_retry: &mut default_case_retry,
+                cases: &mut cases,
+            };
+            configure(&entry.values, &mut builder);
+            self.jobs.push(RegisteredJob {
+                id: entry.job_id,
+                title: entry.title,
+                stage,
+                is_test,
+                needs,
+                condition,
+                predicate,
+                job_retry,
+                default_case_retry,
+                cases,
+                matrix_group: Some(entry.matrix_group),
+                matrix_values: entry.values,
+                matrix_max_parallel: matrix.max_parallel,
+                matrix_fail_fast: matrix.fail_fast,
+            });
+        }
+        Ok(self)
     }
 
     /// Registers an optional `Checks` stage executed after test jobs finish.
@@ -657,6 +779,9 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
 
         let dag_plan = self.build_dag_plan(args)?;
         let definition = dag_plan.definition().clone();
+        let rerun_selection = load_rerun_selection(args, &definition).await?;
+        let shard_owned_cases =
+            resolve_shard_cases(&self.jobs, args, rerun_selection.as_ref()).await?;
         let workers = args.workers.unwrap_or(1).max(1);
 
         let mut builder = Reporter::builder(definition, workers).redact_secrets(self.secrets);
@@ -689,6 +814,8 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
         let checks_spec = self.checks;
         let cleanup_spec = self.cleanup;
         let jobs = self.jobs;
+        let rerun_selection = rerun_selection.map(Arc::new);
+        let shard_owned_cases = shard_owned_cases.map(Arc::new);
 
         let prepared: RunResult<Option<Ctx>> = match prepare_spec {
             Some(spec) => {
@@ -717,6 +844,8 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
                     &default_case_retry,
                     retry_budget,
                     vars,
+                    rerun_selection.clone(),
+                    shard_owned_cases.clone(),
                 )
                 .await;
 
@@ -809,15 +938,24 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
         }
 
         let mut test_job_ids = Vec::with_capacity(self.jobs.len());
+        let mut expanded_by_group: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for job in &self.jobs {
+            if let Some(group) = &job.matrix_group {
+                expanded_by_group
+                    .entry(group.as_str())
+                    .or_default()
+                    .push(job.id.clone());
+            }
+        }
         let mut depended_by_other_test = BTreeSet::new();
         for job in &self.jobs {
-            for dep in &job.needs {
-                depended_by_other_test.insert(dep.clone());
+            for dep in expand_matrix_needs(&job.needs, &expanded_by_group) {
+                depended_by_other_test.insert(dep);
             }
         }
         for job in &self.jobs {
             test_job_ids.push(job.id.clone());
-            let mut needs = job.needs.clone();
+            let mut needs = expand_matrix_needs(&job.needs, &expanded_by_group);
             if needs.is_empty()
                 && let Some(prep) = &prepare_id
             {
@@ -844,6 +982,10 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
             spec.condition = job.condition.clone();
             spec.retry = job.job_retry.clone();
             spec.cases = cases;
+            spec.matrix_group = job.matrix_group.clone();
+            spec.matrix_values = job.matrix_values.clone();
+            spec.matrix_max_parallel = job.matrix_max_parallel;
+            spec.matrix_fail_fast = job.matrix_fail_fast;
             specs.push(spec);
         }
 
@@ -887,6 +1029,96 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
     }
 }
 
+fn expand_matrix_needs(
+    needs: &[String],
+    expanded_by_group: &BTreeMap<&str, Vec<String>>,
+) -> Vec<String> {
+    let mut resolved = Vec::with_capacity(needs.len());
+    for dep in needs {
+        if let Some(members) = expanded_by_group.get(dep.as_str()) {
+            resolved.extend(members.iter().cloned());
+        } else {
+            resolved.push(dep.clone());
+        }
+    }
+    resolved
+}
+
+async fn read_bounded_file(path: &std::path::Path, max_bytes: usize) -> RunResult<Vec<u8>> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?;
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "{} exceeds maximum of {} KiB",
+            path.display(),
+            max_bytes / 1024
+        )
+        .into());
+    }
+    tokio::fs::read(path)
+        .await
+        .map_err(|error| format!("Failed to read {}: {error}", path.display()).into())
+}
+
+async fn load_rerun_selection(
+    args: &HarnessArgs,
+    definition: &kat0_pipeline_protocol::model::Definition,
+) -> RunResult<Option<RerunSelection>> {
+    if let Some(snapshot_path) = &args.rerun_failed {
+        let bytes = read_bounded_file(snapshot_path, MAX_SNAPSHOT_BYTES).await?;
+        let previous = v2::decode(&bytes)?;
+        let plan = compute_rerun_plan(&previous, definition)?;
+        return Ok(Some(plan));
+    }
+    if let Some(selection_path) = &args.selection_file {
+        let bytes = read_bounded_file(selection_path, MAX_SNAPSHOT_BYTES).await?;
+        let selection = RerunSelection::decode_json(&bytes)?;
+        return Ok(Some(selection));
+    }
+    Ok(None)
+}
+
+async fn resolve_shard_cases<Ctx>(
+    jobs: &[RegisteredJob<Ctx>],
+    args: &HarnessArgs,
+    rerun_selection: Option<&RerunSelection>,
+) -> RunResult<Option<BTreeSet<String>>> {
+    let Some(shard_spec) = args.shard else {
+        return Ok(None);
+    };
+    let durations = match &args.shard_timings {
+        Some(path) => {
+            let bytes = read_bounded_file(path, MAX_SNAPSHOT_BYTES).await?;
+            let snapshot = v2::decode(&bytes)?;
+            durations_from_snapshot(&snapshot)
+        }
+        None => BTreeMap::new(),
+    };
+    let mut items = Vec::new();
+    for job in jobs {
+        if let Some(selection) = rerun_selection
+            && !selection.should_run_job(&job.id)
+        {
+            continue;
+        }
+        for case in &job.cases {
+            if !args.matches(&job.id, &job.title, &case.id, &case.title) {
+                continue;
+            }
+            if let Some(selection) = rerun_selection
+                && !selection.should_run_case(&job.id, &case.id)
+            {
+                continue;
+            }
+            let key = format!("{}/{}", job.id, case.id);
+            let est = durations.get(&key).copied().unwrap_or(1);
+            items.push(ShardItem::new(key, est));
+        }
+    }
+    Ok(Some(assign_shard(&items, shard_spec, args.shard_strategy)))
+}
+
 fn apply_timeout(job: JobReporter<'_>, timeout: Option<Duration>) -> JobReporter<'_> {
     match timeout {
         Some(limit) => job.with_default_timeout(limit),
@@ -905,32 +1137,57 @@ async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
     default_case_retry: &RetryPolicy,
     retry_budget: RetryBudget,
     vars: BTreeMap<String, String>,
+    rerun_selection: Option<Arc<RerunSelection>>,
+    shard_owned_cases: Option<Arc<BTreeSet<String>>>,
 ) -> RunResult {
     if jobs.is_empty() {
         return Ok(());
     }
 
     // Compile the test-job sub-DAG for scheduling (prepare already succeeded).
+    let mut expanded_by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for job in &jobs {
+        if let Some(group) = &job.matrix_group {
+            expanded_by_group
+                .entry(group.clone())
+                .or_default()
+                .push(job.id.clone());
+        }
+    }
+    let expanded_refs: BTreeMap<&str, Vec<String>> = expanded_by_group
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+
     let mut sub_specs = Vec::with_capacity(jobs.len());
     let mut job_map: BTreeMap<String, Arc<RegisteredJob<Ctx>>> = BTreeMap::new();
     for job in jobs {
         let mut spec = DagJobSpec::new(job.id.clone(), job.title.clone());
         spec.is_test = job.is_test;
-        spec.needs = job.needs.clone();
+        spec.needs = expand_matrix_needs(&job.needs, &expanded_refs);
         spec.condition = job.condition.clone();
         spec.retry = job.job_retry.clone();
+        spec.matrix_group = job.matrix_group.clone();
+        spec.matrix_values = job.matrix_values.clone();
+        spec.matrix_max_parallel = job.matrix_max_parallel;
+        spec.matrix_fail_fast = job.matrix_fail_fast;
         sub_specs.push(spec);
         job_map.insert(job.id.clone(), Arc::new(job));
     }
 
     let plan = DagPlan::compile("test-subdag", "Scheduled test jobs", sub_specs)?;
     let env_map: BTreeMap<String, String> = std::env::vars().collect();
+    let selected_jobs = rerun_selection
+        .as_ref()
+        .map(|sel| sel.selected_jobs.clone());
     let mut scheduler = plan.scheduler(SchedulerOptions {
         max_workers: workers.max(1),
         fail_fast: reporter.fail_fast(),
         retry_budget,
         env: env_map,
         vars,
+        selected_jobs,
+        shard_excluded_jobs: BTreeSet::new(),
     });
 
     let mut in_flight: JoinSet<(String, RunResult)> = JoinSet::new();
@@ -969,6 +1226,8 @@ async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
                     let ctx_clone = Arc::clone(ctx);
                     let args_clone = args.clone();
                     let default_case_retry_clone = default_case_retry.clone();
+                    let rerun_clone = rerun_selection.clone();
+                    let shard_clone = shard_owned_cases.clone();
                     let will_possibly_retry = job.job_retry.max_retries > 0;
                     in_flight.spawn(async move {
                         let res = execute_single_job_attempt(
@@ -978,6 +1237,8 @@ async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
                             &args_clone,
                             step_timeout,
                             &default_case_retry_clone,
+                            rerun_clone.as_deref(),
+                            shard_clone.as_deref(),
                             attempt,
                             !will_possibly_retry,
                         )
@@ -1022,6 +1283,8 @@ async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
                             let ctx_clone = Arc::clone(ctx);
                             let args_clone = args.clone();
                             let default_case_retry_clone = default_case_retry.clone();
+                            let rerun_clone = rerun_selection.clone();
+                            let shard_clone = shard_owned_cases.clone();
                             let is_final = next_attempt > job.job_retry.max_retries;
                             in_flight.spawn(async move {
                                 let res = execute_single_job_attempt(
@@ -1031,6 +1294,8 @@ async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
                                     &args_clone,
                                     step_timeout,
                                     &default_case_retry_clone,
+                                    rerun_clone.as_deref(),
+                                    shard_clone.as_deref(),
                                     next_attempt,
                                     is_final,
                                 )
@@ -1057,19 +1322,57 @@ async fn execute_single_job_attempt<Ctx: Send + Sync + 'static>(
     args: &HarnessArgs,
     step_timeout: Option<Duration>,
     default_case_retry: &RetryPolicy,
+    rerun_selection: Option<&RerunSelection>,
+    shard_owned_cases: Option<&BTreeSet<String>>,
     attempt: u16,
     mark_failed_on_err: bool,
 ) -> RunResult {
-    let selected: Vec<&RegisteredCase<Ctx>> = job
+    let filter_matched: Vec<&RegisteredCase<Ctx>> = job
         .cases
         .iter()
         .filter(|case| args.matches(&job.id, &job.title, &case.id, &case.title))
         .collect();
 
-    if selected.is_empty() {
+    if filter_matched.is_empty() {
         return reporter
             .skip_job_with_reason(&job.id, SkipReason::Filtered)
             .await;
+    }
+
+    enum CaseDisposition<'a, Ctx> {
+        Run(&'a RegisteredCase<Ctx>),
+        Skip(&'a RegisteredCase<Ctx>, SkipReason),
+    }
+
+    let mut plan = Vec::with_capacity(filter_matched.len());
+    let mut runnable = 0usize;
+    let mut shard_excluded = 0usize;
+    for case in filter_matched {
+        if let Some(selection) = rerun_selection
+            && !selection.should_run_case(&job.id, &case.id)
+        {
+            plan.push(CaseDisposition::Skip(case, SkipReason::Filtered));
+            continue;
+        }
+        if let Some(owned) = shard_owned_cases {
+            let key = format!("{}/{}", job.id, case.id);
+            if !owned.contains(&key) {
+                shard_excluded += 1;
+                plan.push(CaseDisposition::Skip(case, SkipReason::ShardExcluded));
+                continue;
+            }
+        }
+        runnable += 1;
+        plan.push(CaseDisposition::Run(case));
+    }
+
+    if runnable == 0 {
+        let reason = if shard_excluded > 0 {
+            SkipReason::ShardExcluded
+        } else {
+            SkipReason::Filtered
+        };
+        return reporter.skip_job_with_reason(&job.id, reason).await;
     }
     if reporter.should_stop() {
         return reporter
@@ -1081,7 +1384,14 @@ async fn execute_single_job_attempt<Ctx: Send + Sync + 'static>(
         .with_job_attempt(&job.id, attempt, mark_failed_on_err, async |job_reporter| {
             let job_reporter = apply_timeout(job_reporter, step_timeout);
             let mut job_outcome: RunResult = Ok(());
-            for case in selected {
+            for item in plan {
+                let case = match item {
+                    CaseDisposition::Skip(case, reason) => {
+                        let _ = job_reporter.skip_case_with_reason(&case.id, reason).await;
+                        continue;
+                    }
+                    CaseDisposition::Run(case) => case,
+                };
                 if reporter.should_stop() {
                     let _ = job_reporter
                         .skip_case_with_reason(&case.id, SkipReason::FailFast)
@@ -1160,6 +1470,159 @@ mod tests {
                 .unwrap()
                 .retries,
             Some(2)
+        );
+        let sharded = HarnessArgs::parse(&os(&[
+            "--shard",
+            "2/4",
+            "--shard-strategy",
+            "duration",
+            "--shard-timings",
+            "/tmp/prev.json",
+            "--rerun-failed",
+            "/tmp/failed.json",
+        ]))
+        .unwrap();
+        assert_eq!(sharded.shard, Some(ShardSpec::new(2, 4).unwrap()));
+        assert_eq!(sharded.shard_strategy, ShardStrategy::DurationWeighted);
+        assert_eq!(sharded.shard_timings, Some(PathBuf::from("/tmp/prev.json")));
+        assert_eq!(
+            sharded.rerun_failed,
+            Some(PathBuf::from("/tmp/failed.json"))
+        );
+        assert!(HarnessArgs::parse(&os(&["--shard", "5/4"])).is_err());
+        assert!(HarnessArgs::parse(&os(&["--shard-strategy", "bogus"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn harness_supports_matrix_sharding_merge_and_rerun_failed() {
+        use kat0_pipeline_engine::merge_snapshots;
+
+        let build_harness = |fail_second: bool, executed: Arc<std::sync::Mutex<Vec<String>>>| {
+            let matrix = MatrixSpec::new()
+                .axis("env", ["alpha", "beta"])
+                .max_parallel(2);
+            PipelineHarness::<()>::new("Matrix Suite", "Sharding + rerun test")
+                .socket_path(None)
+                .tick_interval(None)
+                .prepare("prep", "Prepare", |_| box_value(async { Ok(()) }))
+                .matrix_job("api", "API", matrix, move |vals, job| {
+                    let env_name = vals.get("env").cloned().unwrap_or_default();
+                    for cid in ["c1", "c2"] {
+                        let executed = Arc::clone(&executed);
+                        let env_for_case = env_name.clone();
+                        let should_fail = fail_second && env_for_case == "beta" && cid == "c2";
+                        job.case(cid, format!("Case {cid}"), move |_, case| {
+                            let executed = Arc::clone(&executed);
+                            let label = format!("{env_for_case}/{cid}");
+                            box_case(async move {
+                                executed.lock().unwrap().push(label);
+                                case.step("check", "Verify", async move {
+                                    if should_fail {
+                                        Err(TypedFailure::assertion("beta c2 failed"))
+                                    } else {
+                                        Ok(())
+                                    }
+                                })
+                                .await
+                            })
+                        });
+                    }
+                })
+                .unwrap()
+        };
+
+        // 1) Run across 2 shards and verify disjoint union covers 100% of 4 matrix cases.
+        let ran_s1 = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let ran_s2 = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let out_s1 = build_harness(false, Arc::clone(&ran_s1))
+            .run(&HarnessArgs {
+                shard: Some(ShardSpec::new(1, 2).unwrap()),
+                shard_strategy: ShardStrategy::RoundRobin,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let HarnessOutcome::Executed(snap_s1) = out_s1 else {
+            panic!("expected executed");
+        };
+
+        let out_s2 = build_harness(false, Arc::clone(&ran_s2))
+            .run(&HarnessArgs {
+                shard: Some(ShardSpec::new(2, 2).unwrap()),
+                shard_strategy: ShardStrategy::RoundRobin,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let HarnessOutcome::Executed(snap_s2) = out_s2 else {
+            panic!("expected executed");
+        };
+
+        let mut all_ran: BTreeSet<String> = ran_s1.lock().unwrap().iter().cloned().collect();
+        for item in ran_s2.lock().unwrap().iter() {
+            assert!(
+                all_ran.insert(item.clone()),
+                "duplicate across shards: {item}"
+            );
+        }
+        assert_eq!(all_ran.len(), 4);
+
+        // Merge both shard snapshots into a single validated v2 snapshot.
+        let merged = merge_snapshots(&[snap_s1, snap_s2]).unwrap();
+        assert_eq!(merged.status, Status::Passed);
+        assert_eq!(merged.summary().cases_total, 4);
+        assert_eq!(merged.summary().cases_passed, 4);
+        assert_eq!(merged.summary().cases_skipped, 0);
+
+        // 2) Simulate a failing run, save snapshot, and rerun only failed cases via --rerun-failed.
+        let dir = tempfile::tempdir().unwrap();
+        let prev_dir = dir.path().join("prev");
+        let ran_initial = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let err = build_harness(true, Arc::clone(&ran_initial))
+            .run(&HarnessArgs {
+                report_dir: Some(prev_dir.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("beta/c2 must fail");
+        assert!(err.to_string().contains("beta c2 failed"));
+        let prev_snapshot = std::fs::read_dir(&prev_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path().join("snapshot.json")))
+            .find(|path| path.is_file())
+            .expect("expected run-*/snapshot.json under prev_dir");
+
+        let ran_rerun = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rerun_out = build_harness(false, Arc::clone(&ran_rerun))
+            .run(&HarnessArgs {
+                rerun_failed: Some(prev_snapshot),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let HarnessOutcome::Executed(rerun_snap) = rerun_out else {
+            panic!("expected executed");
+        };
+        assert_eq!(rerun_snap.status, Status::Passed);
+        assert_eq!(*ran_rerun.lock().unwrap(), vec!["beta/c2"]);
+        assert_eq!(
+            rerun_snap
+                .row("api__alpha", None)
+                .and_then(|r| r.skip_reason),
+            Some(SkipReason::Filtered)
+        );
+        assert_eq!(
+            rerun_snap
+                .case_row("api__beta", "c1", None)
+                .and_then(|r| r.skip_reason),
+            Some(SkipReason::Filtered)
+        );
+        assert_eq!(
+            rerun_snap
+                .case_row("api__beta", "c2", None)
+                .map(|r| r.status),
+            Some(Status::Passed)
         );
     }
 

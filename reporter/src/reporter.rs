@@ -40,6 +40,10 @@ use crate::{
 pub const EVENTS_SOCK_ENV: &str = "KAT0_PIPELINE_EVENTS_SOCK";
 /// Environment variable set by `kat0-pipeline run --fail-fast` to request stopping on first failure.
 pub const FAIL_FAST_ENV: &str = "KAT0_PIPELINE_FAIL_FAST";
+/// Environment variable set by `kat0-pipeline run --shard <K/N>` to partition test items deterministically.
+pub const SHARD_ENV: &str = "KAT0_PIPELINE_SHARD";
+/// Environment variable set by `kat0-pipeline run --rerun-failed <SNAPSHOT>` pointing to a JSON [`kat0_pipeline_engine::RerunSelection`] file.
+pub const SELECTION_FILE_ENV: &str = "KAT0_PIPELINE_SELECTION_FILE";
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WIRE_CHANNEL_CAPACITY: usize = 1_024;

@@ -56,6 +56,7 @@
 
 pub mod error;
 pub mod execute;
+pub mod fixtures;
 pub mod harness;
 pub mod redact;
 pub mod reporter;
@@ -65,14 +66,24 @@ pub mod snapshot;
 pub use kat0_pipeline_engine as engine;
 pub use kat0_pipeline_protocol as protocol;
 
-pub use engine::{BackoffStrategy, Condition, EvalContext, RetryBudget, RetryPolicy};
+pub use engine::{
+    BackoffStrategy, Condition, EvalContext, ExpandedMatrixEntry, MatrixSpec, RerunSelection,
+    RetryBudget, RetryPolicy, ShardItem, ShardSpec, ShardStrategy,
+};
 pub use error::{BoxError, CombinedError, RunResult, TaskFailure, TypedFailure};
+pub use fixtures::{
+    Fixture, FixtureContext, FixtureMeta, FixturePlan, FixtureRegistry, FixtureScope,
+    FixtureScopeGuard,
+};
 pub use harness::{
     BoxFuture, CaseDescriptor, HarnessArgs, HarnessJobBuilder, HarnessOutcome, PipelineHarness,
     box_case, box_case_with, box_value, box_value_with,
 };
 pub use protocol::model::SkipReason;
 pub use redact::{REDACTED, Redactor, redact_common_credentials};
-pub use reporter::{EVENTS_SOCK_ENV, FAIL_FAST_ENV, Reporter, ReporterBuilder, TickGuard};
+pub use reporter::{
+    EVENTS_SOCK_ENV, FAIL_FAST_ENV, Reporter, ReporterBuilder, SELECTION_FILE_ENV, SHARD_ENV,
+    TickGuard,
+};
 pub use scoped::{CaseReporter, JobReporter};
 pub use snapshot::{SnapshotFile, SnapshotSink};

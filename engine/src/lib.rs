@@ -46,14 +46,25 @@
 pub mod dag;
 pub mod error;
 pub mod expr;
+pub mod matrix;
+pub mod merge;
+pub mod rerun;
 pub mod retry;
+pub mod sha256;
+pub mod shard;
 pub mod workflow;
 
 pub use dag::{DagJobSpec, DagPlan, DagScheduler, JobOutcome, ScheduleAction, SchedulerOptions};
 pub use error::EngineError;
 pub use expr::{Condition, EvalContext};
 pub use kat0_pipeline_protocol as protocol;
+pub use matrix::{ExpandedMatrixEntry, MatrixSpec, interpolate_matrix};
+pub use merge::merge_snapshots;
+pub use rerun::{
+    RERUN_SELECTION_SCHEMA_VERSION, RerunSelection, compute_rerun_plan, compute_rerun_plan_for_dag,
+};
 pub use retry::{BackoffStrategy, MAX_BACKOFF_MS, RetryBudget, RetryDecision, RetryPolicy};
+pub use shard::{ShardItem, ShardSpec, ShardStrategy, assign_shard, durations_from_snapshot};
 pub use workflow::{
     CompiledJob, CompiledStep, CompiledWorkflow, StepCommand, WORKFLOW_SCHEMA_VERSION, WorkflowDoc,
     WorkflowFormat, WorkflowJob, WorkflowRetry, WorkflowStep,

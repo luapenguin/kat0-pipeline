@@ -206,6 +206,8 @@ fn decode_v1(record: RecordedRun) -> RunResult<(Snapshot, Vec<Failure>)> {
                 dependencies: vec![],
                 steps: definition_steps,
                 cases: vec![],
+                matrix_group: None,
+                matrix_values: BTreeMap::new(),
             }],
         }],
     };

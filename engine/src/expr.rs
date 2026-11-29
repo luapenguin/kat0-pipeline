@@ -12,6 +12,7 @@
 //!   - `needs.<job_id>.outputs.<key>`
 //!   - `env.<KEY>`
 //!   - `vars.<KEY>`
+//!   - `matrix.<KEY>`
 //! - Operators (lowest to highest precedence): `||`, `&&`, `!`, `==`, `!=`, parentheses `(...)`
 
 use std::collections::BTreeMap;
@@ -36,6 +37,8 @@ pub struct EvalContext {
     pub env: BTreeMap<String, String>,
     /// Workflow-scoped variables (`vars.<KEY>`).
     pub vars: BTreeMap<String, String>,
+    /// Matrix axis values for jobs expanded from a matrix (`matrix.<KEY>`).
+    pub matrix: BTreeMap<String, String>,
     /// Whether the pipeline run has been cancelled.
     pub run_cancelled: bool,
     /// Whether any earlier job in the run has failed.
@@ -152,6 +155,7 @@ enum PathRef {
     NeedsOutput { job_id: String, key: String },
     Env(String),
     Var(String),
+    Matrix(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,6 +260,7 @@ fn eval_value(expr: &Expr, ctx: &EvalContext) -> Value {
             }
             PathRef::Env(key) => Value::Str(ctx.env.get(key).cloned().unwrap_or_default()),
             PathRef::Var(key) => Value::Str(ctx.vars.get(key).cloned().unwrap_or_default()),
+            PathRef::Matrix(key) => Value::Str(ctx.matrix.get(key).cloned().unwrap_or_default()),
         },
         Expr::Not(inner) => Value::Bool(!eval_value(inner, ctx).is_truthy()),
         Expr::And(left, right) => {
@@ -569,6 +574,11 @@ impl<'a> Parser<'a> {
                 self.expect_dot()?;
                 let key = self.expect_ident("variable name")?;
                 Ok(Expr::Ref(PathRef::Var(key)))
+            }
+            "matrix" => {
+                self.expect_dot()?;
+                let key = self.expect_ident("matrix axis name")?;
+                Ok(Expr::Ref(PathRef::Matrix(key)))
             }
             "needs" => {
                 self.expect_dot()?;

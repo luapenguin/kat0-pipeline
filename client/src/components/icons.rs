@@ -6,7 +6,7 @@ use leptos::prelude::*;
 use super::status_class;
 
 #[component]
-pub(super) fn StatusIcon(#[prop(into)] status: Signal<Status>) -> impl IntoView {
+pub(crate) fn StatusIcon(#[prop(into)] status: Signal<Status>) -> impl IntoView {
     view! {
         <svg class=move || format!("job-icon {}", status_class(status.get())) viewBox="0 0 32 32"
             fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"
@@ -18,7 +18,7 @@ pub(super) fn StatusIcon(#[prop(into)] status: Signal<Status>) -> impl IntoView 
 }
 
 #[component]
-pub(super) fn ChevronDownIcon() -> impl IntoView {
+pub(crate) fn ChevronDownIcon() -> impl IntoView {
     view! {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             stroke-linecap="round" stroke-linejoin="round" focusable="false">
