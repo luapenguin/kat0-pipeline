@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline-client"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "gloo-net",
  "kat0-pipeline-protocol",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline-e2e"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kat0-pipeline-playwright",
  "serde_json",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kat0-pipeline-protocol",
  "serde",
@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline-playwright"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kat0-pipeline-engine",
  "kat0-pipeline-reporter",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline-protocol"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline-reporter"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kat0-pipeline-engine",
  "kat0-pipeline-protocol",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kat0-pipeline-engine",
  "kat0-pipeline-protocol",
@@ -3064,7 +3064,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
