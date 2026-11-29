@@ -12,14 +12,15 @@ use std::{
     fs as std_fs,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use kat0_pipeline_engine::{
-    ArtifactPutRequest, ArtifactQuota, CompiledJob, CompiledStep, EngineError, EvalContext,
-    ExternalAdapterConfig, JobOutcome, ScheduleAction, SchedulerOptions, ShardItem, ShardSpec,
-    ShardStrategy, StepCommand, WorkflowDoc, WorkflowLockfile, WorkflowSource, assign_shard,
+    ArtifactDescriptor, ArtifactPutRequest, ArtifactQuota, CompiledJob, CompiledStep, EngineError,
+    EvalContext, ExternalAdapterConfig, JobOutcome, ScheduleAction, SchedulerOptions,
+    SecretAuditRecord, SecretRedactor, SecretString, ShardItem, ShardSpec, ShardStrategy,
+    StepCommand, WorkflowDoc, WorkflowLockfile, WorkflowSource, assign_shard,
     compute_rerun_plan_for_dag, durations_from_snapshot, normalize_workflow_ref, resolve_workflow,
 };
 use kat0_pipeline_protocol::{
@@ -27,9 +28,13 @@ use kat0_pipeline_protocol::{
     model::{FailureKind as ProtocolFailureKind, SkipReason, Status},
     v3::{Event, RunOutcome, RunState, SCHEMA_VERSION, TerminalStatus},
 };
-use kat0_pipeline_store::LocalCasStore;
+use kat0_pipeline_store::{
+    ChainedSecretProvider, EncryptedVaultProvider, EnvAllowlistProvider, HistoryStore,
+    LocalCasStore, RunMetadata,
+};
 use tokio::{
     fs,
+    io::{AsyncBufReadExt as _, BufReader},
     process::Command,
     sync::{mpsc, watch},
     task::JoinSet,
@@ -68,6 +73,9 @@ pub struct ExecOptions {
     pub rerun_failed: Option<PathBuf>,
     pub artifact_store: Option<PathBuf>,
     pub lockfile_path: Option<PathBuf>,
+    pub history_db: Option<PathBuf>,
+    pub vault_path: Option<PathBuf>,
+    pub vault_key: Option<SecretString>,
     pub vars_override: BTreeMap<String, String>,
     pub verbose: bool,
     pub output: OutputTarget,
@@ -93,6 +101,9 @@ impl ExecOptions {
             rerun_failed: None,
             artifact_store: None,
             lockfile_path: None,
+            history_db: None,
+            vault_path: None,
+            vault_key: None,
             vars_override: BTreeMap::new(),
             verbose: false,
             output,
@@ -172,21 +183,64 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     } else {
         (None, None)
     };
-    let run_id = format!("run-{}", current_unix_ms());
-    let external_adapters = Arc::new(workflow.adapters.clone());
-    let selected_jobs = match &options.rerun_failed {
-        Some(prev_path) => {
-            let previous = wire::read(prev_path).await?;
-            let plan = compute_rerun_plan_for_dag(&previous, &workflow.plan)?;
-            Some(plan.selected_jobs)
-        }
+    let history_store = match &options.history_db {
+        Some(path) => Some(HistoryStore::open(path)?),
         None => None,
+    };
+
+    let all_declared_secrets: BTreeSet<String> = workflow
+        .jobs
+        .values()
+        .flat_map(|job| job.allowed_secrets.iter().cloned())
+        .collect();
+    let mut secret_chain = ChainedSecretProvider::new();
+    if let Some(vault_path) = &options.vault_path {
+        let vault = match &options.vault_key {
+            Some(key) => EncryptedVaultProvider::open(vault_path, key.clone())?,
+            None => EncryptedVaultProvider::open_from_env(vault_path)?,
+        };
+        secret_chain.push(Box::new(vault));
+    }
+    secret_chain.push(Box::new(EnvAllowlistProvider::new(all_declared_secrets)?));
+    let secret_provider = Arc::new(secret_chain);
+    let redactor = Arc::new(Mutex::new(SecretRedactor::new()));
+    let secret_audits = Arc::new(Mutex::new(Vec::<SecretAuditRecord>::new()));
+    let recorded_artifacts = Arc::new(Mutex::new(Vec::<ArtifactDescriptor>::new()));
+
+    let run_started_unix_ms = current_unix_ms();
+    let run_id = format!("run-{run_started_unix_ms}");
+    let external_adapters = Arc::new(workflow.adapters.clone());
+    let (parent_run_id, selected_jobs) = match &options.rerun_failed {
+        Some(target) => {
+            let (parent_id, prev_path) = if target.as_os_str() == "latest" {
+                let store = history_store.as_ref().ok_or(
+                    "--rerun-failed latest requires --history-db <PATH> to resolve the latest run",
+                )?;
+                let latest = store.latest_run()?.ok_or(
+                    "No previous runs recorded in history database for --rerun-failed latest",
+                )?;
+                let snap_str = latest.snapshot_path.ok_or_else(|| {
+                    format!(
+                        "Latest run {:?} has no persisted snapshot_path for --rerun-failed latest",
+                        latest.run_id
+                    )
+                })?;
+                (Some(latest.run_id), PathBuf::from(snap_str))
+            } else {
+                (None, target.clone())
+            };
+            let previous = wire::read(&prev_path).await?;
+            let plan = compute_rerun_plan_for_dag(&previous, &workflow.plan)?;
+            (parent_id, Some(plan.selected_jobs))
+        }
+        None => (None, None),
     };
     let shard_excluded_jobs = resolve_shard_exclusions(
         &workflow.plan,
         options.shard,
         options.shard_strategy,
         options.shard_timings.as_deref(),
+        history_store.as_ref(),
         selected_jobs.as_ref(),
     )
     .await?;
@@ -258,12 +312,16 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     });
 
     let job_runtime = Arc::new(JobRuntimeContext {
-        run_id,
+        run_id: run_id.clone(),
         workspace_root,
         started_at,
         shutdown_grace: options.shutdown_grace,
         external_adapters,
         artifact_store,
+        secret_provider,
+        redactor: Arc::clone(&redactor),
+        secret_audits: Arc::clone(&secret_audits),
+        recorded_artifacts: Arc::clone(&recorded_artifacts),
     });
 
     let (msg_tx, mut msg_rx) = mpsc::channel::<WorkerMsg>(512);
@@ -431,9 +489,36 @@ pub async fn execute(options: ExecOptions) -> RunResult {
             site: FailureSite::Report(snapshot_path.clone()),
             cause: error,
         });
+    } else if let Some(store) = &history_store {
+        let artifacts_snapshot = recorded_artifacts
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let audits_snapshot = secret_audits
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let meta = RunMetadata {
+            run_id,
+            started_at_ms: run_started_unix_ms,
+            git_sha: detect_git_metadata(&["rev-parse", "HEAD"]),
+            git_branch: detect_git_metadata(&["rev-parse", "--abbrev-ref", "HEAD"]),
+            trigger: "exec".to_owned(),
+            snapshot_path: Some(snapshot_path.display().to_string()),
+            parent_run_id,
+        };
+        if let Err(err) = store.record_run(
+            &meta,
+            state.snapshot(),
+            &artifacts_snapshot,
+            &audits_snapshot,
+        ) {
+            eprintln!("[kat0-pipeline] Failed to record run into history DB: {err}");
+        }
     }
     if let Some(junit_path) = &options.junit_path {
-        let xml = junit::render(state.snapshot(), state.failures());
+        let raw_xml = junit::render(state.snapshot(), state.failures());
+        let xml = scrub_with_redactor(&redactor, &raw_xml);
         if let Err(error) = junit::write_atomic(junit_path, &xml).await {
             failures.push(Failure {
                 kind: FailureKind::ReportWrite,
@@ -492,6 +577,10 @@ struct JobRuntimeContext {
     shutdown_grace: Duration,
     external_adapters: Arc<BTreeMap<String, ExternalAdapterConfig>>,
     artifact_store: Option<Arc<LocalCasStore>>,
+    secret_provider: Arc<ChainedSecretProvider>,
+    redactor: Arc<Mutex<SecretRedactor>>,
+    secret_audits: Arc<Mutex<Vec<SecretAuditRecord>>>,
+    recorded_artifacts: Arc<Mutex<Vec<ArtifactDescriptor>>>,
 }
 
 fn spawn_job_attempt(
@@ -570,11 +659,36 @@ async fn run_compiled_job(
         }
     }
 
-    // Propagate explicitly declared secrets (never implicit inheritance) when present in host env.
+    // Least-privilege secret resolution: fetch ONLY secrets explicitly declared for this job,
+    // register their values in the run-wide redactor, and record name-only audit entries.
     let mut job_secret_env = BTreeMap::new();
-    for secret_name in &job.allowed_secrets {
-        if let Ok(value) = std::env::var(secret_name) {
-            job_secret_env.insert(secret_name.clone(), value);
+    if !job.allowed_secrets.is_empty() {
+        let now_ms = current_unix_ms();
+        match runtime
+            .secret_provider
+            .resolve_for_job(&job.id, &job.allowed_secrets, now_ms)
+        {
+            Ok((resolved, audits)) => {
+                if let Ok(mut guard) = runtime.redactor.lock() {
+                    for secret in resolved.values() {
+                        guard.register(secret);
+                    }
+                }
+                if let Ok(mut audit_guard) = runtime.secret_audits.lock() {
+                    audit_guard.extend(audits);
+                }
+                for (name, secret) in resolved {
+                    job_secret_env.insert(name, secret.expose_secret().to_owned());
+                }
+            }
+            Err(err) => {
+                let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
+                eprintln!(
+                    "[kat0-pipeline] Failed to resolve declared secrets for job {:?}: {msg}",
+                    job.id
+                );
+                return JobOutcome::failed(ProtocolFailureKind::Startup);
+            }
         }
     }
 
@@ -700,7 +814,7 @@ async fn run_compiled_job(
             let ttl_secs = up
                 .retention_days
                 .map(|days| u64::from(days).saturating_mul(86_400));
-            if let Err(err) = store.upload_from_workspace(
+            match store.upload_from_workspace(
                 ArtifactPutRequest {
                     run_id: &runtime.run_id,
                     job_id: &job.id,
@@ -711,16 +825,28 @@ async fn run_compiled_job(
                 },
                 &cwd,
             ) {
-                eprintln!(
-                    "[kat0-pipeline] Failed to upload artifact {:?} from {:?} in job {:?}: {err}",
-                    up.name, up.path, job.id
-                );
-                return JobOutcome::failed(ProtocolFailureKind::Execution);
+                Ok(descriptor) => {
+                    if let Ok(mut guard) = runtime.recorded_artifacts.lock() {
+                        guard.push(descriptor);
+                    }
+                }
+                Err(err) => {
+                    let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
+                    eprintln!(
+                        "[kat0-pipeline] Failed to upload artifact {:?} from {:?} in job {:?}: {msg}",
+                        up.name, up.path, job.id
+                    );
+                    return JobOutcome::failed(ProtocolFailureKind::Execution);
+                }
             }
         }
     }
 
-    let outputs = read_job_outputs(&output_path).await.unwrap_or_default();
+    let raw_outputs = read_job_outputs(&output_path).await.unwrap_or_default();
+    let outputs: BTreeMap<String, String> = raw_outputs
+        .into_iter()
+        .map(|(k, v)| (k, scrub_with_redactor(&runtime.redactor, &v)))
+        .collect();
     JobOutcome::passed().with_outputs(outputs)
 }
 
@@ -781,12 +907,21 @@ async fn run_single_step(
         }
     };
 
+    let scrub_stdio = !job_secret_env.is_empty();
     cmd.current_dir(cwd)
         .env(JOB_OUTPUT_ENV, output_path)
         .envs(&merged_env)
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        .stdout(if scrub_stdio {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
+        .stderr(if scrub_stdio {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
         .kill_on_drop(true);
     signal::configure_child_command(&mut cmd);
 
@@ -794,6 +929,19 @@ async fn run_single_step(
         Ok(child) => child,
         Err(_) => return StepRunOutcome::Failed(ProtocolFailureKind::Startup),
     };
+
+    let stdout_pump = child.stdout.take().map(|out| {
+        let redactor = Arc::clone(&runtime.redactor);
+        tokio::spawn(async move {
+            pump_redacted_stream(out, redactor, false).await;
+        })
+    });
+    let stderr_pump = child.stderr.take().map(|err| {
+        let redactor = Arc::clone(&runtime.redactor);
+        tokio::spawn(async move {
+            pump_redacted_stream(err, redactor, true).await;
+        })
+    });
 
     let wait_step = async {
         tokio::select! {
@@ -817,7 +965,7 @@ async fn run_single_step(
         }
     };
 
-    match step.timeout_ms {
+    let outcome = match step.timeout_ms {
         Some(limit_ms) => match timeout(Duration::from_millis(limit_ms), wait_step).await {
             Ok(outcome) => outcome,
             Err(_) => {
@@ -826,7 +974,60 @@ async fn run_single_step(
             }
         },
         None => wait_step.await,
+    };
+    if let Some(handle) = stdout_pump {
+        let _ = handle.await;
     }
+    if let Some(handle) = stderr_pump {
+        let _ = handle.await;
+    }
+    outcome
+}
+
+async fn pump_redacted_stream<R: tokio::io::AsyncRead + Unpin>(
+    stream: R,
+    redactor: Arc<Mutex<SecretRedactor>>,
+    to_stderr: bool,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while let Ok(read) = reader.read_line(&mut line).await {
+        if read == 0 {
+            break;
+        }
+        let scrubbed = scrub_with_redactor(&redactor, &line);
+        if to_stderr {
+            eprint!("{scrubbed}");
+        } else {
+            print!("{scrubbed}");
+        }
+        line.clear();
+    }
+}
+
+fn scrub_with_redactor(redactor: &Mutex<SecretRedactor>, text: &str) -> String {
+    match redactor.lock() {
+        Ok(guard) => guard.redact(text),
+        Err(_) => text.to_owned(),
+    }
+}
+
+fn detect_git_metadata(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 pub(crate) async fn terminate_child(child: &mut tokio::process::Child, grace: Duration) {
@@ -845,6 +1046,7 @@ async fn resolve_shard_exclusions(
     shard: Option<ShardSpec>,
     strategy: ShardStrategy,
     timings_path: Option<&Path>,
+    history_store: Option<&HistoryStore>,
     selected_jobs: Option<&BTreeSet<String>>,
 ) -> RunResult<BTreeSet<String>> {
     let Some(shard_spec) = shard else {
@@ -855,6 +1057,10 @@ async fn resolve_shard_exclusions(
             let snapshot = wire::read(path).await?;
             durations_from_snapshot(&snapshot)
         }
+        None if strategy == ShardStrategy::DurationWeighted => match history_store {
+            Some(store) => store.recent_job_durations(20)?,
+            None => BTreeMap::new(),
+        },
         None => BTreeMap::new(),
     };
     let mut items = Vec::new();
@@ -1504,5 +1710,162 @@ steps = [
         assert_eq!(bad_snap.job_status("probe_and_ext"), Some(Status::Failed));
 
         server.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exec_records_history_supports_rerun_latest_and_never_leaks_vault_secrets() {
+        use kat0_pipeline_engine::analyze_flaky_history;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("history.db");
+        let vault_path = dir.path().join("vault.enc");
+        let master_key = SecretString::new("test-vault-master-key-etapa4");
+        let secret_val = "kat0_super_secret_vault_value_987654321";
+        let undeclared_val = "kat0_undeclared_secret_never_exposed_42";
+
+        {
+            let mut vault = EncryptedVaultProvider::open_with_iterations(
+                &vault_path,
+                master_key.clone(),
+                10_000,
+            )
+            .unwrap();
+            vault
+                .set_secret("DEPLOY_TOKEN", SecretString::new(secret_val))
+                .unwrap();
+            vault
+                .set_secret("OTHER_SECRET", SecretString::new(undeclared_val))
+                .unwrap();
+        }
+
+        let fail_flag = dir.path().join("fail_second.flag");
+        std_fs::write(&fail_flag, "1").unwrap();
+
+        #[cfg(not(windows))]
+        let (secret_cmd, flaky_cmd) = {
+            let flag = fail_flag.to_str().unwrap().replace('\\', "/");
+            (
+                r#"test -n "$DEPLOY_TOKEN" && test -z "${OTHER_SECRET:-}" && echo "stdout:$DEPLOY_TOKEN" && echo "stderr:$DEPLOY_TOKEN" >&2 && echo "leaked=$DEPLOY_TOKEN" >> "$KAT0_PIPELINE_OUTPUT""#.to_owned(),
+                format!("if [ -f '{flag}' ]; then exit 1; else exit 0; fi"),
+            )
+        };
+        #[cfg(windows)]
+        let (secret_cmd, flaky_cmd) = {
+            let flag = fail_flag.display().to_string();
+            (
+                "(if not defined DEPLOY_TOKEN exit /b 1) && (if defined OTHER_SECRET exit /b 1) && echo stdout:%DEPLOY_TOKEN% && echo stderr:%DEPLOY_TOKEN% 1>&2 && echo leaked=%DEPLOY_TOKEN%>>\"%KAT0_PIPELINE_OUTPUT%\"".to_owned(),
+                format!("if exist \"{flag}\" (exit /b 1) else (exit /b 0)"),
+            )
+        };
+
+        let workflow_toml = format!(
+            r#"
+schema_version = 1
+title = "History and Vault Security"
+description = "Verifies SQLite history, rerun latest, and zero secret leaks"
+workers = 2
+
+[jobs.deploy]
+title = "Deploy with secret"
+stage = "Deploy"
+secrets = ["DEPLOY_TOKEN"]
+steps = [
+  {{ id = "use_secret", title = "Use secret", run = {secret_cmd:?} }},
+]
+
+[jobs.verify_redacted]
+title = "Verify output scrubbed"
+stage = "Verify"
+needs = ["deploy"]
+if = "needs.deploy.outputs.leaked == '[REDACTED]'"
+steps = [
+  {{ id = "check", title = "Check", run = {flaky_cmd:?} }},
+]
+"#
+        );
+        let workflow_path = dir.path().join("kat0-pipeline.toml");
+        std_fs::write(&workflow_path, workflow_toml).unwrap();
+
+        // Run 1: deploy passes with vault secret, verify_redacted fails because flag exists.
+        let report1 = dir.path().join("report-1");
+        let junit1 = dir.path().join("junit-1.xml");
+        let mut opts1 = ExecOptions::with_output(
+            workflow_path.clone(),
+            OutputTarget::FlatDir(report1.clone()),
+        );
+        opts1.write_html = true;
+        opts1.bundle = Some(Arc::new(Bundle::for_test()));
+        opts1.junit_path = Some(junit1.clone());
+        opts1.history_db = Some(db_path.clone());
+        opts1.vault_path = Some(vault_path.clone());
+        opts1.vault_key = Some(master_key.clone());
+        assert!(execute(opts1).await.is_err());
+
+        // Verify ZERO secret leakage across snapshot.json, index.html, junit.xml, and raw SQLite DB bytes.
+        for artifact_path in [
+            report1.join("snapshot.json"),
+            report1.join("index.html"),
+            junit1,
+            db_path.clone(),
+        ] {
+            let raw_bytes = std_fs::read(&artifact_path).unwrap();
+            let text = String::from_utf8_lossy(&raw_bytes);
+            assert!(
+                !text.contains(secret_val),
+                "SECRET LEAKED into {}",
+                artifact_path.display()
+            );
+            assert!(
+                !text.contains(undeclared_val),
+                "UNDECLARED SECRET LEAKED into {}",
+                artifact_path.display()
+            );
+        }
+
+        // Verify history recorded the run and name-only secret audit.
+        let store = HistoryStore::open(&db_path).unwrap();
+        let latest = store.latest_run().unwrap().unwrap();
+        assert_eq!(latest.status, Status::Failed);
+        let detail = store.get_run(&latest.run_id).unwrap().unwrap();
+        assert_eq!(detail.secret_audits.len(), 1);
+        assert_eq!(detail.secret_audits[0].secret_name, "DEPLOY_TOKEN");
+        assert_eq!(detail.secret_audits[0].provider, "vault");
+
+        // Run 2: remove flag and run `--rerun-failed latest` resolved automatically from history.db.
+        std_fs::remove_file(&fail_flag).unwrap();
+        let report2 = dir.path().join("report-2");
+        let mut opts2 =
+            ExecOptions::with_output(workflow_path, OutputTarget::FlatDir(report2.clone()));
+        opts2.write_html = false;
+        opts2.history_db = Some(db_path.clone());
+        opts2.vault_path = Some(vault_path);
+        opts2.vault_key = Some(master_key);
+        opts2.rerun_failed = Some(PathBuf::from("latest"));
+        execute(opts2).await.unwrap();
+
+        let runs = store
+            .list_runs(&kat0_pipeline_engine::HistoryFilter::default())
+            .unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].status, Status::Passed);
+        assert_eq!(
+            runs[0].parent_run_id.as_deref(),
+            Some(latest.run_id.as_str())
+        );
+
+        // Diff run 1 -> run 2 shows `verify_redacted` fixed.
+        let diff = store.diff_runs(&runs[1].run_id, &runs[0].run_id).unwrap();
+        assert_eq!(diff.fixes.len(), 1);
+        assert_eq!(diff.fixes[0].job_id, "verify_redacted");
+
+        // Flaky analysis detects the Fail -> Pass oscillation on `verify_redacted`.
+        let obs = store.recent_case_observations(20).unwrap();
+        let flaky_report = analyze_flaky_history(&obs, 20, 0.15, None).unwrap();
+        assert!(
+            flaky_report
+                .flaky_cases
+                .iter()
+                .any(|c| c.job_id == "verify_redacted" && c.flake_score >= 0.5)
+        );
     }
 }

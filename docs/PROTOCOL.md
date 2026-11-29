@@ -321,3 +321,15 @@ Step `result.status` accepts `"passed"`, `"failed"` (with `"kind": "startup" | "
 - **Content-Addressed Artifact Store (`kat0-pipeline-store`) & Safe HTTP Download:**
   - Blobs are stored under `blobs/<2-hex>/<64-hex>` with per-run `runs/<run_id>/index.json` (`schema_version = 1`), enforced quotas (`MAX_ARTIFACTS_PER_JOB = 16`, `MAX_ARTIFACTS_PER_RUN = 128`, `MAX_ARTIFACT_BYTES = 64 MiB`, `MAX_RUN_ARTIFACTS_BYTES = 256 MiB`), and SHA-256 read verification.
   - When live browser mode runs with an artifact store, `GET /artifacts/{sha256}/{filename}` validates the digest and filename, blocks cross-site `Sec-Fetch-Site`, and returns `application/octet-stream` with `Content-Disposition: attachment; filename="<filename>"` and `X-Content-Type-Options: nosniff`.
+
+---
+
+## 8. Run History Index, Flaky Quarantine & Encrypted Vault (`v0.6` extensions)
+
+- **Embedded SQLite Run History (`schema_migrations` v1, WAL mode):**
+  - Opt-in via `--history-db <PATH>` (stateless by default). Normalizes `runs`, `job_runs`, `case_runs`, `run_artifacts`, and name-only `secret_audit` tables with `ON DELETE CASCADE` foreign keys and strictly parameterized SQL.
+  - Feeds `ShardStrategy::DurationWeighted` averages (`recent_job_durations`) and `--rerun-failed latest` automatically.
+- **Flaky Quarantine Policy (`schema_version = 1`, TOML/JSON):**
+  - Informational annotations (`[[cases]] job_id, case_id, reason`) evaluated in `stats --flaky [--window 20] [--quarantine-file <FILE>]`; never silences real run failures (*Secure by Default*).
+- **Encrypted Local Vault Envelope (`schema_version = 1`, JSON):**
+  - Authenticated `ChaCha20-Poly1305` AEAD with `PBKDF2-HMAC-SHA256` (`100_000` default iterations, 16-byte OS CSPRNG salt, 12-byte OS CSPRNG nonce, AAD `kat0-pipeline-vault-v1`), `0600` Unix permissions, symlink rejection, and zeroized key/plaintext memory (`MAX_VAULT_SECRETS = 256`, `MAX_VAULT_FILE_BYTES = 4 MiB`).

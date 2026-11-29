@@ -15,7 +15,7 @@ use crate::{panel, policy};
 
 type TaskResult<T = ()> = Result<T, Box<dyn Error>>;
 
-const MSRV_CORE: &str = "1.88.0";
+const MSRV_CORE: &str = "1.89.0";
 const MSRV_PLAYWRIGHT: &str = "1.95.0";
 const MAX_CRATE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -94,7 +94,7 @@ impl Check {
                 "cargo fmt, policy (SPDX + layer boundaries), clippy (host + WASM), rustdoc, tests, and asset manifest"
             }
             Self::MsrvCore => {
-                "MSRV Rust 1.88 on core publishable crates (protocol, engine, reporter, store, server)"
+                "MSRV Rust 1.89 on core publishable crates (protocol, engine, reporter, store, server)"
             }
             Self::MsrvPlaywright => "MSRV Rust 1.95 on kat0-pipeline-playwright",
             Self::PackageAndInstall => {
@@ -637,8 +637,8 @@ mod tests {
 
     #[test]
     fn detects_installed_rustup_toolchains_and_packaged_license_files() {
-        let list = "stable-x86_64-unknown-linux-gnu (default)\n1.88.0-x86_64-unknown-linux-gnu\n";
-        assert!(has_installed_toolchain(list, "1.88.0"));
+        let list = "stable-x86_64-unknown-linux-gnu (default)\n1.89.0-x86_64-unknown-linux-gnu\n";
+        assert!(has_installed_toolchain(list, "1.89.0"));
         assert!(!has_installed_toolchain(list, "1.95.0"));
 
         verify_packaged_metadata_files("demo", "Cargo.toml\nLICENSE\nREADME.md\nsrc/lib.rs\n")

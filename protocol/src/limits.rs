@@ -85,3 +85,15 @@ pub const MAX_ARTIFACT_NAME_BYTES: usize = 128;
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 /// Default maximum combined artifact bytes allowed for a single pipeline run (256 MiB).
 pub const MAX_RUN_ARTIFACTS_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of runs returned in a single history query (`history list`).
+pub const MAX_HISTORY_QUERY_LIMIT: usize = 500;
+/// Maximum sliding-window size (runs per case) for historical flaky test analysis.
+pub const MAX_FLAKY_WINDOW: usize = 200;
+/// Maximum number of secrets stored in a single local encrypted vault.
+pub const MAX_VAULT_SECRETS: usize = 256;
+/// Maximum UTF-8 byte length for a secret identifier name.
+pub const MAX_SECRET_NAME_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for a single secret value (32 KiB).
+pub const MAX_SECRET_VALUE_BYTES: usize = 32 * 1024;
+/// Maximum serialized byte size of an encrypted local vault file (4 MiB).
+pub const MAX_VAULT_FILE_BYTES: u64 = 4 * 1024 * 1024;

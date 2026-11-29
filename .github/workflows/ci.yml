@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       run_msrv:
-        description: "Verify MSRV (Rust 1.88 core, Rust 1.95 playwright) on publishable crates"
+        description: "Verify MSRV (Rust 1.89 core, Rust 1.95 playwright) on publishable crates"
         type: boolean
         default: true
       run_package_check:
@@ -200,7 +200,7 @@ jobs:
           find "${out_dir}" -name 'index.html' | grep -q 'index.html'
 
   msrv:
-    name: MSRV core (Rust 1.88)
+    name: MSRV core (Rust 1.89)
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && github.base_ref == 'main') ||
@@ -209,13 +209,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.89.0
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-1.88
+          key: msrv-1.89
 
-      - name: Check and test core publishable crates on MSRV 1.88
+      - name: Check and test core publishable crates on MSRV 1.89
         run: >
           cargo test --locked
           -p kat0-pipeline-protocol

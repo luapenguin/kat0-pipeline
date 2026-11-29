@@ -148,6 +148,11 @@ impl ReporterBuilder {
         self
     }
 
+    /// Registers a zeroizing [`kat0_pipeline_engine::SecretString`] to be masked as `[REDACTED]`.
+    pub fn redact_secret_string(self, secret: &kat0_pipeline_engine::SecretString) -> Self {
+        self.redact_secret(secret.expose_secret())
+    }
+
     /// Registers multiple literal secrets to be masked as `[REDACTED]`.
     pub fn redact_secrets<I, S>(mut self, secrets: I) -> Self
     where

@@ -12,6 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 kat0-pipeline-protocol = { path = "../protocol" }
 kat0-pipeline-engine = { path = "../engine" }
+kat0-pipeline-store = { path = "../store" }
 
 [workspace]
 
@@ -51,6 +52,13 @@ bench = false
 [[bin]]
 name = "reusable_and_artifacts"
 path = "fuzz_targets/reusable_and_artifacts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flaky_and_vault"
+path = "fuzz_targets/flaky_and_vault.rs"
 test = false
 doc = false
 bench = false

@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- `kat0-pipeline-protocol`:
+  - Etapa 4 bounds in `limits.rs`: `MAX_HISTORY_QUERY_LIMIT`, `MAX_FLAKY_WINDOW`, `MAX_VAULT_SECRETS`, `MAX_SECRET_NAME_BYTES`, `MAX_SECRET_VALUE_BYTES`, and `MAX_VAULT_FILE_BYTES`.
+- `kat0-pipeline-engine`:
+  - Zero-dependency RFC 2104 `sha256::hmac_sha256`, RFC 2898 `sha256::pbkdf2_hmac_sha256` (with zeroized key buffers), and constant-time `sha256::ct_eq`.
+  - Historical multi-run flaky test statistical engine (`flaky::{CaseRunObservation, FlakyCaseStats, FlakyReport, QuarantinePolicy, QuarantineEntry, analyze_flaky_history}`) computing deterministic `FlakeScore` (`0.0..=1.0`), oscillation rates, retry-recovery rates, and `FailureKind` breakdowns over sliding windows with strictly informational quarantine policies.
+  - Layer 1 secret management contracts (`secret::{SecretString, SecretProvider, MemorySecretProvider, SecretAuditRecord, SecretRedactor, resolve_job_secrets, validate_secret_name, validate_secret_value}`) backed by `zeroize` with opaque `Debug`/`Display` and longest-first redaction.
+  - Run history domain types and deterministic diff engine (`history::{RunRecord, JobRunRecord, CaseRunRecord, RunDetail, HistoryFilter, HistoryDiff, CaseStatusChange, DurationDelta, compute_history_diff}`).
+- `kat0-pipeline-store`:
+  - Embedded SQLite run history store (`HistoryStore`, `RunMetadata`, `PruneReport`) using WAL mode, versioned schema migrations, strictly parameterized SQL, automatic duration aggregation for `ShardStrategy::DurationWeighted`, flaky observation queries, run diffing, and retention pruning.
+  - Centralized secret providers (`EnvAllowlistProvider`, `EncryptedVaultProvider` using PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305 AEAD with `0600` atomic writes and symlink rejection, and `ChainedSecretProvider` with provider-attributed name-only audit trails).
+- `kat0-pipeline-reporter`:
+  - Added `ReporterBuilder::redact_secret_string(&SecretString)` for zero-friction interoperability with zeroizing secrets.
+- `kat0-pipeline` CLI (`server`):
+  - New `kat0-pipeline history <list|show|diff|prune>`, `kat0-pipeline stats --flaky`, and `kat0-pipeline vault <set|list|remove>` subcommands.
+  - Added `--history-db <PATH>` and `--vault <FILE>` to `exec` (and `--history-db` to `run`), automatic `--rerun-failed latest` resolution from SQLite history, automatic `DurationWeighted` timings from history, least-privilege secret resolution, real-time redacted child `stdout`/`stderr` piping for secret-bearing jobs, and zero-leak verification across `stdout`/`stderr`, `KAT0_PIPELINE_OUTPUT`, `snapshot.json`, `history.db`, JUnit XML, and `index.html`.
+- `fuzz/`:
+  - Added `flaky_and_vault` libFuzzer target covering `QuarantinePolicy`, `decrypt_envelope_json`, secret name/value validators, and `SecretRedactor`.
+
+### Changed
+
+- Bumped core workspace MSRV from Rust `1.88` to `1.89` so `kat0-pipeline-store` uses `rusqlite` `0.41` (bundling SQLite `>= 3.54.0` via `libsqlite3-sys >= 0.39.0`, mitigating `RUSTSEC-2026-0459` / `CVE-2026-119375`).
+- `.github/workflows/release.yml`: configured `CC_aarch64_unknown_linux_gnu` alongside the Linux `aarch64` cross-linker so bundled SQLite cross-compiles cleanly for release binaries.
+
 ## [0.5.0] - 2026-11-29
 
 ### Added

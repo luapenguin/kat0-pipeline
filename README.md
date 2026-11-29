@@ -78,6 +78,24 @@ kat0-pipeline exec --ui both --output-dir target/ci-report --junit target/junit.
 kat0-pipeline exec --shard 1/2 --shard-strategy duration --shard-timings prev/snapshot.json kat0-pipeline.toml
 kat0-pipeline exec --rerun-failed prev/snapshot.json kat0-pipeline.toml
 kat0-pipeline exec --artifact-store target/cas --lockfile .kat0/workflows.lock kat0-pipeline.toml
+kat0-pipeline exec --history-db .kat0/history.db --vault .kat0/vault.enc --rerun-failed latest kat0-pipeline.toml
+```
+
+### Inspect run history, flaky test stats, and encrypted local vault (`history`, `stats`, `vault`)
+
+```sh
+# Query, compare, and prune SQLite run history (opt-in via --history-db)
+kat0-pipeline history list --limit 20 --status failed
+kat0-pipeline history show <RUN_ID>
+kat0-pipeline history diff <RUN_A> <RUN_B>
+kat0-pipeline history prune --keep-last 20 --max-age 30d
+
+# Historical multi-run flaky test analytics (informational quarantine never masks failures)
+kat0-pipeline stats --flaky --window 20 --quarantine-file .kat0/quarantine.toml --json
+
+# Authenticated encrypted local secrets vault (ChaCha20-Poly1305, 0600 permissions)
+KAT0_PIPELINE_VAULT_KEY="..." kat0-pipeline vault set API_TOKEN --from-env API_TOKEN
+KAT0_PIPELINE_VAULT_KEY="..." kat0-pipeline vault list
 ```
 
 ### Merge sharded snapshots (`merge`)
@@ -187,7 +205,7 @@ cargo run --locked -p xtask -- ci
 cargo run --locked -p xtask -- ci --only lint-and-unit,package-and-install
 ```
 
-*(The two MSRV checks require `rustup toolchain install 1.88.0 1.95.0 --profile minimal` once, and `e2e-firefox` requires Playwright Firefox from [`e2e/README.md`](e2e/README.md).)*
+*(The two MSRV checks require `rustup toolchain install 1.89.0 1.95.0 --profile minimal` once, and `e2e-firefox` requires Playwright Firefox from [`e2e/README.md`](e2e/README.md).)*
 
 Individual checks:
 
