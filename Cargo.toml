@@ -14,7 +14,7 @@ exclude = ["fuzz"]
 default-members = ["server"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 license = "AGPL-3.0-only"
@@ -22,10 +22,10 @@ repository = "https://github.com/luapenguin/kat0-pipeline"
 readme = "README.md"
 
 [workspace.dependencies]
-kat0-pipeline-protocol = { path = "protocol", version = "0.3.1" }
-kat0-pipeline-engine = { path = "engine", version = "0.3.1" }
-kat0-pipeline-reporter = { path = "reporter", version = "0.3.1" }
-kat0-pipeline-playwright = { path = "playwright", version = "0.3.1" }
+kat0-pipeline-protocol = { path = "protocol", version = "0.4.0" }
+kat0-pipeline-engine = { path = "engine", version = "0.4.0" }
+kat0-pipeline-reporter = { path = "reporter", version = "0.4.0" }
+kat0-pipeline-playwright = { path = "playwright", version = "0.4.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
