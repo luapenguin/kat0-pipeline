@@ -30,13 +30,14 @@
 //! })
 //! .expect("valid run start");
 //!
-//! state.apply(Event::JobStarted { job_id: "auth".into(), at_ms: 0 }).unwrap();
+//! state.apply(Event::JobStarted { job_id: "auth".into(), at_ms: 0, attempt: None }).unwrap();
 //! state.apply(Event::StepStarted {
 //!     job_id: "auth".into(),
 //!     case_id: None,
 //!     step_id: "login".into(),
 //!     title: None,
 //!     at_ms: 5,
+//!     attempt: None,
 //! }).unwrap();
 //! state.apply(Event::StepFinished {
 //!     job_id: "auth".into(),
@@ -45,11 +46,14 @@
 //!     status: TerminalStatus::Passed,
 //!     at_ms: 50,
 //!     kind: None,
+//!     reason: None,
 //! }).unwrap();
 //! state.apply(Event::JobFinished {
 //!     job_id: "auth".into(),
 //!     status: TerminalStatus::Passed,
 //!     at_ms: 55,
+//!     kind: None,
+//!     reason: None,
 //! }).unwrap();
 //! let snapshot = state
 //!     .apply(Event::RunFinished { status: RunOutcome::Passed, elapsed_ms: 60 })

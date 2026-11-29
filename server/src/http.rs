@@ -391,16 +391,8 @@ mod tests {
             }],
         };
         let row = match status {
-            Status::Running => Row {
-                status: Status::Running,
-                started_ms: Some(0),
-                duration_ms: None,
-            },
-            Status::Passed | Status::Failed => Row {
-                status,
-                started_ms: Some(0),
-                duration_ms: Some(elapsed_ms),
-            },
+            Status::Running => Row::running(0),
+            Status::Passed | Status::Failed => Row::completed(status, 0, elapsed_ms),
             _ => Row::pending(),
         };
         Snapshot::from_parts(

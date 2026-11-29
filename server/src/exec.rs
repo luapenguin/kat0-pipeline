@@ -1,0 +1,854 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Declarative DAG workflow executor (`kat0-pipeline exec <workflow.toml|json>`).
+//!
+//! Parses a bounded TOML or JSON workflow via `kat0-pipeline-engine`, schedules jobs with
+//! dependencies, conditional expressions, job outputs (`KAT0_PIPELINE_OUTPUT`), automatic retries,
+//! process-group isolation, live terminal/browser SSE presentation, and atomic artifact publication.
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use kat0_pipeline_engine::{
+    CompiledJob, CompiledStep, EvalContext, JobOutcome, ScheduleAction, SchedulerOptions,
+    StepCommand, WorkflowDoc,
+};
+use kat0_pipeline_protocol::{
+    limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_WORKFLOW_BYTES},
+    model::{FailureKind as ProtocolFailureKind, SkipReason, Status},
+    v3::{Event, RunOutcome, RunState, SCHEMA_VERSION, TerminalStatus},
+};
+use tokio::{
+    fs,
+    process::Command,
+    sync::{mpsc, watch},
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+
+use crate::{
+    RunResult,
+    bundle::Bundle,
+    junit,
+    prepare::{OutputTarget, prepare_output, validate_flat_output_dir},
+    runner::{collect_failures, write_snapshot_atomic},
+    signal::{self, DEFAULT_SHUTDOWN_GRACE},
+    ui::{
+        UiMode,
+        browser::{BrowserSession, DEFAULT_GRACE_PERIOD},
+        terminal::TerminalPresenter,
+    },
+    validate::{self, Failure, FailureKind, FailureSite},
+};
+
+/// Environment variable pointing to a per-job temporary `KEY=VALUE` output file.
+pub const JOB_OUTPUT_ENV: &str = "KAT0_PIPELINE_OUTPUT";
+
+pub struct ExecOptions {
+    pub workflow_path: PathBuf,
+    pub ui: UiMode,
+    pub write_html: bool,
+    pub fail_fast_override: Option<bool>,
+    pub workers_override: Option<u16>,
+    pub vars_override: BTreeMap<String, String>,
+    pub verbose: bool,
+    pub output: OutputTarget,
+    pub junit_path: Option<PathBuf>,
+    pub open_browser: bool,
+    pub browser_grace: Duration,
+    pub shutdown_grace: Duration,
+    pub bundle: Option<Arc<Bundle>>,
+}
+
+impl ExecOptions {
+    pub fn with_output(workflow_path: PathBuf, output: OutputTarget) -> Self {
+        let open_browser = std::env::var_os("PIPELINE_NO_OPEN").as_deref() != Some("1".as_ref());
+        Self {
+            workflow_path,
+            ui: UiMode::Terminal,
+            write_html: true,
+            fail_fast_override: None,
+            workers_override: None,
+            vars_override: BTreeMap::new(),
+            verbose: false,
+            output,
+            junit_path: None,
+            open_browser,
+            browser_grace: DEFAULT_GRACE_PERIOD,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            bundle: None,
+        }
+    }
+}
+
+enum WorkerMsg {
+    Event(Event),
+    JobDone { job_id: String, outcome: JobOutcome },
+}
+
+struct LiveEmitter {
+    state: RunState,
+    terminal: Option<TerminalPresenter>,
+    browser: Option<BrowserSession>,
+    started_at: Instant,
+}
+
+impl LiveEmitter {
+    fn now_ms(&self) -> u64 {
+        let elapsed = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        elapsed.max(self.state.snapshot().elapsed_ms)
+    }
+
+    fn apply(&mut self, event: Event) -> RunResult {
+        let updated = self.state.apply(event.clone())?;
+        if let Some(browser) = self.browser.as_ref() {
+            browser.publish(Arc::new(updated.clone()));
+        }
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.on_event(&event, &self.state);
+        }
+        Ok(())
+    }
+}
+
+/// Loads, validates, and executes a declarative TOML or JSON workflow file.
+pub async fn execute(options: ExecOptions) -> RunResult {
+    if let OutputTarget::FlatDir(dir) = &options.output {
+        validate_flat_output_dir(dir).await?;
+    }
+    if let Some(junit_path) = &options.junit_path {
+        junit::validate_target(junit_path).await?;
+    }
+
+    let workflow = load_and_compile_workflow(&options.workflow_path).await?;
+    let workers = options.workers_override.unwrap_or(workflow.workers).max(1);
+    let fail_fast = options.fail_fast_override.unwrap_or(workflow.fail_fast);
+    let mut vars = workflow.vars.clone();
+    vars.extend(options.vars_override.clone());
+    let mut env_ctx: BTreeMap<String, String> = std::env::vars().collect();
+    env_ctx.extend(workflow.env.clone());
+
+    let mut bundle = match options.bundle {
+        Some(prebuilt) => Some(prebuilt),
+        None if options.ui.uses_browser() => Some(Arc::new(Bundle::embedded()?)),
+        None => None,
+    };
+
+    let definition = workflow.plan.definition().clone();
+    let start_event = Event::RunStarted {
+        schema_version: SCHEMA_VERSION,
+        definition,
+        workers: Some(workers),
+    };
+    let state = RunState::start(start_event)?;
+
+    let mut terminal = options
+        .ui
+        .uses_terminal()
+        .then(|| TerminalPresenter::stdout_with_options(options.verbose));
+    if let Some(term) = terminal.as_mut() {
+        term.on_start(&state);
+    }
+
+    let browser = if options.ui.uses_browser()
+        && let Some(bundle_ref) = bundle.as_ref()
+    {
+        match BrowserSession::start(
+            Arc::new(state.snapshot().clone()),
+            Arc::clone(bundle_ref),
+            options.open_browser,
+        ) {
+            Ok(session) => Some(session),
+            Err(error) => {
+                eprintln!("[kat0-pipeline] Live browser viewer unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let started_at = Instant::now();
+    let mut emitter = LiveEmitter {
+        state,
+        terminal,
+        browser,
+        started_at,
+    };
+
+    let mut scheduler = workflow.plan.scheduler(SchedulerOptions {
+        max_workers: workers,
+        fail_fast,
+        retry_budget: workflow.retry_budget.clone(),
+        env: env_ctx,
+        vars,
+    });
+
+    let workspace_root = options
+        .workflow_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let (msg_tx, mut msg_rx) = mpsc::channel::<WorkerMsg>(512);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let mut in_flight: JoinSet<()> = JoinSet::new();
+    let mut interrupted = false;
+
+    loop {
+        for action in scheduler.poll() {
+            match action {
+                ScheduleAction::Skip { job_id, reason } => {
+                    let at_ms = emitter.now_ms();
+                    emitter.apply(Event::JobFinished {
+                        job_id,
+                        status: TerminalStatus::Skipped,
+                        at_ms,
+                        kind: None,
+                        reason: Some(reason),
+                    })?;
+                }
+                ScheduleAction::Start { job_id, attempt } => {
+                    let Some(compiled_job) = workflow.jobs.get(&job_id).cloned() else {
+                        continue;
+                    };
+                    let eval_ctx = scheduler.eval_context_for(&job_id);
+                    let at_ms = emitter.now_ms();
+                    emitter.apply(Event::JobStarted {
+                        job_id: job_id.clone(),
+                        at_ms,
+                        attempt: (attempt > 1).then_some(attempt),
+                    })?;
+                    spawn_job_attempt(
+                        &mut in_flight,
+                        compiled_job,
+                        eval_ctx,
+                        workspace_root.clone(),
+                        started_at,
+                        options.shutdown_grace,
+                        msg_tx.clone(),
+                        cancel_rx.clone(),
+                    );
+                }
+            }
+        }
+
+        if in_flight.is_empty() && scheduler.is_complete() {
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            () = signal::next_shutdown_signal(), if !interrupted => {
+                interrupted = true;
+                scheduler.mark_cancelled();
+                let _ = cancel_tx.send(true);
+                eprintln!(
+                    "[kat0-pipeline] Cancellation requested; waiting up to {}ms for active steps to exit.",
+                    options.shutdown_grace.as_millis()
+                );
+            }
+            Some(msg) = msg_rx.recv() => {
+                match msg {
+                    WorkerMsg::Event(event) => {
+                        let event = clamp_event_clock(event, emitter.now_ms());
+                        if let Err(error) = emitter.apply(event) {
+                            eprintln!("[kat0-pipeline] Ignored invalid transition: {error}");
+                        }
+                    }
+                    WorkerMsg::JobDone { job_id, outcome } => {
+                        let at_ms = emitter.now_ms();
+                        let terminal_status = status_to_terminal(outcome.status);
+                        let kind = (terminal_status == TerminalStatus::Failed)
+                            .then(|| outcome.failure_kind.unwrap_or(ProtocolFailureKind::Execution));
+                        emitter.apply(Event::JobFinished {
+                            job_id: job_id.clone(),
+                            status: terminal_status,
+                            at_ms,
+                            kind,
+                            reason: None,
+                        })?;
+
+                        if let Some(decision) = scheduler.record_outcome(&job_id, outcome)? {
+                            if decision.delay_ms > 0 {
+                                let delay = Duration::from_millis(decision.delay_ms);
+                                let mut cancel_wait = cancel_rx.clone();
+                                tokio::select! {
+                                    () = sleep(delay) => {}
+                                    _ = cancel_wait.changed() => {}
+                                }
+                            }
+                            if let Some(next_attempt) = scheduler.begin_retry(&job_id)?
+                                && let Some(compiled_job) = workflow.jobs.get(&job_id).cloned()
+                            {
+                                let eval_ctx = scheduler.eval_context_for(&job_id);
+                                let retry_ms = emitter.now_ms();
+                                emitter.apply(Event::JobStarted {
+                                    job_id: job_id.clone(),
+                                    at_ms: retry_ms,
+                                    attempt: Some(next_attempt),
+                                })?;
+                                spawn_job_attempt(
+                                    &mut in_flight,
+                                    compiled_job,
+                                    eval_ctx,
+                                    workspace_root.clone(),
+                                    started_at,
+                                    options.shutdown_grace,
+                                    msg_tx.clone(),
+                                    cancel_rx.clone(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+        }
+    }
+
+    drop(msg_tx);
+    while let Some(msg) = msg_rx.recv().await {
+        if let WorkerMsg::Event(event) = msg {
+            let event = clamp_event_clock(event, emitter.now_ms());
+            let _ = emitter.apply(event);
+        }
+    }
+
+    let elapsed_ms = emitter.now_ms();
+    let final_outcome = match scheduler.overall_status() {
+        Status::Passed => RunOutcome::Passed,
+        Status::Cancelled => RunOutcome::Cancelled,
+        _ => RunOutcome::Failed,
+    };
+    if !emitter.state.is_finished() {
+        emitter.apply(Event::RunFinished {
+            status: final_outcome,
+            elapsed_ms,
+        })?;
+    }
+
+    let LiveEmitter {
+        state,
+        mut terminal,
+        browser,
+        ..
+    } = emitter;
+
+    let mut failures = collect_failures(&state, None, interrupted);
+    let html_target = match prepare_output(&options.output).await {
+        Ok(path) => path,
+        Err(error) => {
+            if let Some(term) = &mut terminal {
+                term.on_finish(&state, None);
+            }
+            if let Some(browser) = browser {
+                let _ = browser.close(Duration::ZERO).await;
+            }
+            return Err(error.into());
+        }
+    };
+    let snapshot_path = html_target
+        .parent()
+        .ok_or("Reserved report path is missing a parent directory")?
+        .join("snapshot.json");
+
+    if let Err(error) = write_snapshot_atomic(&snapshot_path, state.snapshot()).await {
+        failures.push(Failure {
+            kind: FailureKind::ReportWrite,
+            site: FailureSite::Report(snapshot_path.clone()),
+            cause: error,
+        });
+    }
+    if let Some(junit_path) = &options.junit_path {
+        let xml = junit::render(state.snapshot(), state.failures());
+        if let Err(error) = junit::write_atomic(junit_path, &xml).await {
+            failures.push(Failure {
+                kind: FailureKind::ReportWrite,
+                site: FailureSite::Report(junit_path.clone()),
+                cause: error,
+            });
+        }
+    }
+
+    let mut published_html: Option<PathBuf> = None;
+    let report_validation = if options.write_html {
+        let saved = async {
+            let bundle = match bundle.take() {
+                Some(existing) => existing,
+                None => Arc::new(Bundle::embedded()?),
+            };
+            bundle.save(state.snapshot(), &html_target).await
+        }
+        .await;
+        let validation = validate::run(failures, &html_target, saved).await;
+        if let Some(path) = validation.report_path {
+            published_html = Some(path.to_owned());
+        }
+        validation
+            .result
+            .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
+    } else if failures.is_empty() {
+        Ok(())
+    } else {
+        let combined = failures
+            .drain(..)
+            .map(|failure| failure.to_string())
+            .collect::<Vec<_>>()
+            .join("\nAlso: ");
+        Err(combined.into())
+    };
+
+    if let Some(term) = &mut terminal {
+        term.on_finish(&state, published_html.as_deref());
+    } else if let Some(path) = &published_html {
+        println!("Report: {}", path.display());
+    }
+
+    if let Some(browser) = browser {
+        let _ = browser.close(options.browser_grace).await;
+    }
+
+    report_validation?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_job_attempt(
+    set: &mut JoinSet<()>,
+    job: CompiledJob,
+    eval_ctx: EvalContext,
+    workspace_root: PathBuf,
+    started_at: Instant,
+    shutdown_grace: Duration,
+    tx: mpsc::Sender<WorkerMsg>,
+    cancel_rx: watch::Receiver<bool>,
+) {
+    set.spawn(async move {
+        let outcome = run_compiled_job(
+            &job,
+            &eval_ctx,
+            &workspace_root,
+            started_at,
+            shutdown_grace,
+            &tx,
+            cancel_rx,
+        )
+        .await;
+        let _ = tx
+            .send(WorkerMsg::JobDone {
+                job_id: job.id,
+                outcome,
+            })
+            .await;
+    });
+}
+
+async fn run_compiled_job(
+    job: &CompiledJob,
+    eval_ctx: &EvalContext,
+    workspace_root: &Path,
+    started_at: Instant,
+    shutdown_grace: Duration,
+    tx: &mpsc::Sender<WorkerMsg>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> JobOutcome {
+    let output_file = match tempfile::Builder::new().prefix("kat0-output-").tempfile() {
+        Ok(file) => file,
+        Err(_) => return JobOutcome::failed(ProtocolFailureKind::Startup),
+    };
+    let output_path = output_file.path().to_path_buf();
+
+    let cwd = match &job.working_dir {
+        Some(rel) => workspace_root.join(rel),
+        None => workspace_root.to_path_buf(),
+    };
+
+    for step in &job.steps {
+        if *cancel_rx.borrow() {
+            return JobOutcome::cancelled();
+        }
+        if let Some(condition) = &step.condition
+            && !condition.evaluate(eval_ctx)
+        {
+            let at_ms = elapsed_since(started_at);
+            let _ = tx
+                .send(WorkerMsg::Event(Event::StepFinished {
+                    job_id: job.id.clone(),
+                    case_id: None,
+                    step_id: step.id.clone(),
+                    status: TerminalStatus::Skipped,
+                    at_ms,
+                    kind: None,
+                    reason: Some(SkipReason::ConditionFalse),
+                }))
+                .await;
+            continue;
+        }
+
+        let mut attempt = 1u16;
+        loop {
+            let start_ms = elapsed_since(started_at);
+            let _ = tx
+                .send(WorkerMsg::Event(Event::StepStarted {
+                    job_id: job.id.clone(),
+                    case_id: None,
+                    step_id: step.id.clone(),
+                    title: None,
+                    at_ms: start_ms,
+                    attempt: (attempt > 1).then_some(attempt),
+                }))
+                .await;
+
+            let step_outcome =
+                run_single_step(step, &cwd, &output_path, shutdown_grace, &mut cancel_rx).await;
+            let finish_ms = elapsed_since(started_at);
+
+            match step_outcome {
+                StepRunOutcome::Passed => {
+                    let _ = tx
+                        .send(WorkerMsg::Event(Event::StepFinished {
+                            job_id: job.id.clone(),
+                            case_id: None,
+                            step_id: step.id.clone(),
+                            status: TerminalStatus::Passed,
+                            at_ms: finish_ms,
+                            kind: None,
+                            reason: None,
+                        }))
+                        .await;
+                    break;
+                }
+                StepRunOutcome::Cancelled => {
+                    let _ = tx
+                        .send(WorkerMsg::Event(Event::StepFinished {
+                            job_id: job.id.clone(),
+                            case_id: None,
+                            step_id: step.id.clone(),
+                            status: TerminalStatus::Cancelled,
+                            at_ms: finish_ms,
+                            kind: None,
+                            reason: None,
+                        }))
+                        .await;
+                    return JobOutcome::cancelled();
+                }
+                StepRunOutcome::Failed(kind) => {
+                    let _ = tx
+                        .send(WorkerMsg::Event(Event::StepFinished {
+                            job_id: job.id.clone(),
+                            case_id: None,
+                            step_id: step.id.clone(),
+                            status: TerminalStatus::Failed,
+                            at_ms: finish_ms,
+                            kind: Some(kind),
+                            reason: None,
+                        }))
+                        .await;
+                    if !*cancel_rx.borrow() && step.retry.should_retry(attempt, kind) {
+                        let delay_ms = step.retry.delay_ms(attempt);
+                        if delay_ms > 0 {
+                            tokio::select! {
+                                () = sleep(Duration::from_millis(delay_ms)) => {}
+                                _ = cancel_rx.changed() => {
+                                    return JobOutcome::cancelled();
+                                }
+                            }
+                        }
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return JobOutcome::failed(kind);
+                }
+            }
+        }
+    }
+
+    let outputs = read_job_outputs(&output_path).await.unwrap_or_default();
+    JobOutcome::passed().with_outputs(outputs)
+}
+
+enum StepRunOutcome {
+    Passed,
+    Failed(ProtocolFailureKind),
+    Cancelled,
+}
+
+async fn run_single_step(
+    step: &CompiledStep,
+    cwd: &Path,
+    output_path: &Path,
+    shutdown_grace: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> StepRunOutcome {
+    let mut cmd = match &step.command {
+        StepCommand::Shell(script) => {
+            #[cfg(windows)]
+            let command = {
+                let mut c = Command::new("cmd");
+                c.args(["/C", script]);
+                c
+            };
+            #[cfg(not(windows))]
+            let command = {
+                let mut c = Command::new("sh");
+                c.args(["-e", "-c", script]);
+                c
+            };
+            command
+        }
+        StepCommand::Argv { program, args } => {
+            let mut command = Command::new(program);
+            command.args(args);
+            command
+        }
+    };
+
+    cmd.current_dir(cwd)
+        .env(JOB_OUTPUT_ENV, output_path)
+        .envs(&step.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    signal::configure_child_command(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return StepRunOutcome::Failed(ProtocolFailureKind::Startup),
+    };
+
+    let wait_step = async {
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    terminate_child(&mut child, shutdown_grace).await;
+                    return StepRunOutcome::Cancelled;
+                }
+                match child.wait().await {
+                    Ok(status) if status.success() => StepRunOutcome::Passed,
+                    _ => StepRunOutcome::Failed(ProtocolFailureKind::Execution),
+                }
+            }
+            waited = child.wait() => {
+                match waited {
+                    Ok(status) if status.success() => StepRunOutcome::Passed,
+                    _ => StepRunOutcome::Failed(ProtocolFailureKind::Execution),
+                }
+            }
+        }
+    };
+
+    match step.timeout_ms {
+        Some(limit_ms) => match timeout(Duration::from_millis(limit_ms), wait_step).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                terminate_child(&mut child, Duration::from_secs(2)).await;
+                StepRunOutcome::Failed(ProtocolFailureKind::Timeout)
+            }
+        },
+        None => wait_step.await,
+    }
+}
+
+async fn terminate_child(child: &mut tokio::process::Child, grace: Duration) {
+    if !grace.is_zero()
+        && signal::send_graceful_terminate(child)
+        && timeout(grace, child.wait()).await.is_ok()
+    {
+        return;
+    }
+    signal::force_kill_tree(child).await;
+    let _ = child.wait().await;
+}
+
+async fn load_and_compile_workflow(
+    path: &Path,
+) -> RunResult<kat0_pipeline_engine::CompiledWorkflow> {
+    let format = WorkflowDoc::format_from_extension(path.extension().and_then(OsStr::to_str))?;
+    let meta = fs::metadata(path)
+        .await
+        .map_err(|error| format!("Failed to inspect workflow {}: {error}", path.display()))?;
+    if meta.len() > MAX_WORKFLOW_BYTES as u64 {
+        return Err(format!(
+            "Workflow {} exceeds maximum of {} KiB",
+            path.display(),
+            MAX_WORKFLOW_BYTES / 1024
+        )
+        .into());
+    }
+    let content = fs::read_to_string(path)
+        .await
+        .map_err(|error| format!("Failed to read workflow {}: {error}", path.display()))?;
+    let doc = WorkflowDoc::parse(format, &content)?;
+    Ok(doc.compile()?)
+}
+
+async fn read_job_outputs(path: &Path) -> Result<BTreeMap<String, String>, std::io::Error> {
+    let max_bytes = MAX_JOB_OUTPUTS.saturating_mul(MAX_OUTPUT_VALUE_BYTES + 128);
+    let raw = fs::read_to_string(path).await?;
+    if raw.len() > max_bytes {
+        return Ok(BTreeMap::new());
+    }
+    let mut outputs = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if outputs.len() >= MAX_JOB_OUTPUTS {
+            break;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            if !key.is_empty()
+                && key.len() <= 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && value.len() <= MAX_OUTPUT_VALUE_BYTES
+            {
+                outputs.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
+    Ok(outputs)
+}
+
+fn elapsed_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn clamp_event_clock(mut event: Event, floor_ms: u64) -> Event {
+    match &mut event {
+        Event::JobStarted { at_ms, .. }
+        | Event::CaseStarted { at_ms, .. }
+        | Event::StepStarted { at_ms, .. }
+        | Event::StepFinished { at_ms, .. }
+        | Event::CaseFinished { at_ms, .. }
+        | Event::JobFinished { at_ms, .. }
+        | Event::AttachmentAdded { at_ms, .. } => {
+            *at_ms = (*at_ms).max(floor_ms);
+        }
+        Event::Tick { elapsed_ms } | Event::RunFinished { elapsed_ms, .. } => {
+            *elapsed_ms = (*elapsed_ms).max(floor_ms);
+        }
+        Event::RunStarted { .. } | _ => {}
+    }
+    event
+}
+
+fn status_to_terminal(status: Status) -> TerminalStatus {
+    match status {
+        Status::Passed => TerminalStatus::Passed,
+        Status::Failed => TerminalStatus::Failed,
+        Status::Skipped => TerminalStatus::Skipped,
+        Status::Cancelled => TerminalStatus::Cancelled,
+        _ => TerminalStatus::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kat0_pipeline_protocol::v2;
+
+    #[tokio::test]
+    async fn exec_runs_declarative_toml_dag_with_outputs_conditions_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("flaky.marker");
+        let workflow_path = dir.path().join("kat0-pipeline.toml");
+        let report_dir = dir.path().join("report");
+        let junit_path = dir.path().join("junit.xml");
+
+        let marker_str = marker.to_str().unwrap().replace('\\', "/");
+        #[cfg(not(windows))]
+        let (emit_cmd, flaky_cmd) = (
+            r#"echo target=staging >> "$KAT0_PIPELINE_OUTPUT""#.to_owned(),
+            format!("if [ -f '{marker_str}' ]; then exit 0; else touch '{marker_str}'; exit 1; fi"),
+        );
+        #[cfg(windows)]
+        let (emit_cmd, flaky_cmd) = {
+            let win_marker = marker.display().to_string();
+            (
+                "echo target=staging>>\"%KAT0_PIPELINE_OUTPUT%\"".to_owned(),
+                format!(
+                    "if exist \"{win_marker}\" (exit 0) else (type nul > \"{win_marker}\" & exit 1)"
+                ),
+            )
+        };
+        let toml_body = format!(
+            r#"
+schema_version = 1
+title = "Declarative DAG"
+description = "Tests outputs, conditions, and retries"
+workers = 2
+
+[jobs.build]
+title = "Build"
+stage = "Build"
+is_test = false
+steps = [
+  {{ id = "emit", title = "Emit output", run = {emit_cmd:?} }},
+]
+
+[jobs.flaky_test]
+title = "Flaky check"
+stage = "Verify"
+needs = ["build"]
+if = "needs.build.outputs.target == 'staging'"
+retries = {{ max = 2, backoff_ms = 10 }}
+steps = [
+  {{ id = "check", title = "Pass on second attempt", run = {flaky_cmd:?} }},
+]
+
+[jobs.skipped_prod]
+title = "Prod deploy"
+stage = "Verify"
+needs = ["build"]
+if = "needs.build.outputs.target == 'prod'"
+steps = [
+  {{ id = "deploy", title = "Never runs", run = "exit 1" }},
+]
+"#
+        );
+        std::fs::write(&workflow_path, toml_body).unwrap();
+
+        let mut opts =
+            ExecOptions::with_output(workflow_path, OutputTarget::FlatDir(report_dir.clone()));
+        opts.ui = UiMode::Terminal;
+        opts.write_html = false;
+        opts.junit_path = Some(junit_path.clone());
+
+        execute(opts).await.unwrap();
+
+        let snap_bytes = std::fs::read(report_dir.join("snapshot.json")).unwrap();
+        let snapshot = v2::decode(&snap_bytes).unwrap();
+        assert_eq!(snapshot.status, Status::Passed);
+        assert_eq!(snapshot.job_status("build"), Some(Status::Passed));
+        assert_eq!(snapshot.job_status("flaky_test"), Some(Status::Passed));
+        assert!(snapshot.row("flaky_test", None).unwrap().is_flaky());
+        assert_eq!(snapshot.job_status("skipped_prod"), Some(Status::Skipped));
+        assert_eq!(
+            snapshot.row("skipped_prod", None).unwrap().skip_reason,
+            Some(SkipReason::ConditionFalse)
+        );
+        let summary = snapshot.summary();
+        assert_eq!(summary.cases_passed, 1);
+        assert_eq!(summary.cases_flaky, 1);
+        assert_eq!(summary.cases_skipped, 1);
+
+        let xml = std::fs::read_to_string(&junit_path).unwrap();
+        assert!(xml.contains("<flakyFailure"));
+        assert!(xml.contains("<skipped message=\"condition false\"/>"));
+    }
+}

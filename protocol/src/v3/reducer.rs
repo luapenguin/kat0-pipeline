@@ -9,11 +9,12 @@ use std::{
 use crate::{
     limits::{
         MAX_ATTACHMENTS_PER_ITEM, MAX_CASES_PER_JOB, MAX_ID_BYTES, MAX_RECORDED_FAILURES,
-        MAX_STEPS_PER_CONTAINER, MAX_TOTAL_ATTACHMENTS, MAX_TOTAL_CASES, MAX_TOTAL_STEPS,
+        MAX_RETRIES_PER_ITEM, MAX_STEPS_PER_CONTAINER, MAX_TOTAL_ATTACHMENTS, MAX_TOTAL_CASES,
+        MAX_TOTAL_STEPS,
     },
     model::{
-        Attachment, AttachmentRecord, Case, CaseState, DefinitionError, FailureKind, Row, Snapshot,
-        Status, Step, valid_id,
+        Attachment, AttachmentRecord, AttemptRecord, Case, CaseState, DefinitionError, FailureKind,
+        Row, SkipReason, Snapshot, Status, Step, valid_id,
     },
     v2::{WireError, validate_attachment, validate_label, validate_snapshot},
 };
@@ -75,6 +76,8 @@ struct StepScope {
     case_id: Option<String>,
 }
 
+type FailureTarget = (String, Option<String>, Option<String>);
+
 /// Pure in-memory reducer that validates and applies NDJSON v3 events into a [`Snapshot`].
 pub struct RunState {
     snapshot: Snapshot,
@@ -82,6 +85,7 @@ pub struct RunState {
     failures: Vec<RecordedFailure>,
     failed_jobs: HashSet<String>,
     failed_cases: HashSet<(String, String)>,
+    last_failure_kind: HashMap<FailureTarget, FailureKind>,
     job_locations: HashMap<String, (usize, usize)>,
     case_locations: HashMap<(String, String), usize>,
     step_locations: HashMap<(StepScope, String), usize>,
@@ -156,6 +160,7 @@ impl RunState {
             failures: Vec::new(),
             failed_jobs: HashSet::new(),
             failed_cases: HashSet::new(),
+            last_failure_kind: HashMap::new(),
             job_locations,
             case_locations,
             step_locations,
@@ -204,20 +209,26 @@ impl RunState {
                     "run_started may only appear once at the beginning of the stream",
                 ));
             }
-            Event::JobStarted { job_id, at_ms } => self.start_job(&job_id, at_ms)?,
+            Event::JobStarted {
+                job_id,
+                at_ms,
+                attempt,
+            } => self.start_job(&job_id, at_ms, attempt)?,
             Event::CaseStarted {
                 job_id,
                 case_id,
                 title,
                 at_ms,
-            } => self.start_case(&job_id, &case_id, title, at_ms)?,
+                attempt,
+            } => self.start_case(&job_id, &case_id, title, at_ms, attempt)?,
             Event::StepStarted {
                 job_id,
                 case_id,
                 step_id,
                 title,
                 at_ms,
-            } => self.start_step(&job_id, case_id.as_deref(), &step_id, title, at_ms)?,
+                attempt,
+            } => self.start_step(&job_id, case_id.as_deref(), &step_id, title, at_ms, attempt)?,
             Event::StepFinished {
                 job_id,
                 case_id,
@@ -225,19 +236,31 @@ impl RunState {
                 status,
                 at_ms,
                 kind,
-            } => self.finish_step(&job_id, case_id.as_deref(), &step_id, status, at_ms, kind)?,
+                reason,
+            } => self.finish_step(
+                &job_id,
+                case_id.as_deref(),
+                &step_id,
+                status,
+                at_ms,
+                kind,
+                reason,
+            )?,
             Event::CaseFinished {
                 job_id,
                 case_id,
                 status,
                 at_ms,
                 kind,
-            } => self.finish_case(&job_id, &case_id, status, at_ms, kind)?,
+                reason,
+            } => self.finish_case(&job_id, &case_id, status, at_ms, kind, reason)?,
             Event::JobFinished {
                 job_id,
                 status,
                 at_ms,
-            } => self.finish_job(&job_id, status, at_ms)?,
+                kind,
+                reason,
+            } => self.finish_job(&job_id, status, at_ms, kind, reason)?,
             Event::Tick { elapsed_ms } => {
                 self.advance_clock(elapsed_ms)?;
             }
@@ -379,8 +402,14 @@ impl RunState {
         Ok(())
     }
 
-    fn start_job(&mut self, job_id: &str, at_ms: u64) -> Result<(), ProtocolError> {
+    fn start_job(
+        &mut self,
+        job_id: &str,
+        at_ms: u64,
+        attempt: Option<u16>,
+    ) -> Result<(), ProtocolError> {
         self.ensure_clock_non_decreasing(at_ms)?;
+        validate_attempt(attempt)?;
         let &(col_idx, job_idx) = self
             .job_locations
             .get(job_id)
@@ -396,21 +425,34 @@ impl RunState {
                 )));
             }
         }
+        let prior_kind = self
+            .last_failure_kind
+            .get(&(job_id.to_owned(), None, None))
+            .copied();
         let job = self
             .snapshot
             .jobs_mut()
             .get_mut(job_id)
             .ok_or_else(|| ProtocolError::new(format!("Unknown job: {job_id:?}")))?;
-        if job.row.status != Status::Pending {
-            return Err(ProtocolError::new(format!(
-                "Job {job_id:?} has already been started or finished"
-            )));
+        let is_retry = start_or_retry_row(&mut job.row, attempt, at_ms, prior_kind, job_id)?;
+        if is_retry {
+            for step_row in job.steps.values_mut() {
+                *step_row = Row::pending();
+            }
+            for case in job.cases.values_mut() {
+                case.row = Row::pending();
+                for step_row in case.steps.values_mut() {
+                    *step_row = Row::pending();
+                }
+            }
+            self.last_step_index
+                .retain(|scope, _| scope.job_id != job_id);
+            self.running_steps.retain(|scope| scope.job_id != job_id);
+            self.failed_jobs.remove(job_id);
+            self.failed_cases.retain(|(j, _)| j != job_id);
+            self.failures.retain(|failure| failure.job_id != job_id);
+            self.last_failure_kind.retain(|(j, _, _), _| j != job_id);
         }
-        job.row = Row {
-            status: Status::Running,
-            started_ms: Some(at_ms),
-            duration_ms: None,
-        };
         self.snapshot.elapsed_ms = at_ms;
         Ok(())
     }
@@ -421,8 +463,10 @@ impl RunState {
         case_id: &str,
         title: Option<String>,
         at_ms: u64,
+        attempt: Option<u16>,
     ) -> Result<(), ProtocolError> {
         self.ensure_clock_non_decreasing(at_ms)?;
+        validate_attempt(attempt)?;
         validate_identifier(case_id, "case")?;
         let &(col_idx, job_idx) = self
             .job_locations
@@ -441,14 +485,6 @@ impl RunState {
 
         let case_key = (job_id.to_owned(), case_id.to_owned());
         if let Some(&case_idx) = self.case_locations.get(&case_key) {
-            let existing_case = job_state.cases.get(case_id).ok_or_else(|| {
-                ProtocolError::new(format!("Unknown case {case_id:?} in {job_id:?}"))
-            })?;
-            if existing_case.row.status != Status::Pending {
-                return Err(ProtocolError::new(format!(
-                    "Case {case_id:?} in {job_id:?} has already been started or finished"
-                )));
-            }
             if let Some(provided_title) = title.as_deref() {
                 let expected_title = self.snapshot.definition().columns[col_idx].jobs[job_idx]
                     .cases[case_idx]
@@ -460,6 +496,10 @@ impl RunState {
                     )));
                 }
             }
+            let prior_kind = self
+                .last_failure_kind
+                .get(&(job_id.to_owned(), Some(case_id.to_owned()), None))
+                .copied();
             let case_state = self
                 .snapshot
                 .jobs_mut()
@@ -468,12 +508,31 @@ impl RunState {
                 .ok_or_else(|| {
                     ProtocolError::new(format!("Unknown case {case_id:?} in {job_id:?}"))
                 })?;
-            case_state.row = Row {
-                status: Status::Running,
-                started_ms: Some(at_ms),
-                duration_ms: None,
-            };
+            let is_retry =
+                start_or_retry_row(&mut case_state.row, attempt, at_ms, prior_kind, case_id)?;
+            if is_retry {
+                for step_row in case_state.steps.values_mut() {
+                    *step_row = Row::pending();
+                }
+                let case_scope = StepScope {
+                    job_id: job_id.to_owned(),
+                    case_id: Some(case_id.to_owned()),
+                };
+                self.last_step_index.remove(&case_scope);
+                self.running_steps.remove(&case_scope);
+                self.failed_cases.remove(&case_key);
+                self.failures.retain(|failure| {
+                    !(failure.job_id == job_id && failure.case_id.as_deref() == Some(case_id))
+                });
+                self.last_failure_kind
+                    .retain(|(j, c, _), _| !(j == job_id && c.as_deref() == Some(case_id)));
+            }
         } else {
+            if attempt.is_some_and(|value| value > 1) {
+                return Err(ProtocolError::new(format!(
+                    "Cannot start new dynamic case {case_id:?} with retry attempt > 1"
+                )));
+            }
             let title = title.ok_or_else(|| {
                 ProtocolError::new(format!(
                     "Dynamic case {case_id:?} in {job_id:?} requires a title"
@@ -505,14 +564,12 @@ impl RunState {
                 .jobs_mut()
                 .get_mut(job_id)
                 .ok_or_else(|| ProtocolError::new(format!("Unknown job: {job_id:?}")))?;
+            let mut row = Row::running(at_ms);
+            row.attempt = attempt;
             job_state.cases.insert(
                 case_id.to_owned(),
                 CaseState {
-                    row: Row {
-                        status: Status::Running,
-                        started_ms: Some(at_ms),
-                        duration_ms: None,
-                    },
+                    row,
                     steps: BTreeMap::new(),
                 },
             );
@@ -530,8 +587,10 @@ impl RunState {
         step_id: &str,
         title: Option<String>,
         at_ms: u64,
+        attempt: Option<u16>,
     ) -> Result<(), ProtocolError> {
         self.ensure_clock_non_decreasing(at_ms)?;
+        validate_attempt(attempt)?;
         validate_identifier(step_id, "step")?;
         self.ensure_container_running(job_id, case_id)?;
 
@@ -556,43 +615,52 @@ impl RunState {
                     "Title for step {step_id:?} does not match definition"
                 )));
             }
-            if self
-                .last_step_index
-                .get(&scope)
-                .is_some_and(|&previous| index <= previous)
-            {
+            let prior_kind = self
+                .last_failure_kind
+                .get(&(
+                    job_id.to_owned(),
+                    case_id.map(str::to_owned),
+                    Some(step_id.to_owned()),
+                ))
+                .copied();
+            let last_index = self.last_step_index.get(&scope).copied();
+            let row = self.step_row_mut(job_id, case_id, step_id)?;
+            let retrying_latest = row.status == Status::Failed && last_index == Some(index);
+            if !retrying_latest && last_index.is_some_and(|previous| index <= previous) {
                 return Err(ProtocolError::new(format!(
                     "Step {step_id:?} is out of defined order"
                 )));
             }
-            let row = self.step_row_mut(job_id, case_id, step_id)?;
-            if row.status != Status::Pending {
-                return Err(ProtocolError::new(format!(
-                    "Step {step_id:?} has already been started or finished"
-                )));
+            let is_retry = start_or_retry_row(row, attempt, at_ms, prior_kind, step_id)?;
+            if is_retry {
+                self.failures.retain(|failure| {
+                    !(failure.job_id == job_id
+                        && failure.case_id.as_deref() == case_id
+                        && failure.step_id.as_deref() == Some(step_id))
+                });
+                self.last_failure_kind.remove(&(
+                    job_id.to_owned(),
+                    case_id.map(str::to_owned),
+                    Some(step_id.to_owned()),
+                ));
             }
-            *row = Row {
-                status: Status::Running,
-                started_ms: Some(at_ms),
-                duration_ms: None,
-            };
             self.last_step_index.insert(scope.clone(), index);
             self.running_steps.insert(scope);
         } else {
+            if attempt.is_some_and(|value| value > 1) {
+                return Err(ProtocolError::new(format!(
+                    "Cannot start new dynamic step {step_id:?} with retry attempt > 1"
+                )));
+            }
             let title = title.ok_or_else(|| {
                 ProtocolError::new(format!("Dynamic step {step_id:?} requires a title"))
             })?;
             validate_label(step_id, &title)?;
             let new_index = self.append_dynamic_step(&scope, step_id, title)?;
             let steps_map = self.steps_map_mut(job_id, case_id)?;
-            steps_map.insert(
-                step_id.to_owned(),
-                Row {
-                    status: Status::Running,
-                    started_ms: Some(at_ms),
-                    duration_ms: None,
-                },
-            );
+            let mut row = Row::running(at_ms);
+            row.attempt = attempt;
+            steps_map.insert(step_id.to_owned(), row);
             self.step_locations
                 .insert((scope.clone(), step_id.to_owned()), new_index);
             self.last_step_index.insert(scope.clone(), new_index);
@@ -604,6 +672,7 @@ impl RunState {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_step(
         &mut self,
         job_id: &str,
@@ -612,13 +681,15 @@ impl RunState {
         status: TerminalStatus,
         at_ms: u64,
         kind: Option<FailureKind>,
+        reason: Option<SkipReason>,
     ) -> Result<(), ProtocolError> {
         self.ensure_clock_non_decreasing(at_ms)?;
         validate_failure_kind(status, kind)?;
+        validate_skip_reason(status, reason)?;
         self.ensure_container_running(job_id, case_id)?;
 
         let row = self.step_row_mut(job_id, case_id, step_id)?;
-        complete_row(row, status, at_ms, step_id)?;
+        complete_row(row, status, at_ms, reason, step_id)?;
         if status != TerminalStatus::Skipped {
             self.running_steps.remove(&StepScope {
                 job_id: job_id.to_owned(),
@@ -626,11 +697,20 @@ impl RunState {
             });
         }
         if status == TerminalStatus::Failed {
+            let resolved_kind = kind.unwrap_or(FailureKind::Execution);
+            self.last_failure_kind.insert(
+                (
+                    job_id.to_owned(),
+                    case_id.map(str::to_owned),
+                    Some(step_id.to_owned()),
+                ),
+                resolved_kind,
+            );
             self.record_failure(RecordedFailure {
                 job_id: job_id.to_owned(),
                 case_id: case_id.map(str::to_owned),
                 step_id: Some(step_id.to_owned()),
-                kind: kind.unwrap_or(FailureKind::Execution),
+                kind: resolved_kind,
             });
         }
         self.snapshot.elapsed_ms = at_ms;
@@ -644,9 +724,11 @@ impl RunState {
         status: TerminalStatus,
         at_ms: u64,
         kind: Option<FailureKind>,
+        reason: Option<SkipReason>,
     ) -> Result<(), ProtocolError> {
         self.ensure_clock_non_decreasing(at_ms)?;
         validate_failure_kind(status, kind)?;
+        validate_skip_reason(status, reason)?;
         let case_scope = StepScope {
             job_id: job_id.to_owned(),
             case_id: Some(case_id.to_owned()),
@@ -680,18 +762,23 @@ impl RunState {
                 "Case {case_id:?} cannot pass when it has failed or cancelled steps"
             )));
         }
-        complete_row(&mut case.row, status, at_ms, case_id)?;
+        complete_row(&mut case.row, status, at_ms, reason, case_id)?;
         for step_row in case.steps.values_mut() {
             step_row.status.skip_if_pending();
         }
         if status == TerminalStatus::Failed {
+            let resolved_kind = kind.unwrap_or(FailureKind::Execution);
+            self.last_failure_kind.insert(
+                (job_id.to_owned(), Some(case_id.to_owned()), None),
+                resolved_kind,
+            );
             let key = (job_id.to_owned(), case_id.to_owned());
             if !self.failed_cases.contains(&key) {
                 self.record_failure(RecordedFailure {
                     job_id: job_id.to_owned(),
                     case_id: Some(case_id.to_owned()),
                     step_id: None,
-                    kind: kind.unwrap_or(FailureKind::Execution),
+                    kind: resolved_kind,
                 });
             }
         }
@@ -704,8 +791,12 @@ impl RunState {
         job_id: &str,
         status: TerminalStatus,
         at_ms: u64,
+        kind: Option<FailureKind>,
+        reason: Option<SkipReason>,
     ) -> Result<(), ProtocolError> {
         self.ensure_clock_non_decreasing(at_ms)?;
+        validate_failure_kind(status, kind)?;
+        validate_skip_reason(status, reason)?;
         let job_scope = StepScope {
             job_id: job_id.to_owned(),
             case_id: None,
@@ -739,7 +830,7 @@ impl RunState {
                 "Job {job_id:?} cannot pass when it has failed or cancelled steps or cases"
             )));
         }
-        complete_row(&mut job.row, status, at_ms, job_id)?;
+        complete_row(&mut job.row, status, at_ms, reason, job_id)?;
         for step_row in job.steps.values_mut() {
             step_row.status.skip_if_pending();
         }
@@ -749,13 +840,18 @@ impl RunState {
                 step_row.status.skip_if_pending();
             }
         }
-        if status == TerminalStatus::Failed && !self.failed_jobs.contains(job_id) {
-            self.record_failure(RecordedFailure {
-                job_id: job_id.to_owned(),
-                case_id: None,
-                step_id: None,
-                kind: FailureKind::Execution,
-            });
+        if status == TerminalStatus::Failed {
+            let resolved_kind = kind.unwrap_or(FailureKind::Execution);
+            self.last_failure_kind
+                .insert((job_id.to_owned(), None, None), resolved_kind);
+            if !self.failed_jobs.contains(job_id) {
+                self.record_failure(RecordedFailure {
+                    job_id: job_id.to_owned(),
+                    case_id: None,
+                    step_id: None,
+                    kind: resolved_kind,
+                });
+            }
         }
         self.snapshot.elapsed_ms = at_ms;
         Ok(())
@@ -999,10 +1095,103 @@ fn validate_failure_kind(
     Ok(())
 }
 
+fn validate_skip_reason(
+    status: TerminalStatus,
+    reason: Option<SkipReason>,
+) -> Result<(), ProtocolError> {
+    if status != TerminalStatus::Skipped && reason.is_some() {
+        return Err(ProtocolError::new(
+            "SkipReason is only valid when status is skipped",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_attempt(attempt: Option<u16>) -> Result<(), ProtocolError> {
+    let max_attempt = u16::try_from(MAX_RETRIES_PER_ITEM + 1).unwrap_or(u16::MAX);
+    match attempt {
+        None => Ok(()),
+        Some(0) => Err(ProtocolError::new("Attempt numbers must be at least 1")),
+        Some(value) if value > max_attempt => Err(ProtocolError::new(format!(
+            "Attempt {value} exceeds maximum of {MAX_RETRIES_PER_ITEM} retries"
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Starts a pending row or retries a failed row, returning `true` when transitioning into a retry.
+fn start_or_retry_row(
+    row: &mut Row,
+    attempt: Option<u16>,
+    at_ms: u64,
+    prior_kind: Option<FailureKind>,
+    id: &str,
+) -> Result<bool, ProtocolError> {
+    match row.status {
+        Status::Pending => {
+            if attempt.is_some_and(|value| value > 1) {
+                return Err(ProtocolError::new(format!(
+                    "Initial start of {id:?} cannot use retry attempt > 1"
+                )));
+            }
+            *row = Row::running(at_ms);
+            row.attempt = attempt;
+            Ok(false)
+        }
+        Status::Failed => {
+            let current = row.current_attempt();
+            let expected_next = current
+                .checked_add(1)
+                .ok_or_else(|| ProtocolError::new(format!("Attempt counter overflow on {id:?}")))?;
+            if attempt != Some(expected_next) {
+                return Err(ProtocolError::new(format!(
+                    "Retry of {id:?} must specify attempt {expected_next}"
+                )));
+            }
+            if row.attempts.len() >= MAX_RETRIES_PER_ITEM {
+                return Err(ProtocolError::new(format!(
+                    "{id:?} exceeds maximum of {MAX_RETRIES_PER_ITEM} retries"
+                )));
+            }
+            let started_ms = row
+                .started_ms
+                .ok_or_else(|| ProtocolError::new(format!("Missing started_ms on {id:?}")))?;
+            let duration_ms = row
+                .duration_ms
+                .ok_or_else(|| ProtocolError::new(format!("Missing duration_ms on {id:?}")))?;
+            let prev_end = started_ms.checked_add(duration_ms).ok_or_else(|| {
+                ProtocolError::new(format!("Previous attempt timing overflow on {id:?}"))
+            })?;
+            if at_ms < prev_end {
+                return Err(ProtocolError::new(format!(
+                    "Retry of {id:?} starts before its previous attempt finished"
+                )));
+            }
+            row.attempts.push(AttemptRecord {
+                attempt: current,
+                status: Status::Failed,
+                started_ms,
+                duration_ms,
+                kind: prior_kind,
+            });
+            row.status = Status::Running;
+            row.started_ms = Some(at_ms);
+            row.duration_ms = None;
+            row.attempt = Some(expected_next);
+            row.skip_reason = None;
+            Ok(true)
+        }
+        _ => Err(ProtocolError::new(format!(
+            "{id:?} has already been started or finished"
+        ))),
+    }
+}
+
 fn complete_row(
     row: &mut Row,
     status: TerminalStatus,
     at_ms: u64,
+    reason: Option<SkipReason>,
     id: &str,
 ) -> Result<(), ProtocolError> {
     match status {
@@ -1013,6 +1202,7 @@ fn complete_row(
                 )));
             }
             row.status = Status::Skipped;
+            row.skip_reason = reason;
             Ok(())
         }
         TerminalStatus::Passed | TerminalStatus::Failed | TerminalStatus::Cancelled => {
@@ -1181,6 +1371,7 @@ mod tests {
             .apply(Event::JobStarted {
                 job_id: "prep".into(),
                 at_ms: 100,
+                attempt: None,
             })
             .unwrap();
         state
@@ -1190,6 +1381,7 @@ mod tests {
                 step_id: "s1".into(),
                 title: None,
                 at_ms: 150,
+                attempt: None,
             })
             .unwrap();
 
@@ -1199,11 +1391,7 @@ mod tests {
         assert_eq!(terminal.elapsed_ms, 500);
         assert_eq!(
             terminal.row("prep", Some("s1")),
-            Some(&Row {
-                status: Status::Failed,
-                started_ms: Some(150),
-                duration_ms: Some(350),
-            })
+            Some(&Row::completed(Status::Failed, 150, 350))
         );
         assert_eq!(
             terminal.row("prep", Some("s2")).map(|row| row.status),
@@ -1265,6 +1453,7 @@ mod tests {
                 .apply(Event::JobStarted {
                     job_id: "verify".into(),
                     at_ms: 10,
+                    attempt: None,
                 })
                 .is_err()
         );
@@ -1275,6 +1464,7 @@ mod tests {
             .apply(Event::JobStarted {
                 job_id: "prep".into(),
                 at_ms: 100,
+                attempt: None,
             })
             .unwrap();
         // Clock regression rejected.
@@ -1288,6 +1478,7 @@ mod tests {
                 step_id: "s2".into(),
                 title: None,
                 at_ms: 110,
+                attempt: None,
             })
             .unwrap();
         // Overlapping step inside same job rejected.
@@ -1299,6 +1490,7 @@ mod tests {
                     step_id: "s1".into(),
                     title: None,
                     at_ms: 120,
+                    attempt: None,
                 })
                 .is_err()
         );
@@ -1312,6 +1504,7 @@ mod tests {
                     status: TerminalStatus::Passed,
                     at_ms: 130,
                     kind: Some(FailureKind::Timeout),
+                    reason: None,
                 })
                 .is_err()
         );
@@ -1323,6 +1516,7 @@ mod tests {
                 status: TerminalStatus::Failed,
                 at_ms: 130,
                 kind: Some(FailureKind::Timeout),
+                reason: None,
             })
             .unwrap();
         // Out-of-order s1 after s2 rejected.
@@ -1334,6 +1528,7 @@ mod tests {
                     step_id: "s1".into(),
                     title: None,
                     at_ms: 140,
+                    attempt: None,
                 })
                 .is_err()
         );
@@ -1344,6 +1539,8 @@ mod tests {
                     job_id: "prep".into(),
                     status: TerminalStatus::Passed,
                     at_ms: 150,
+                    kind: None,
+                    reason: None,
                 })
                 .is_err()
         );
@@ -1352,6 +1549,8 @@ mod tests {
                 job_id: "prep".into(),
                 status: TerminalStatus::Failed,
                 at_ms: 150,
+                kind: None,
+                reason: None,
             })
             .unwrap();
         // Passing the run when a job failed rejected.
@@ -1391,6 +1590,7 @@ mod tests {
             .apply(Event::JobStarted {
                 job_id: "prep".into(),
                 at_ms: 0,
+                attempt: None,
             })
             .unwrap();
         state
@@ -1398,6 +1598,8 @@ mod tests {
                 job_id: "prep".into(),
                 status: TerminalStatus::Passed,
                 at_ms: 10,
+                kind: None,
+                reason: None,
             })
             .unwrap();
 
@@ -1406,6 +1608,7 @@ mod tests {
             .apply(Event::JobStarted {
                 job_id: "verify".into(),
                 at_ms: 20,
+                attempt: None,
             })
             .unwrap();
         state
@@ -1414,6 +1617,7 @@ mod tests {
                 case_id: "c1".into(),
                 title: None,
                 at_ms: 25,
+                attempt: None,
             })
             .unwrap();
         // Dynamic case without title must fail.
@@ -1424,6 +1628,7 @@ mod tests {
                     case_id: "c2".into(),
                     title: None,
                     at_ms: 30,
+                    attempt: None,
                 })
                 .is_err()
         );
@@ -1433,6 +1638,7 @@ mod tests {
                 case_id: "c2".into(),
                 title: Some("Dynamic case 2".into()),
                 at_ms: 30,
+                attempt: None,
             })
             .unwrap();
         state
@@ -1442,6 +1648,7 @@ mod tests {
                 step_id: "dyn-step".into(),
                 title: Some("Dynamic step".into()),
                 at_ms: 35,
+                attempt: None,
             })
             .unwrap();
         state
@@ -1452,6 +1659,7 @@ mod tests {
                 status: TerminalStatus::Passed,
                 at_ms: 55,
                 kind: None,
+                reason: None,
             })
             .unwrap();
         state
@@ -1461,6 +1669,7 @@ mod tests {
                 status: TerminalStatus::Passed,
                 at_ms: 60,
                 kind: None,
+                reason: None,
             })
             .unwrap();
         state
@@ -1470,6 +1679,7 @@ mod tests {
                 status: TerminalStatus::Failed,
                 at_ms: 80,
                 kind: Some(FailureKind::Timeout),
+                reason: None,
             })
             .unwrap();
         state
@@ -1477,6 +1687,8 @@ mod tests {
                 job_id: "verify".into(),
                 status: TerminalStatus::Failed,
                 at_ms: 90,
+                kind: None,
+                reason: None,
             })
             .unwrap();
         state
@@ -1541,6 +1753,7 @@ mod tests {
                 .apply(Event::JobStarted {
                     job_id: job_id.clone(),
                     at_ms: clock,
+                    attempt: None,
                 })
                 .unwrap();
             let is_last_job = j + 1 == jobs_for_total_cases;
@@ -1553,6 +1766,7 @@ mod tests {
                             case_id: case_id.clone(),
                             title: Some(format!("Case {c}")),
                             at_ms: clock,
+                            attempt: None,
                         })
                         .unwrap();
                     clock += 1;
@@ -1563,6 +1777,7 @@ mod tests {
                             status: TerminalStatus::Failed,
                             at_ms: clock,
                             kind: Some(FailureKind::Assertion),
+                            reason: None,
                         })
                         .unwrap();
                 }
@@ -1575,6 +1790,7 @@ mod tests {
                                 case_id: "overflow-case".into(),
                                 title: Some("Overflow".into()),
                                 at_ms: clock,
+                                attempt: None,
                             })
                             .is_err()
                     );
@@ -1584,6 +1800,8 @@ mod tests {
                         job_id,
                         status: TerminalStatus::Failed,
                         at_ms: clock,
+                        kind: None,
+                        reason: None,
                     })
                     .unwrap();
             } else {
@@ -1595,6 +1813,7 @@ mod tests {
                             case_id: "total-overflow".into(),
                             title: Some("Total overflow".into()),
                             at_ms: clock,
+                            attempt: None,
                         })
                         .is_err()
                 );
@@ -1603,6 +1822,8 @@ mod tests {
                         job_id,
                         status: TerminalStatus::Passed,
                         at_ms: clock,
+                        kind: None,
+                        reason: None,
                     })
                     .unwrap();
             }
@@ -1649,6 +1870,7 @@ mod tests {
                 .apply(Event::JobStarted {
                     job_id: job_id.clone(),
                     at_ms: step_clock,
+                    attempt: None,
                 })
                 .unwrap();
             let is_last_job = j + 1 == jobs_for_total_steps;
@@ -1662,6 +1884,7 @@ mod tests {
                             step_id: step_id.clone(),
                             title: Some(format!("Step {s}")),
                             at_ms: step_clock,
+                            attempt: None,
                         })
                         .unwrap();
                     step_clock += 1;
@@ -1673,6 +1896,7 @@ mod tests {
                             status: TerminalStatus::Passed,
                             at_ms: step_clock,
                             kind: None,
+                            reason: None,
                         })
                         .unwrap();
                 }
@@ -1685,6 +1909,7 @@ mod tests {
                                 step_id: "overflow-step".into(),
                                 title: Some("Overflow".into()),
                                 at_ms: step_clock,
+                                attempt: None,
                             })
                             .is_err()
                     );
@@ -1694,6 +1919,8 @@ mod tests {
                         job_id,
                         status: TerminalStatus::Passed,
                         at_ms: step_clock,
+                        kind: None,
+                        reason: None,
                     })
                     .unwrap();
             } else {
@@ -1705,6 +1932,7 @@ mod tests {
                             step_id: "total-overflow-step".into(),
                             title: Some("Total overflow".into()),
                             at_ms: step_clock,
+                            attempt: None,
                         })
                         .is_err()
                 );
@@ -1713,6 +1941,8 @@ mod tests {
                         job_id,
                         status: TerminalStatus::Passed,
                         at_ms: step_clock,
+                        kind: None,
+                        reason: None,
                     })
                     .unwrap();
             }
@@ -1748,6 +1978,7 @@ mod tests {
             .apply(Event::JobStarted {
                 job_id: "suite".into(),
                 at_ms: 0,
+                attempt: None,
             })
             .unwrap();
         state
@@ -1756,6 +1987,7 @@ mod tests {
                 case_id: "c1".into(),
                 title: None,
                 at_ms: 10,
+                attempt: None,
             })
             .unwrap();
 
@@ -1769,6 +2001,251 @@ mod tests {
         assert_eq!(
             snap.case_row("suite", "c2", None).map(|r| r.status),
             Some(Status::Skipped)
+        );
+        let bytes = crate::v2::encode(&snap).unwrap();
+        assert_eq!(crate::v2::decode(&bytes).unwrap(), snap);
+    }
+
+    #[test]
+    fn supports_retries_flaky_detection_and_skip_reasons() {
+        let mut state = RunState::start(minimal_run_started()).unwrap();
+        // Step retry inside prep: s1 fails on attempt 1, passes on attempt 2.
+        state
+            .apply(Event::JobStarted {
+                job_id: "prep".into(),
+                at_ms: 0,
+                attempt: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::StepStarted {
+                job_id: "prep".into(),
+                case_id: None,
+                step_id: "s1".into(),
+                title: None,
+                at_ms: 10,
+                attempt: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::StepFinished {
+                job_id: "prep".into(),
+                case_id: None,
+                step_id: "s1".into(),
+                status: TerminalStatus::Failed,
+                at_ms: 30,
+                kind: Some(FailureKind::Timeout),
+                reason: None,
+            })
+            .unwrap();
+        // Non-sequential retry attempt must be rejected.
+        assert!(
+            state
+                .apply(Event::StepStarted {
+                    job_id: "prep".into(),
+                    case_id: None,
+                    step_id: "s1".into(),
+                    title: None,
+                    at_ms: 35,
+                    attempt: Some(3),
+                })
+                .is_err()
+        );
+        state
+            .apply(Event::StepStarted {
+                job_id: "prep".into(),
+                case_id: None,
+                step_id: "s1".into(),
+                title: None,
+                at_ms: 40,
+                attempt: Some(2),
+            })
+            .unwrap();
+        state
+            .apply(Event::StepFinished {
+                job_id: "prep".into(),
+                case_id: None,
+                step_id: "s1".into(),
+                status: TerminalStatus::Passed,
+                at_ms: 60,
+                kind: None,
+                reason: None,
+            })
+            .unwrap();
+        // Skip s2 with explicit ConditionFalse reason.
+        state
+            .apply(Event::StepFinished {
+                job_id: "prep".into(),
+                case_id: None,
+                step_id: "s2".into(),
+                status: TerminalStatus::Skipped,
+                at_ms: 65,
+                kind: None,
+                reason: Some(SkipReason::ConditionFalse),
+            })
+            .unwrap();
+        state
+            .apply(Event::JobFinished {
+                job_id: "prep".into(),
+                status: TerminalStatus::Passed,
+                at_ms: 70,
+                kind: None,
+                reason: None,
+            })
+            .unwrap();
+
+        // Case retry inside verify: c1 fails on attempt 1 and passes on attempt 2 (flaky).
+        state
+            .apply(Event::JobStarted {
+                job_id: "verify".into(),
+                at_ms: 80,
+                attempt: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::CaseStarted {
+                job_id: "verify".into(),
+                case_id: "c1".into(),
+                title: None,
+                at_ms: 90,
+                attempt: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::CaseFinished {
+                job_id: "verify".into(),
+                case_id: "c1".into(),
+                status: TerminalStatus::Failed,
+                at_ms: 120,
+                kind: Some(FailureKind::Assertion),
+                reason: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::CaseStarted {
+                job_id: "verify".into(),
+                case_id: "c1".into(),
+                title: None,
+                at_ms: 130,
+                attempt: Some(2),
+            })
+            .unwrap();
+        state
+            .apply(Event::CaseFinished {
+                job_id: "verify".into(),
+                case_id: "c1".into(),
+                status: TerminalStatus::Passed,
+                at_ms: 160,
+                kind: None,
+                reason: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::JobFinished {
+                job_id: "verify".into(),
+                status: TerminalStatus::Passed,
+                at_ms: 170,
+                kind: None,
+                reason: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::RunFinished {
+                status: RunOutcome::Passed,
+                elapsed_ms: 180,
+            })
+            .unwrap();
+
+        assert!(state.failures().is_empty());
+        let snap = state.into_snapshot();
+        let summary = snap.summary();
+        assert_eq!(summary.cases_passed, 1);
+        assert_eq!(summary.cases_flaky, 1);
+        assert_eq!(summary.retries_total, 2);
+        let c1 = snap.case_row("verify", "c1", None).unwrap();
+        assert!(c1.is_flaky());
+        assert_eq!(c1.current_attempt(), 2);
+        assert_eq!(c1.attempts.len(), 1);
+        assert_eq!(c1.attempts[0].kind, Some(FailureKind::Assertion));
+        assert_eq!(
+            snap.row("prep", Some("s2")).and_then(|r| r.skip_reason),
+            Some(SkipReason::ConditionFalse)
+        );
+        let encoded = crate::v2::encode(&snap).unwrap();
+        assert_eq!(crate::v2::decode(&encoded).unwrap(), snap);
+    }
+
+    #[test]
+    fn enforces_max_retries_per_item_and_job_level_retry() {
+        let mut state = RunState::start(minimal_run_started()).unwrap();
+        let mut clock = 0u64;
+        for attempt in 1..=(MAX_RETRIES_PER_ITEM as u16 + 1) {
+            state
+                .apply(Event::JobStarted {
+                    job_id: "prep".into(),
+                    at_ms: clock,
+                    attempt: (attempt > 1).then_some(attempt),
+                })
+                .unwrap();
+            clock += 10;
+            state
+                .apply(Event::JobFinished {
+                    job_id: "prep".into(),
+                    status: TerminalStatus::Failed,
+                    at_ms: clock,
+                    kind: Some(FailureKind::Execution),
+                    reason: None,
+                })
+                .unwrap();
+            clock += 5;
+        }
+        // Exceeding MAX_RETRIES_PER_ITEM must fail.
+        assert!(
+            state
+                .apply(Event::JobStarted {
+                    job_id: "prep".into(),
+                    at_ms: clock,
+                    attempt: Some(MAX_RETRIES_PER_ITEM as u16 + 2),
+                })
+                .is_err()
+        );
+        // SkipReason on a non-skipped job must fail.
+        assert!(
+            state
+                .apply(Event::JobFinished {
+                    job_id: "verify".into(),
+                    status: TerminalStatus::Passed,
+                    at_ms: clock,
+                    kind: None,
+                    reason: Some(SkipReason::DependencyFailed),
+                })
+                .is_err()
+        );
+        // Skip dependent verify job with DependencyFailed reason.
+        state
+            .apply(Event::JobFinished {
+                job_id: "verify".into(),
+                status: TerminalStatus::Skipped,
+                at_ms: clock,
+                kind: None,
+                reason: Some(SkipReason::DependencyFailed),
+            })
+            .unwrap();
+        state
+            .apply(Event::RunFinished {
+                status: RunOutcome::Failed,
+                elapsed_ms: clock + 5,
+            })
+            .unwrap();
+
+        let snap = state.into_snapshot();
+        assert_eq!(
+            snap.row("prep", None).unwrap().retry_count(),
+            MAX_RETRIES_PER_ITEM
+        );
+        assert_eq!(
+            snap.row("verify", None).unwrap().skip_reason,
+            Some(SkipReason::DependencyFailed)
         );
         let bytes = crate::v2::encode(&snap).unwrap();
         assert_eq!(crate::v2::decode(&bytes).unwrap(), snap);

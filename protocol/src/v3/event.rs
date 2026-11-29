@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     limits::{MAX_EVENT_LINE_BYTES, MAX_RUN_STARTED_LINE_BYTES},
-    model::{Definition, FailureKind, Status},
+    model::{Definition, FailureKind, SkipReason, Status},
 };
 
 use super::ProtocolError;
@@ -76,14 +76,18 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workers: Option<u16>,
     },
-    /// Marks a job as running.
+    /// Marks a job as running (or restarts a failed job for retry when `attempt > 1`).
     JobStarted {
         /// Job identifier from the pipeline definition.
         job_id: String,
         /// Monotonic start timestamp in milliseconds since run start.
         at_ms: u64,
+        /// Optional 1-based attempt number (`1` for initial run, `2..=MAX_RETRIES_PER_ITEM + 1` for retries).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u16>,
     },
-    /// Marks a case as running, dynamically registering it when `title` is provided.
+    /// Marks a case as running, dynamically registering it when `title` is provided
+    /// (or restarts a failed case for retry when `attempt > 1`).
     CaseStarted {
         /// Parent job identifier.
         job_id: String,
@@ -94,8 +98,12 @@ pub enum Event {
         title: Option<String>,
         /// Monotonic start timestamp in milliseconds.
         at_ms: u64,
+        /// Optional 1-based attempt number (`1` for initial run, `2..=MAX_RETRIES_PER_ITEM + 1` for retries).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u16>,
     },
-    /// Marks a step as running, dynamically registering it when `title` is provided.
+    /// Marks a step as running, dynamically registering it when `title` is provided
+    /// (or restarts a failed step for retry when `attempt > 1`).
     StepStarted {
         /// Parent job identifier.
         job_id: String,
@@ -109,6 +117,9 @@ pub enum Event {
         title: Option<String>,
         /// Monotonic start timestamp in milliseconds.
         at_ms: u64,
+        /// Optional 1-based attempt number (`1` for initial run, `2..=MAX_RETRIES_PER_ITEM + 1` for retries).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u16>,
     },
     /// Marks a step as passed, failed, skipped, or cancelled.
     StepFinished {
@@ -126,6 +137,9 @@ pub enum Event {
         /// Optional typed failure classification when `status` is [`TerminalStatus::Failed`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<FailureKind>,
+        /// Optional structured skip reason when `status` is [`TerminalStatus::Skipped`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<SkipReason>,
     },
     /// Marks a case as passed, failed, skipped, or cancelled.
     CaseFinished {
@@ -140,6 +154,9 @@ pub enum Event {
         /// Optional typed failure classification when `status` is [`TerminalStatus::Failed`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<FailureKind>,
+        /// Optional structured skip reason when `status` is [`TerminalStatus::Skipped`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<SkipReason>,
     },
     /// Marks a job as passed, failed, skipped, or cancelled.
     JobFinished {
@@ -149,6 +166,12 @@ pub enum Event {
         status: TerminalStatus,
         /// Monotonic completion timestamp in milliseconds.
         at_ms: u64,
+        /// Optional typed failure classification when `status` is [`TerminalStatus::Failed`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<FailureKind>,
+        /// Optional structured skip reason when `status` is [`TerminalStatus::Skipped`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<SkipReason>,
     },
     /// Advances the live elapsed clock without mutating task statuses.
     Tick {

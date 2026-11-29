@@ -1,0 +1,22 @@
+[package]
+name = "kat0-pipeline-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/kat0-pipeline-engine"
+readme.workspace = true
+description = "I/O-free DAG scheduler, conditional expression evaluator, retry policy, and declarative workflow planner for kat0-pipeline"
+keywords = ["pipeline", "dag", "scheduler", "workflow", "orchestrator"]
+categories = ["development-tools::testing", "algorithms"]
+include = ["Cargo.toml", "LICENSE", "src/**"]
+
+[dependencies]
+kat0-pipeline-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

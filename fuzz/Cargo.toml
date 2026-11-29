@@ -11,6 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 kat0-pipeline-protocol = { path = "../protocol" }
+kat0-pipeline-engine = { path = "../engine" }
 
 [workspace]
 
@@ -36,6 +37,13 @@ bench = false
 [[bin]]
 name = "attachment_validator"
 path = "fuzz_targets/attachment_validator.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "expr_and_workflow"
+path = "fuzz_targets/expr_and_workflow.rs"
 test = false
 doc = false
 bench = false

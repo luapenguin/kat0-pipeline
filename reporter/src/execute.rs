@@ -4,9 +4,10 @@
 
 use std::{future::Future, io, time::Duration};
 
-use tokio::time::timeout;
+use kat0_pipeline_engine::RetryPolicy;
+use tokio::time::{sleep, timeout};
 
-use crate::error::{BoxError, CombinedError, RunResult};
+use crate::error::{BoxError, CombinedError, RunResult, classify_error};
 
 /// Runs two independent branches concurrently without cancelling either on error.
 pub async fn join(
@@ -66,4 +67,31 @@ pub async fn within<T, E: Into<BoxError>>(
             )
         })?
         .map_err(Into::into)
+}
+
+/// Retries an async operation according to `policy`, passing the 1-based attempt number to `work`.
+pub async fn retry<T, E, F, Fut>(policy: &RetryPolicy, mut work: F) -> RunResult<T>
+where
+    E: Into<BoxError>,
+    F: FnMut(u16) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    policy.validate()?;
+    let mut attempt: u16 = 1;
+    loop {
+        match work(attempt).await.map_err(Into::into) {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let kind = classify_error(error.as_ref());
+                if !policy.should_retry(attempt, kind) {
+                    return Err(error);
+                }
+                let delay = policy.delay_ms(attempt);
+                if delay > 0 {
+                    sleep(Duration::from_millis(delay)).await;
+                }
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
 }

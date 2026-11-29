@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use kat0_pipeline_protocol::model::{Definition, Job, Snapshot, Status};
+use kat0_pipeline_protocol::model::{
+    AttemptRecord, Definition, FailureKind, Job, Snapshot, Status,
+};
 use leptos::{either::Either, mount::mount_to, prelude::*};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
@@ -62,6 +64,7 @@ fn Report(initial: Snapshot, live: bool) -> impl IntoView {
         }
     };
     let run_status = Memo::new(move |_| snapshot.with(|run| run.status));
+    let flaky_count = Memo::new(move |_| snapshot.with(|run| run.summary().cases_flaky));
     let active_work = Memo::new(move |_| snapshot.with(Snapshot::active_label));
     let job_count = definition.with_value(|definition| test_jobs(definition).count());
     let test_count = Memo::new(move |_| snapshot.with(|run| run.definition().test_case_count()));
@@ -95,6 +98,9 @@ fn Report(initial: Snapshot, live: bool) -> impl IntoView {
                 <div class="run-summary">
                     <span id="status" class=move || status_class(run_status.get()) role="status">
                         {move || status_label(run_status.get())}
+                    </span>
+                    <span id="flaky-summary" class="badge flaky" role="status" hidden=move || flaky_count.get() == 0>
+                        {move || format!("{} flaky", flaky_count.get())}
                     </span>
                     <span>"Total: "<span id="elapsed" class="duration">
                         {move || snapshot.with(|run| duration_text(Some(run.elapsed_ms)))}
@@ -188,14 +194,32 @@ fn job_details(
                         .iter()
                         .filter(|record| record.job_id == *id)
                         .count();
-                    (job.steps.len(), job.cases.len(), case_steps, attachments)
+                    let attempts = run.jobs().get(id).map_or(0, |state| {
+                        state.row.retry_count()
+                            + state.steps.values().map(|r| r.retry_count()).sum::<usize>()
+                            + state
+                                .cases
+                                .values()
+                                .map(|c| {
+                                    c.row.retry_count()
+                                        + c.steps.values().map(|r| r.retry_count()).sum::<usize>()
+                                })
+                                .sum::<usize>()
+                    });
+                    (
+                        job.steps.len(),
+                        job.cases.len(),
+                        case_steps,
+                        attachments,
+                        attempts,
+                    )
                 })
             })
         })
     });
     move || {
         structure.track();
-        let (job, job_attachments) = snapshot.with_untracked(|run| {
+        let (job, job_attachments, job_attempts) = snapshot.with_untracked(|run| {
             job_id.with_value(|id| {
                 let job = lookup_job(run.definition(), location, id).cloned()?;
                 let attachments: Vec<_> = run
@@ -204,7 +228,11 @@ fn job_details(
                     .filter(|record| record.job_id == *id)
                     .cloned()
                     .collect();
-                Some((job, attachments))
+                let attempts = run
+                    .row(id, None)
+                    .map(|row| row.attempts.clone())
+                    .unwrap_or_default();
+                Some((job, attachments, attempts))
             })
         })?;
         let has_steps = !job.steps.is_empty();
@@ -224,6 +252,7 @@ fn job_details(
                 {title_heading}
                 <span class="metrics"><Metrics snapshot job_id/></span>
             </div>
+            {render_attempts(job_attempts)}
             {render_attachments(direct_attachments)}
             <ol class="steps" role="list" hidden=!has_steps>
                 {job.steps.into_iter().map(|step| {
@@ -235,12 +264,20 @@ fn job_details(
                         })
                         .map(|record| record.attachment.clone())
                         .collect();
+                    let step_attempts = snapshot.with_untracked(|run| {
+                        job_id.with_value(|id| {
+                            run.row(id, Some(&step.id))
+                                .map(|row| row.attempts.clone())
+                                .unwrap_or_default()
+                        })
+                    });
                     view! {
                         <li>
                             <div class="row">
                                 <span class="step-title">{step.title}</span>
                                 <span class="metrics"><Metrics snapshot job_id step=step.id/></span>
                             </div>
+                            {render_attempts(step_attempts)}
                             {render_attachments(step_attachments)}
                         </li>
                     }
@@ -258,12 +295,20 @@ fn job_details(
                         })
                         .map(|record| record.attachment.clone())
                         .collect();
+                    let case_attempts = snapshot.with_untracked(|run| {
+                        job_id.with_value(|id| {
+                            run.case_row(id, &case_id, None)
+                                .map(|row| row.attempts.clone())
+                                .unwrap_or_default()
+                        })
+                    });
                     view! {
                         <li class="case">
                             <div class="row">
                                 <span class="case-title">{case.title}</span>
                                 <span class="metrics"><Metrics snapshot job_id case=case_id.clone()/></span>
                             </div>
+                            {render_attempts(case_attempts)}
                             {render_attachments(case_attachments)}
                             <ol class="steps" role="list" hidden=!has_case_steps>
                                 {case.steps.into_iter().map(|step| {
@@ -276,12 +321,20 @@ fn job_details(
                                         })
                                         .map(|record| record.attachment.clone())
                                         .collect();
+                                    let step_attempts = snapshot.with_untracked(|run| {
+                                        job_id.with_value(|id| {
+                                            run.case_row(id, &case_id, Some(&step.id))
+                                                .map(|row| row.attempts.clone())
+                                                .unwrap_or_default()
+                                        })
+                                    });
                                     view! {
                                         <li>
                                             <div class="row">
                                                 <span class="step-title">{step.title}</span>
                                                 <span class="metrics"><Metrics snapshot job_id case=case_id.clone() step=step.id/></span>
                                             </div>
+                                            {render_attempts(step_attempts)}
                                             {render_attachments(step_attachments)}
                                         </li>
                                     }
@@ -294,6 +347,30 @@ fn job_details(
             <p class="empty-steps" hidden=has_entries>"No steps recorded."</p>
         })
     }
+}
+
+fn render_attempts(attempts: Vec<AttemptRecord>) -> impl IntoView {
+    (!attempts.is_empty()).then(move || {
+        view! {
+            <ul class="attempts" role="list" aria-label="Prior failed attempts">
+                {attempts.into_iter().map(|item| {
+                    let kind = match item.kind {
+                        Some(FailureKind::Startup) => "startup",
+                        Some(FailureKind::Assertion) => "assertion",
+                        Some(FailureKind::Timeout) => "timeout",
+                        Some(FailureKind::Execution) | Some(_) => "execution",
+                        None => "failed",
+                    };
+                    let label = format!(
+                        "Attempt {} failed ({kind}) in {}",
+                        item.attempt,
+                        duration_text(Some(item.duration_ms))
+                    );
+                    view! { <li class="attempt-entry">{label}</li> }
+                }).collect_view()}
+            </ul>
+        }
+    })
 }
 
 fn render_attachments(

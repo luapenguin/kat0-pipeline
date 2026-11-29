@@ -3,16 +3,28 @@
 //! Domain-agnostic lifecycle harness with per-case boxed dispatch, guaranteed cleanup,
 //! `--filter` / `--list` / `--fail-fast`, and bounded parallel job execution.
 
-use std::{ffi::OsString, future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
-
-use kat0_pipeline_protocol::{
-    builder::PipelineBuilder,
-    model::{Definition, Snapshot},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
 };
-use tokio::{sync::Semaphore, task::JoinSet};
+
+use kat0_pipeline_engine::{
+    Condition, DagJobSpec, DagPlan, EvalContext, JobOutcome, RetryBudget, RetryPolicy,
+    ScheduleAction, SchedulerOptions,
+};
+use kat0_pipeline_protocol::{
+    limits::MAX_RETRIES_PER_ITEM,
+    model::{Case, SkipReason, Snapshot, Status},
+};
+use tokio::task::JoinSet;
 
 use crate::{
-    error::{BoxError, RunResult},
+    error::{BoxError, RunResult, classify_error},
     execute,
     redact::RedactorFn,
     reporter::Reporter,
@@ -126,6 +138,8 @@ type JobHookHandler<Ctx> =
 type CleanupHandler<Ctx> =
     Box<dyn for<'a> Fn(Ctx, JobReporter<'a>) -> BoxFuture<'a, RunResult> + Send + Sync>;
 
+type PredicateHandler = Arc<dyn Fn(&EvalContext) -> bool + Send + Sync>;
+
 /// CLI options supported by [`PipelineHarness::run`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HarnessArgs {
@@ -139,6 +153,8 @@ pub struct HarnessArgs {
     pub report_dir: Option<PathBuf>,
     /// Maximum concurrent test jobs (`>= 1`, defaults to 1).
     pub workers: Option<u16>,
+    /// Optional default retry count for failed test cases (`0..=MAX_RETRIES_PER_ITEM`).
+    pub retries: Option<u16>,
 }
 
 impl HarnessArgs {
@@ -148,7 +164,7 @@ impl HarnessArgs {
         Self::parse(&args)
     }
 
-    /// Parses harness arguments (`--filter`, `--list`, `--fail-fast`, `--report-dir`, `--workers`).
+    /// Parses harness arguments (`--filter`, `--list`, `--fail-fast`, `--report-dir`, `--workers`, `--retries`).
     pub fn parse(args: &[OsString]) -> Result<Self, String> {
         let mut parsed = Self::default();
         let mut index = 0;
@@ -193,9 +209,25 @@ impl HarnessArgs {
                     parsed.workers = Some(workers);
                     index += 2;
                 }
+                Some("--retries") => {
+                    let raw = args
+                        .get(index + 1)
+                        .and_then(|value| value.to_str())
+                        .ok_or_else(|| "Missing integer after --retries".to_owned())?;
+                    let retries: u16 = raw
+                        .parse()
+                        .map_err(|_| format!("Invalid --retries value: {raw:?}"))?;
+                    if usize::from(retries) > MAX_RETRIES_PER_ITEM {
+                        return Err(format!(
+                            "--retries must be at most {MAX_RETRIES_PER_ITEM} (got {retries})"
+                        ));
+                    }
+                    parsed.retries = Some(retries);
+                    index += 2;
+                }
                 Some(other) => {
                     return Err(format!(
-                        "Unrecognized harness option {other:?}. Supported: --filter <PAT>, --list, --fail-fast, --report-dir <DIR>, --workers <N>"
+                        "Unrecognized harness option {other:?}. Supported: --filter <PAT>, --list, --fail-fast, --report-dir <DIR>, --workers <N>, --retries <N>"
                     ));
                 }
                 None => return Err("Non-UTF-8 harness argument".to_owned()),
@@ -240,12 +272,20 @@ pub enum HarnessOutcome {
 struct RegisteredCase<Ctx> {
     id: String,
     title: String,
-    handler: CaseHandler<Ctx>,
+    retry: Option<RetryPolicy>,
+    handler: Arc<CaseHandler<Ctx>>,
 }
 
 struct RegisteredJob<Ctx> {
     id: String,
     title: String,
+    stage: Option<String>,
+    is_test: bool,
+    needs: Vec<String>,
+    condition: Option<Condition>,
+    predicate: Option<PredicateHandler>,
+    job_retry: RetryPolicy,
+    default_case_retry: Option<RetryPolicy>,
     cases: Vec<RegisteredCase<Ctx>>,
 }
 
@@ -270,12 +310,75 @@ struct CleanupSpec<Ctx> {
     handler: CleanupHandler<Ctx>,
 }
 
-/// Builder for test cases belonging to a single test job inside [`PipelineHarness`].
+/// Builder for a single job inside [`PipelineHarness`], supporting nested cases, inter-job DAG
+/// dependencies (`needs`), conditional expressions (`when` / `when_fn`), and retry policies.
 pub struct HarnessJobBuilder<'a, Ctx> {
+    stage: &'a mut Option<String>,
+    is_test: &'a mut bool,
+    needs: &'a mut Vec<String>,
+    condition: &'a mut Option<Condition>,
+    predicate: &'a mut Option<PredicateHandler>,
+    job_retry: &'a mut RetryPolicy,
+    default_case_retry: &'a mut Option<RetryPolicy>,
     cases: &'a mut Vec<RegisteredCase<Ctx>>,
 }
 
 impl<Ctx> HarnessJobBuilder<'_, Ctx> {
+    /// Sets a custom stage column heading hint for this job's topological column.
+    pub fn stage(&mut self, title: impl Into<String>) -> &mut Self {
+        *self.stage = Some(title.into());
+        self
+    }
+
+    /// Declares an upstream job ID that must finish before this job is evaluated.
+    pub fn needs(&mut self, job_id: impl Into<String>) -> &mut Self {
+        self.needs.push(job_id.into());
+        self
+    }
+
+    /// Declares multiple upstream job IDs that must finish before this job is evaluated.
+    pub fn needs_all<I, S>(&mut self, job_ids: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.needs.extend(job_ids.into_iter().map(Into::into));
+        self
+    }
+
+    /// Marks this job as a non-test lifecycle job (excluded from test counts).
+    pub fn non_test(&mut self) -> &mut Self {
+        *self.is_test = false;
+        self
+    }
+
+    /// Attaches a declarative [`Condition`] (`success()`, `failure()`, `always()`, `needs.<id>.result`, etc.).
+    pub fn when(&mut self, condition: Condition) -> &mut Self {
+        *self.condition = Some(condition);
+        self
+    }
+
+    /// Attaches a programmatic Rust predicate evaluated against upstream dependency [`EvalContext`].
+    pub fn when_fn<F>(&mut self, predicate: F) -> &mut Self
+    where
+        F: Fn(&EvalContext) -> bool + Send + Sync + 'static,
+    {
+        *self.predicate = Some(Arc::new(predicate));
+        self
+    }
+
+    /// Sets a job-level [`RetryPolicy`] (re-runs the entire job when a job attempt fails).
+    pub fn retries(&mut self, policy: RetryPolicy) -> &mut Self {
+        *self.job_retry = policy;
+        self
+    }
+
+    /// Sets a default case-level [`RetryPolicy`] for all cases registered inside this job.
+    pub fn case_retries(&mut self, policy: RetryPolicy) -> &mut Self {
+        *self.default_case_retry = Some(policy);
+        self
+    }
+
     /// Registers a test case whose future is boxed via [`box_case`] to keep stack usage constant.
     pub fn case<F>(
         &mut self,
@@ -292,16 +395,39 @@ impl<Ctx> HarnessJobBuilder<'_, Ctx> {
         self.cases.push(RegisteredCase {
             id: id.into(),
             title: title.into(),
-            handler: Box::new(handler),
+            retry: None,
+            handler: Arc::new(Box::new(handler)),
+        });
+        self
+    }
+
+    /// Registers a test case with an explicit per-case [`RetryPolicy`] override.
+    pub fn case_with_retry<F>(
+        &mut self,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        policy: RetryPolicy,
+        handler: F,
+    ) -> &mut Self
+    where
+        F: for<'a> Fn(&'a Ctx, CaseReporter<'a>) -> BoxFuture<'a, RunResult>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.cases.push(RegisteredCase {
+            id: id.into(),
+            title: title.into(),
+            retry: Some(policy),
+            handler: Arc::new(Box::new(handler)),
         });
         self
     }
 }
 
-/// Optional domain-agnostic pipeline runner implementing the canonical
-/// `Prepare -> Test Jobs/Cases -> Checks -> Guaranteed Cleanup -> Report` lifecycle.
-///
-/// Imperative callers who need custom DAG topologies can continue using [`Reporter`] directly.
+/// Optional domain-agnostic pipeline runner implementing `Prepare -> DAG Jobs/Cases -> Checks ->
+/// Guaranteed Cleanup -> Report` with automatic topological layout, conditional execution, and
+/// bounded retries.
 pub struct PipelineHarness<Ctx: Send + Sync + 'static> {
     title: String,
     description: String,
@@ -312,7 +438,10 @@ pub struct PipelineHarness<Ctx: Send + Sync + 'static> {
     cleanup: Option<CleanupSpec<Ctx>>,
     secrets: Vec<String>,
     redactors: Vec<RedactorFn>,
+    vars: BTreeMap<String, String>,
     default_step_timeout: Option<Duration>,
+    default_case_retry: RetryPolicy,
+    retry_budget: RetryBudget,
     tick_interval: Option<Duration>,
     socket_override: Option<Option<PathBuf>>,
 }
@@ -330,15 +459,36 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
             cleanup: None,
             secrets: Vec::new(),
             redactors: Vec::new(),
+            vars: BTreeMap::new(),
             default_step_timeout: None,
+            default_case_retry: RetryPolicy::none(),
+            retry_budget: RetryBudget::unlimited(),
             tick_interval: Some(Duration::from_millis(250)),
             socket_override: None,
         }
     }
 
-    /// Customizes the stage heading used for test jobs (defaults to `"Tests"`).
+    /// Customizes the default stage heading used for test jobs (defaults to `"Tests"`).
     pub fn tests_stage(mut self, title: impl Into<String>) -> Self {
         self.tests_stage_title = title.into();
+        self
+    }
+
+    /// Registers a workflow variable exposed via `vars.<KEY>` in conditional expressions.
+    pub fn var(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.vars.insert(key.into(), value.into());
+        self
+    }
+
+    /// Sets a suite-wide default [`RetryPolicy`] for test cases (overridable per job/case or `--retries`).
+    pub fn default_case_retries(mut self, policy: RetryPolicy) -> Self {
+        self.default_case_retry = policy;
+        self
+    }
+
+    /// Sets a run-wide retry budget across job retries.
+    pub fn retry_budget(mut self, max_total_retries: usize) -> Self {
+        self.retry_budget = RetryBudget::bounded(max_total_retries);
         self
     }
 
@@ -361,20 +511,43 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
         self
     }
 
-    /// Registers a test job (aspect/group) and its nested cases.
-    /// Jobs with zero matching cases are automatically skipped via `Reporter::skip_job`.
+    /// Registers a test job (aspect/group) and its nested cases, dependencies, conditions, and retries.
+    /// Jobs with zero matching cases are automatically skipped via `Reporter::skip_job_with_reason`.
     pub fn test_job(
         mut self,
         id: impl Into<String>,
         title: impl Into<String>,
         configure: impl FnOnce(&mut HarnessJobBuilder<'_, Ctx>),
     ) -> Self {
+        let mut stage = None;
+        let mut is_test = true;
+        let mut needs = Vec::new();
+        let mut condition = None;
+        let mut predicate = None;
+        let mut job_retry = RetryPolicy::none();
+        let mut default_case_retry = None;
         let mut cases = Vec::new();
-        let mut builder = HarnessJobBuilder { cases: &mut cases };
+        let mut builder = HarnessJobBuilder {
+            stage: &mut stage,
+            is_test: &mut is_test,
+            needs: &mut needs,
+            condition: &mut condition,
+            predicate: &mut predicate,
+            job_retry: &mut job_retry,
+            default_case_retry: &mut default_case_retry,
+            cases: &mut cases,
+        };
         configure(&mut builder);
         self.jobs.push(RegisteredJob {
             id: id.into(),
             title: title.into(),
+            stage,
+            is_test,
+            needs,
+            condition,
+            predicate,
+            job_retry,
+            default_case_retry,
             cases,
         });
         self
@@ -482,7 +655,8 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
             return Err("PipelineHarness requires at least one job".into());
         }
 
-        let definition = self.build_definition(args)?;
+        let dag_plan = self.build_dag_plan(args)?;
+        let definition = dag_plan.definition().clone();
         let workers = args.workers.unwrap_or(1).max(1);
 
         let mut builder = Reporter::builder(definition, workers).redact_secrets(self.secrets);
@@ -505,6 +679,12 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
             .map(|interval| reporter.start_ticking(interval));
 
         let step_timeout = self.default_step_timeout;
+        let default_case_retry = match args.retries {
+            Some(count) => RetryPolicy::fixed(count, 0),
+            None => self.default_case_retry,
+        };
+        let retry_budget = self.retry_budget;
+        let vars = self.vars;
         let prepare_spec = self.prepare;
         let checks_spec = self.checks;
         let cleanup_spec = self.cleanup;
@@ -527,13 +707,25 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
         let run_result: RunResult = match prepared {
             Ok(Some(ctx)) => {
                 let shared_ctx = Arc::new(ctx);
-                let tests_outcome =
-                    run_test_jobs(&reporter, &shared_ctx, jobs, args, workers, step_timeout).await;
+                let tests_outcome = run_dag_jobs(
+                    &reporter,
+                    &shared_ctx,
+                    jobs,
+                    args,
+                    workers,
+                    step_timeout,
+                    &default_case_retry,
+                    retry_budget,
+                    vars,
+                )
+                .await;
 
                 let checks_outcome = match checks_spec {
                     Some(spec) => {
                         if reporter.should_stop() {
-                            reporter.skip_job(&spec.job_id).await
+                            reporter
+                                .skip_job_with_reason(&spec.job_id, SkipReason::FailFast)
+                                .await
                         } else {
                             let handler = spec.handler;
                             reporter
@@ -571,20 +763,23 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
                 execute::combine(combined_work, cleanup_outcome)
             }
             Ok(None) => {
-                // No `prepare` hook configured: only valid when jobs/hooks require no context;
-                // skip all test jobs if `Ctx` could not be constructed.
                 Err("PipelineHarness::prepare must be configured to construct context".into())
             }
             Err(prepare_err) => {
-                // Skip downstream stages cleanly so snapshot invariants remain valid.
                 for job in &jobs {
-                    let _ = reporter.skip_job(&job.id).await;
+                    let _ = reporter
+                        .skip_job_with_reason(&job.id, SkipReason::DependencyFailed)
+                        .await;
                 }
                 if let Some(spec) = &checks_spec {
-                    let _ = reporter.skip_job(&spec.job_id).await;
+                    let _ = reporter
+                        .skip_job_with_reason(&spec.job_id, SkipReason::DependencyFailed)
+                        .await;
                 }
                 if let Some(spec) = &cleanup_spec {
-                    let _ = reporter.skip_job(&spec.job_id).await;
+                    let _ = reporter
+                        .skip_job_with_reason(&spec.job_id, SkipReason::DependencyFailed)
+                        .await;
                 }
                 Err(prepare_err)
             }
@@ -602,61 +797,93 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
         Ok(HarnessOutcome::Executed(snapshot))
     }
 
-    fn build_definition(&self, args: &HarnessArgs) -> RunResult<Definition> {
-        let mut builder = PipelineBuilder::new(self.title.clone(), self.description.clone());
+    fn build_dag_plan(&self, args: &HarnessArgs) -> RunResult<DagPlan> {
+        let mut specs = Vec::new();
         let prepare_id = self.prepare.as_ref().map(|spec| spec.job_id.clone());
 
         if let Some(spec) = &self.prepare {
-            builder = builder.stage(spec.stage_title.clone(), |stage| {
-                stage.job(spec.job_id.clone(), spec.job_title.clone(), |_| {});
-            });
+            let mut prep = DagJobSpec::new(spec.job_id.clone(), spec.job_title.clone());
+            prep.stage = Some(spec.stage_title.clone());
+            prep.is_test = false;
+            specs.push(prep);
         }
 
         let mut test_job_ids = Vec::with_capacity(self.jobs.len());
-        if !self.jobs.is_empty() {
-            builder = builder.stage(self.tests_stage_title.clone(), |stage| {
-                for job in &self.jobs {
-                    test_job_ids.push(job.id.clone());
-                    stage.test_job(job.id.clone(), job.title.clone(), |job_builder| {
-                        if let Some(dep) = &prepare_id {
-                            job_builder.depends_on(dep.clone());
-                        }
-                        for case in &job.cases {
-                            if args.matches(&job.id, &job.title, &case.id, &case.title) {
-                                job_builder.case(case.id.clone(), case.title.clone(), |_| {});
-                            }
-                        }
-                    });
-                }
-            });
+        let mut depended_by_other_test = BTreeSet::new();
+        for job in &self.jobs {
+            for dep in &job.needs {
+                depended_by_other_test.insert(dep.clone());
+            }
+        }
+        for job in &self.jobs {
+            test_job_ids.push(job.id.clone());
+            let mut needs = job.needs.clone();
+            if needs.is_empty()
+                && let Some(prep) = &prepare_id
+            {
+                needs.push(prep.clone());
+            }
+            let cases = job
+                .cases
+                .iter()
+                .filter(|case| args.matches(&job.id, &job.title, &case.id, &case.title))
+                .map(|case| Case {
+                    id: case.id.clone(),
+                    title: case.title.clone(),
+                    steps: Vec::new(),
+                })
+                .collect();
+            let mut spec = DagJobSpec::new(job.id.clone(), job.title.clone());
+            spec.stage = Some(
+                job.stage
+                    .clone()
+                    .unwrap_or_else(|| self.tests_stage_title.clone()),
+            );
+            spec.is_test = job.is_test;
+            spec.needs = needs;
+            spec.condition = job.condition.clone();
+            spec.retry = job.job_retry.clone();
+            spec.cases = cases;
+            specs.push(spec);
         }
 
-        let mut pre_cleanup_deps = if !test_job_ids.is_empty() {
-            test_job_ids.clone()
+        // Terminal test jobs (leaves of the test DAG) feed into Checks / Cleanup.
+        let mut pre_cleanup_deps: Vec<String> = if !test_job_ids.is_empty() {
+            test_job_ids
+                .iter()
+                .filter(|id| !depended_by_other_test.contains(*id))
+                .cloned()
+                .collect()
         } else {
             prepare_id.iter().cloned().collect()
         };
+        if pre_cleanup_deps.is_empty() && !test_job_ids.is_empty() {
+            pre_cleanup_deps = test_job_ids;
+        }
 
         if let Some(spec) = &self.checks {
-            let deps = pre_cleanup_deps.clone();
-            builder = builder.stage(spec.stage_title.clone(), |stage| {
-                stage.job(spec.job_id.clone(), spec.job_title.clone(), |job_builder| {
-                    job_builder.depends_on_all(deps);
-                });
-            });
+            let mut check = DagJobSpec::new(spec.job_id.clone(), spec.job_title.clone());
+            check.stage = Some(spec.stage_title.clone());
+            check.is_test = false;
+            check.needs = pre_cleanup_deps.clone();
+            specs.push(check);
             pre_cleanup_deps = vec![spec.job_id.clone()];
         }
 
         if let Some(spec) = &self.cleanup {
-            let deps = pre_cleanup_deps;
-            builder = builder.stage(spec.stage_title.clone(), |stage| {
-                stage.job(spec.job_id.clone(), spec.job_title.clone(), |job_builder| {
-                    job_builder.depends_on_all(deps);
-                });
-            });
+            let mut clean = DagJobSpec::new(spec.job_id.clone(), spec.job_title.clone());
+            clean.stage = Some(spec.stage_title.clone());
+            clean.is_test = false;
+            clean.needs = pre_cleanup_deps;
+            clean.condition = Some(Condition::always());
+            specs.push(clean);
         }
 
-        Ok(builder.build()?)
+        Ok(DagPlan::compile(
+            self.title.clone(),
+            self.description.clone(),
+            specs,
+        )?)
     }
 }
 
@@ -667,81 +894,226 @@ fn apply_timeout(job: JobReporter<'_>, timeout: Option<Duration>) -> JobReporter
     }
 }
 
-async fn run_test_jobs<Ctx: Send + Sync + 'static>(
+#[allow(clippy::too_many_arguments)]
+async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
     reporter: &Reporter,
     ctx: &Arc<Ctx>,
     jobs: Vec<RegisteredJob<Ctx>>,
     args: &HarnessArgs,
     workers: u16,
     step_timeout: Option<Duration>,
+    default_case_retry: &RetryPolicy,
+    retry_budget: RetryBudget,
+    vars: BTreeMap<String, String>,
 ) -> RunResult {
-    if workers <= 1 || jobs.len() <= 1 {
-        let mut combined: RunResult = Ok(());
-        for job in jobs {
-            let result = execute_single_job(reporter, ctx, job, args, step_timeout).await;
-            combined = execute::combine(combined, result);
-        }
-        return combined;
+    if jobs.is_empty() {
+        return Ok(());
     }
 
-    let permits = Arc::new(Semaphore::new(usize::from(workers)));
-    let mut set = JoinSet::new();
+    // Compile the test-job sub-DAG for scheduling (prepare already succeeded).
+    let mut sub_specs = Vec::with_capacity(jobs.len());
+    let mut job_map: BTreeMap<String, Arc<RegisteredJob<Ctx>>> = BTreeMap::new();
     for job in jobs {
-        let reporter = reporter.clone();
-        let ctx = Arc::clone(ctx);
-        let args = args.clone();
-        let permits = Arc::clone(&permits);
-        set.spawn(async move {
-            let Ok(_permit) = permits.acquire_owned().await else {
-                return Err(BoxError::from("Worker semaphore closed unexpectedly"));
-            };
-            execute_single_job(&reporter, &ctx, job, &args, step_timeout).await
-        });
+        let mut spec = DagJobSpec::new(job.id.clone(), job.title.clone());
+        spec.is_test = job.is_test;
+        spec.needs = job.needs.clone();
+        spec.condition = job.condition.clone();
+        spec.retry = job.job_retry.clone();
+        sub_specs.push(spec);
+        job_map.insert(job.id.clone(), Arc::new(job));
     }
 
+    let plan = DagPlan::compile("test-subdag", "Scheduled test jobs", sub_specs)?;
+    let env_map: BTreeMap<String, String> = std::env::vars().collect();
+    let mut scheduler = plan.scheduler(SchedulerOptions {
+        max_workers: workers.max(1),
+        fail_fast: reporter.fail_fast(),
+        retry_budget,
+        env: env_map,
+        vars,
+    });
+
+    let mut in_flight: JoinSet<(String, RunResult)> = JoinSet::new();
     let mut combined: RunResult = Ok(());
-    while let Some(joined) = set.join_next().await {
-        let outcome = match joined {
-            Ok(result) => result,
-            Err(join_err) => Err(BoxError::from(join_err)),
-        };
-        combined = execute::combine(combined, outcome);
+
+    loop {
+        for action in scheduler.poll() {
+            match action {
+                ScheduleAction::Skip { job_id, reason } => {
+                    let _ = reporter.skip_job_with_reason(&job_id, reason).await;
+                }
+                ScheduleAction::Start { job_id, attempt } => {
+                    let Some(job) = job_map.get(&job_id).cloned() else {
+                        continue;
+                    };
+                    // Evaluate optional programmatic Rust predicate if present.
+                    if let Some(predicate) = &job.predicate {
+                        let eval_ctx = scheduler.eval_context_for(&job_id);
+                        if !predicate(&eval_ctx) {
+                            let _ = reporter
+                                .skip_job_with_reason(&job_id, SkipReason::ConditionFalse)
+                                .await;
+                            let _ = scheduler.record_outcome(
+                                &job_id,
+                                JobOutcome {
+                                    status: Status::Skipped,
+                                    failure_kind: None,
+                                    outputs: BTreeMap::new(),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+
+                    let reporter_clone = reporter.clone();
+                    let ctx_clone = Arc::clone(ctx);
+                    let args_clone = args.clone();
+                    let default_case_retry_clone = default_case_retry.clone();
+                    let will_possibly_retry = job.job_retry.max_retries > 0;
+                    in_flight.spawn(async move {
+                        let res = execute_single_job_attempt(
+                            &reporter_clone,
+                            &ctx_clone,
+                            &job,
+                            &args_clone,
+                            step_timeout,
+                            &default_case_retry_clone,
+                            attempt,
+                            !will_possibly_retry,
+                        )
+                        .await;
+                        (job_id, res)
+                    });
+                }
+            }
+        }
+
+        if in_flight.is_empty() {
+            if scheduler.is_complete() {
+                break;
+            }
+            return Err("Internal scheduler error: no active jobs while DAG is incomplete".into());
+        }
+
+        if let Some(joined) = in_flight.join_next().await {
+            let (job_id, result) = match joined {
+                Ok(pair) => pair,
+                Err(join_err) => {
+                    combined = execute::combine(combined, Err(BoxError::from(join_err)));
+                    continue;
+                }
+            };
+            match result {
+                Ok(()) => {
+                    let _ = scheduler.record_outcome(&job_id, JobOutcome::passed())?;
+                }
+                Err(err) => {
+                    let kind = classify_error(err.as_ref());
+                    if let Some(decision) =
+                        scheduler.record_outcome(&job_id, JobOutcome::failed(kind))?
+                    {
+                        if decision.delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(decision.delay_ms)).await;
+                        }
+                        if let Some(next_attempt) = scheduler.begin_retry(&job_id)?
+                            && let Some(job) = job_map.get(&job_id).cloned()
+                        {
+                            let reporter_clone = reporter.clone();
+                            let ctx_clone = Arc::clone(ctx);
+                            let args_clone = args.clone();
+                            let default_case_retry_clone = default_case_retry.clone();
+                            let is_final = next_attempt > job.job_retry.max_retries;
+                            in_flight.spawn(async move {
+                                let res = execute_single_job_attempt(
+                                    &reporter_clone,
+                                    &ctx_clone,
+                                    &job,
+                                    &args_clone,
+                                    step_timeout,
+                                    &default_case_retry_clone,
+                                    next_attempt,
+                                    is_final,
+                                )
+                                .await;
+                                (job_id, res)
+                            });
+                            continue;
+                        }
+                    }
+                    combined = execute::combine(combined, Err(err));
+                }
+            }
+        }
     }
+
     combined
 }
 
-async fn execute_single_job<Ctx: Send + Sync + 'static>(
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_job_attempt<Ctx: Send + Sync + 'static>(
     reporter: &Reporter,
     ctx: &Arc<Ctx>,
-    job: RegisteredJob<Ctx>,
+    job: &RegisteredJob<Ctx>,
     args: &HarnessArgs,
     step_timeout: Option<Duration>,
+    default_case_retry: &RetryPolicy,
+    attempt: u16,
+    mark_failed_on_err: bool,
 ) -> RunResult {
-    let selected: Vec<RegisteredCase<Ctx>> = job
+    let selected: Vec<&RegisteredCase<Ctx>> = job
         .cases
-        .into_iter()
+        .iter()
         .filter(|case| args.matches(&job.id, &job.title, &case.id, &case.title))
         .collect();
 
-    if selected.is_empty() || reporter.should_stop() {
-        return reporter.skip_job(&job.id).await;
+    if selected.is_empty() {
+        return reporter
+            .skip_job_with_reason(&job.id, SkipReason::Filtered)
+            .await;
+    }
+    if reporter.should_stop() {
+        return reporter
+            .skip_job_with_reason(&job.id, SkipReason::FailFast)
+            .await;
     }
 
     reporter
-        .with_job(&job.id, async |job_reporter| {
+        .with_job_attempt(&job.id, attempt, mark_failed_on_err, async |job_reporter| {
             let job_reporter = apply_timeout(job_reporter, step_timeout);
             let mut job_outcome: RunResult = Ok(());
             for case in selected {
                 if reporter.should_stop() {
-                    let _ = job_reporter.skip_case(&case.id).await;
+                    let _ = job_reporter
+                        .skip_case_with_reason(&case.id, SkipReason::FailFast)
+                        .await;
                     continue;
                 }
-                let handler = case.handler;
-                let case_result = job_reporter
-                    .with_case(&case.id, None, async |case_reporter| {
-                        handler(ctx.as_ref(), case_reporter).await
-                    })
-                    .await;
+                let effective_policy = case
+                    .retry
+                    .as_ref()
+                    .or(job.default_case_retry.as_ref())
+                    .unwrap_or(default_case_retry);
+                let handler = Arc::clone(&case.handler);
+                let case_result = if effective_policy.max_retries > 0 {
+                    job_reporter
+                        .with_case_retry(
+                            &case.id,
+                            None,
+                            effective_policy,
+                            move |_attempt, case_rep| {
+                                let handler = Arc::clone(&handler);
+                                let ctx_ref = ctx.as_ref();
+                                async move { handler(ctx_ref, case_rep).await }
+                            },
+                        )
+                        .await
+                } else {
+                    job_reporter
+                        .with_case(&case.id, None, async |case_reporter| {
+                            handler(ctx.as_ref(), case_reporter).await
+                        })
+                        .await
+                };
                 job_outcome = execute::combine(job_outcome, case_result);
             }
             job_outcome
@@ -780,8 +1152,109 @@ mod tests {
         assert!(!parsed.list);
 
         assert!(HarnessArgs::parse(&os(&["--workers", "0"])).is_err());
+        assert!(HarnessArgs::parse(&os(&["--retries", "99"])).is_err());
         assert!(HarnessArgs::parse(&os(&["--filter"])).is_err());
         assert!(HarnessArgs::parse(&os(&["--unknown"])).is_err());
+        assert_eq!(
+            HarnessArgs::parse(&os(&["--retries", "2"]))
+                .unwrap()
+                .retries,
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn harness_executes_dag_dependencies_conditions_and_flaky_retries() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let log_seed = Arc::clone(&log);
+        let log_api = Arc::clone(&log);
+        let log_skipped = Arc::clone(&log);
+        let attempts_api = Arc::clone(&attempts);
+
+        let harness = PipelineHarness::<()>::new("DAG suite", "Dependencies, conditions, retries")
+            .socket_path(None)
+            .tick_interval(None)
+            .var("env", "ci")
+            .prepare("prep", "Prepare", |_| box_value(async { Ok(()) }))
+            .test_job("seed", "Seed data", |job| {
+                job.stage("Seed")
+                    .case("load", "Load fixtures", move |_, case| {
+                        let log_seed = Arc::clone(&log_seed);
+                        box_case(async move {
+                            log_seed.lock().unwrap().push("seed".into());
+                            case.step("insert", "Insert rows", async {
+                                Ok::<_, std::io::Error>(())
+                            })
+                            .await
+                        })
+                    });
+            })
+            .test_job("api", "API tests", |job| {
+                job.stage("Verify")
+                    .needs("seed")
+                    .when(Condition::parse("success() && vars.env == 'ci'").unwrap())
+                    .case_with_retry(
+                        "flaky-login",
+                        "Flaky login",
+                        RetryPolicy::fixed(2, 0),
+                        move |_, case| {
+                            let log_api = Arc::clone(&log_api);
+                            let attempts_api = Arc::clone(&attempts_api);
+                            box_case(async move {
+                                let attempt = attempts_api.fetch_add(1, Ordering::SeqCst) + 1;
+                                log_api.lock().unwrap().push(format!("api-{attempt}"));
+                                if attempt == 1 {
+                                    case.step("call", "Call API", async {
+                                        Err::<(), _>(TypedFailure::timeout("transient timeout"))
+                                    })
+                                    .await
+                                } else {
+                                    case.step("call", "Call API", async {
+                                        Ok::<_, std::io::Error>(())
+                                    })
+                                    .await
+                                }
+                            })
+                        },
+                    );
+            })
+            .test_job("prod-only", "Prod check", |job| {
+                job.stage("Verify")
+                    .needs("seed")
+                    .when(Condition::parse("vars.env == 'prod'").unwrap())
+                    .case("check", "Never runs in ci", move |_, _case| {
+                        let log_skipped = Arc::clone(&log_skipped);
+                        box_case(async move {
+                            log_skipped.lock().unwrap().push("prod-only".into());
+                            Ok(())
+                        })
+                    });
+            });
+
+        let outcome = harness
+            .run(&HarnessArgs {
+                workers: Some(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let HarnessOutcome::Executed(snap) = outcome else {
+            panic!("expected executed outcome");
+        };
+        assert_eq!(snap.status, Status::Passed);
+        let events = log.lock().unwrap().clone();
+        assert_eq!(events, vec!["seed", "api-1", "api-2"]);
+        let summary = snap.summary();
+        assert_eq!(summary.cases_passed, 2);
+        assert_eq!(summary.cases_flaky, 1);
+        assert_eq!(summary.cases_skipped, 1);
+        assert_eq!(summary.retries_total, 1);
+        assert_eq!(
+            snap.row("prod-only", None).and_then(|row| row.skip_reason),
+            Some(SkipReason::ConditionFalse)
+        );
     }
 
     #[tokio::test]

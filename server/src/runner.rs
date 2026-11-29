@@ -365,7 +365,7 @@ impl RunSession {
     }
 }
 
-fn collect_failures(
+pub(crate) fn collect_failures(
     state: &RunState,
     child_status: Option<ExitStatus>,
     interrupted: bool,
@@ -422,7 +422,7 @@ fn map_recorded_failure(entry: &RecordedFailure) -> Failure {
     }
 }
 
-async fn write_snapshot_atomic(path: &Path, snapshot: &Snapshot) -> RunResult {
+pub(crate) async fn write_snapshot_atomic(path: &Path, snapshot: &Snapshot) -> RunResult {
     let bytes = v2::encode(snapshot)?;
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || -> io::Result<()> {

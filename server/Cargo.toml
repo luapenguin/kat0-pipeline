@@ -24,6 +24,7 @@ pkg-fmt = "tgz"
 pkg-fmt = "zip"
 
 [dependencies]
+kat0-pipeline-engine.workspace = true
 kat0-pipeline-protocol.workspace = true
 axum = { version = "0.8", default-features = false, features = [
   "http1",

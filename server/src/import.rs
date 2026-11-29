@@ -184,11 +184,7 @@ fn decode_v1(record: RecordedRun) -> RunResult<(Snapshot, Vec<Failure>)> {
             }
             RecordedResult::Skipped {} => {
                 skipped = true;
-                Row {
-                    status: Status::Skipped,
-                    started_ms: None,
-                    duration_ms: None,
-                }
+                Row::skipped(None)
             }
         };
         recorded_steps.insert(id.clone(), row);
@@ -221,11 +217,7 @@ fn decode_v1(record: RecordedRun) -> RunResult<(Snapshot, Vec<Failure>)> {
         BTreeMap::from([(
             job_id,
             JobState {
-                row: Row {
-                    status,
-                    started_ms: Some(0),
-                    duration_ms: Some(elapsed_ms),
-                },
+                row: Row::completed(status, 0, elapsed_ms),
                 steps: recorded_steps,
                 cases: BTreeMap::new(),
             },
@@ -248,11 +240,7 @@ fn timed_row(
         return Err("Step timings overlap, are out of order, or exceed run duration".into());
     };
     *previous_end = end;
-    Ok(Row {
-        status,
-        started_ms: Some(started_ms),
-        duration_ms: Some(duration_ms),
-    })
+    Ok(Row::completed(status, started_ms, duration_ms))
 }
 
 fn external_failure(job: &str, step: Option<&str>, kind: FailureKind) -> Failure {
@@ -386,11 +374,7 @@ mod tests {
         );
         assert_eq!(
             snapshot.row("smoke-example", Some("check")),
-            Some(&Row {
-                status: Status::Passed,
-                started_ms: Some(200),
-                duration_ms: Some(150),
-            })
+            Some(&Row::completed(Status::Passed, 200, 150))
         );
     }
 
@@ -409,11 +393,7 @@ mod tests {
         assert_eq!(imported.snapshot.status, Status::Failed);
         assert_eq!(
             imported.snapshot.row("smoke-example", Some("check")),
-            Some(&Row {
-                status: Status::Skipped,
-                started_ms: None,
-                duration_ms: None,
-            })
+            Some(&Row::skipped(None))
         );
         fs::write(&imported.report_path, b"<!doctype html>")
             .await

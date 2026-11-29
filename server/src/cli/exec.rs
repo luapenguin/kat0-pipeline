@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
+
+use crate::{
+    RunResult,
+    exec::{self, ExecOptions},
+    prepare::OutputTarget,
+    signal::{DEFAULT_SHUTDOWN_GRACE, MAX_SHUTDOWN_GRACE_MS},
+    ui::{UiMode, browser::DEFAULT_GRACE_PERIOD},
+};
+
+use super::publication::report_root;
+
+const MAX_GRACE_MS: u64 = 60_000;
+
+pub(super) const HELP: &str = "\
+USAGE:
+    kat0-pipeline exec [OPTIONS] <WORKFLOW_FILE>
+
+Executes a declarative TOML (.toml) or JSON (.json) workflow DAG with dependencies,
+conditional expressions, automatic retries, live terminal/browser progress, and reports.
+
+OPTIONS:
+    --ui <MODE>                 UI presenter: terminal (default), browser, or both
+    --no-html                   Skip standalone HTML report generation (still writes snapshot.json)
+    --no-open                   Do not open a browser automatically in browser/both mode
+    --report-dir <DIR>          Root directory where run-*/ artifacts are created
+    --output-dir <DIR>          Write index.html and snapshot.json directly into <DIR> (must be empty/new; mutually exclusive with --report-dir)
+    --junit <FILE>              Also export results as JUnit XML to <FILE> (refuses overwriting existing files)
+    --workers <N>               Override maximum parallel jobs (>= 1)
+    --fail-fast                 Stop starting non-always() jobs after the first failure
+    --var <KEY=VALUE>           Set or override a workflow variable exposed via vars.<KEY> (repeatable)
+    --verbose                   Show individual step lines in terminal output
+    --grace-ms <MS>             Loopback server grace period after completion (0..=60000, default 2000)
+    --shutdown-grace-ms <MS>    Grace period after SIGINT/SIGTERM before SIGKILL (0..=120000, default 15000)
+    -h, --help                  Print help information";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ParsedExec {
+    Help,
+    Command(ExecCommand),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ExecCommand {
+    pub(super) ui: UiMode,
+    pub(super) write_html: bool,
+    pub(super) no_open: bool,
+    pub(super) fail_fast: bool,
+    pub(super) workers: Option<u16>,
+    pub(super) vars: BTreeMap<String, String>,
+    pub(super) verbose: bool,
+    pub(super) grace: Duration,
+    pub(super) shutdown_grace: Duration,
+    pub(super) output: OutputTarget,
+    pub(super) junit_path: Option<PathBuf>,
+    pub(super) workflow_path: PathBuf,
+}
+
+pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
+    let mut ui = UiMode::Terminal;
+    let mut write_html = true;
+    let mut no_open = false;
+    let mut fail_fast = false;
+    let mut workers: Option<u16> = None;
+    let mut vars = BTreeMap::new();
+    let mut verbose = false;
+    let mut grace = DEFAULT_GRACE_PERIOD;
+    let mut shutdown_grace = DEFAULT_SHUTDOWN_GRACE;
+    let mut root: Option<PathBuf> = None;
+    let mut flat_dir: Option<PathBuf> = None;
+    let mut junit_path: Option<PathBuf> = None;
+    let mut workflow_path: Option<PathBuf> = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        let flag = &args[index];
+        match flag.to_str() {
+            Some("-h" | "--help") => return Ok(ParsedExec::Help),
+            Some("--ui") => {
+                let value = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| {
+                        "Missing value for --ui (expected terminal, browser, or both)".to_owned()
+                    })?;
+                ui = UiMode::parse(value)?;
+                index += 2;
+            }
+            Some("--no-html") => {
+                write_html = false;
+                index += 1;
+            }
+            Some("--no-open") => {
+                no_open = true;
+                index += 1;
+            }
+            Some("--fail-fast") => {
+                fail_fast = true;
+                index += 1;
+            }
+            Some("--verbose") => {
+                verbose = true;
+                index += 1;
+            }
+            Some("--workers") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing integer value for --workers".to_owned())?;
+                let parsed: u16 = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --workers value: {raw:?}"))?;
+                if parsed == 0 {
+                    return Err("--workers must be at least 1".to_owned());
+                }
+                workers = Some(parsed);
+                index += 2;
+            }
+            Some("--var") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing KEY=VALUE after --var".to_owned())?;
+                let Some((key, value)) = raw.split_once('=') else {
+                    return Err(format!("Invalid --var {raw:?}; expected KEY=VALUE"));
+                };
+                if key.is_empty() {
+                    return Err("Empty variable name in --var".to_owned());
+                }
+                vars.insert(key.to_owned(), value.to_owned());
+                index += 2;
+            }
+            Some("--report-dir") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing path for --report-dir".to_owned())?;
+                root = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--output-dir") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing path for --output-dir".to_owned())?;
+                flat_dir = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--junit") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing path for --junit".to_owned())?;
+                junit_path = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--grace-ms") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing integer value for --grace-ms".to_owned())?;
+                let ms: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --grace-ms value: {raw:?}"))?;
+                if ms > MAX_GRACE_MS {
+                    return Err(format!(
+                        "--grace-ms must be at most {MAX_GRACE_MS} ms (got {ms})"
+                    ));
+                }
+                grace = Duration::from_millis(ms);
+                index += 2;
+            }
+            Some("--shutdown-grace-ms") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing integer value for --shutdown-grace-ms".to_owned())?;
+                let ms: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --shutdown-grace-ms value: {raw:?}"))?;
+                if ms > MAX_SHUTDOWN_GRACE_MS {
+                    return Err(format!(
+                        "--shutdown-grace-ms must be at most {MAX_SHUTDOWN_GRACE_MS} ms (got {ms})"
+                    ));
+                }
+                shutdown_grace = Duration::from_millis(ms);
+                index += 2;
+            }
+            Some(other) if other.starts_with('-') => {
+                return Err(format!("Unrecognized option for `exec`: {other}"));
+            }
+            _ => {
+                if workflow_path.is_some() {
+                    return Err(format!(
+                        "Unexpected extra positional argument for `exec`: {}",
+                        PathBuf::from(flag).display()
+                    ));
+                }
+                workflow_path = Some(PathBuf::from(flag));
+                index += 1;
+            }
+        }
+    }
+
+    let output = match (root, flat_dir) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "--report-dir and --output-dir are mutually exclusive; specify only one".to_owned(),
+            );
+        }
+        (None, Some(dir)) => OutputTarget::FlatDir(dir),
+        (Some(dir), None) => OutputTarget::ReportRoot(dir),
+        (None, None) => OutputTarget::ReportRoot(report_root()),
+    };
+
+    let Some(workflow_path) = workflow_path else {
+        return Err(
+            "Missing workflow file path. Usage: kat0-pipeline exec [OPTIONS] <kat0-pipeline.toml|workflow.json>"
+                .to_owned(),
+        );
+    };
+
+    Ok(ParsedExec::Command(ExecCommand {
+        ui,
+        write_html,
+        no_open,
+        fail_fast,
+        workers,
+        vars,
+        verbose,
+        grace,
+        shutdown_grace,
+        output,
+        junit_path,
+        workflow_path,
+    }))
+}
+
+pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
+    let mut options = ExecOptions::with_output(parsed.workflow_path, parsed.output);
+    options.ui = parsed.ui;
+    options.write_html = parsed.write_html;
+    if parsed.fail_fast {
+        options.fail_fast_override = Some(true);
+    }
+    options.workers_override = parsed.workers;
+    options.vars_override = parsed.vars;
+    options.verbose = parsed.verbose;
+    options.junit_path = parsed.junit_path;
+    if parsed.no_open {
+        options.open_browser = false;
+    }
+    options.browser_grace = parsed.grace;
+    options.shutdown_grace = parsed.shutdown_grace;
+    exec::execute(options).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_exec_flags_vars_and_workflow_path() {
+        let ParsedExec::Command(parsed) = parse(&os(&[
+            "--ui",
+            "both",
+            "--no-open",
+            "--workers",
+            "3",
+            "--fail-fast",
+            "--var",
+            "env=staging",
+            "--output-dir",
+            "/tmp/out",
+            "kat0-pipeline.toml",
+        ]))
+        .unwrap() else {
+            panic!("expected exec command");
+        };
+        assert_eq!(parsed.ui, UiMode::Both);
+        assert!(parsed.no_open);
+        assert_eq!(parsed.workers, Some(3));
+        assert!(parsed.fail_fast);
+        assert_eq!(parsed.vars.get("env").map(String::as_str), Some("staging"));
+        assert_eq!(parsed.workflow_path, PathBuf::from("kat0-pipeline.toml"));
+
+        assert!(parse(&os(&[])).is_err());
+        assert!(parse(&os(&["--workers", "0", "a.toml"])).is_err());
+        assert!(parse(&os(&["--var", "noequals", "a.toml"])).is_err());
+        assert!(parse(&os(&["--report-dir", "a", "--output-dir", "b", "c.toml"])).is_err());
+    }
+}

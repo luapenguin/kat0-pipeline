@@ -163,6 +163,36 @@ impl Renderer {
         Ok(())
     }
 
+    pub(super) async fn exec_workflow(
+        &self,
+        workflow: &Path,
+        output_dir: &Path,
+        junit_path: &Path,
+    ) -> TestResult<PathBuf> {
+        let output = within(
+            CLI_TIMEOUT,
+            "exec workflow",
+            self.command()
+                .env("PIPELINE_NO_OPEN", "1")
+                .args(["exec", "--ui", "terminal", "--output-dir"])
+                .arg(output_dir)
+                .arg("--junit")
+                .arg(junit_path)
+                .arg(workflow)
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await?;
+        if !output.status.success() {
+            return Err(format!("kat0-pipeline exec failed ({})", output.status).into());
+        }
+        let html = fs::canonicalize(output_dir.join("index.html")).await?;
+        if !html.starts_with(&self.root) || !html.is_file() {
+            return Err("kat0-pipeline exec did not generate index.html in --output-dir".into());
+        }
+        Ok(html)
+    }
+
     pub(super) async fn with_orchestrated_run(
         &self,
         program: &str,

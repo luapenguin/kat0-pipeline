@@ -13,6 +13,7 @@ categories = ["development-tools::testing", "asynchronous"]
 include = ["Cargo.toml", "LICENSE", "src/**"]
 
 [dependencies]
+kat0-pipeline-engine.workspace = true
 kat0-pipeline-protocol.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = [
