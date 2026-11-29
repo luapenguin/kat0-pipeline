@@ -252,6 +252,7 @@ fn job_details(
                 {title_heading}
                 <span class="metrics"><Metrics snapshot job_id/></span>
             </div>
+            {render_matrix_values(job.matrix_values)}
             {render_attempts(job_attempts)}
             {render_attachments(direct_attachments)}
             <ol class="steps" role="list" hidden=!has_steps>
@@ -347,6 +348,18 @@ fn job_details(
             <p class="empty-steps" hidden=has_entries>"No steps recorded."</p>
         })
     }
+}
+
+fn render_matrix_values(values: std::collections::BTreeMap<String, String>) -> impl IntoView {
+    (!values.is_empty()).then(move || {
+        view! {
+            <ul class="matrix-tags" role="list" aria-label="Matrix values">
+                {values.into_iter().map(|(key, value)| view! {
+                    <li class="badge matrix-tag">{format!("{key}={value}")}</li>
+                }).collect_view()}
+            </ul>
+        }
+    })
 }
 
 fn render_attempts(attempts: Vec<AttemptRecord>) -> impl IntoView {

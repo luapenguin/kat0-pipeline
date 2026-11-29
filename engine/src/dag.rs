@@ -40,6 +40,14 @@ pub struct DagJobSpec {
     pub steps: Vec<Step>,
     /// Predeclared nested test cases inside this job.
     pub cases: Vec<Case>,
+    /// Optional logical matrix group identifier shared across jobs expanded from one matrix.
+    pub matrix_group: Option<String>,
+    /// Optional matrix axis values for jobs expanded from a matrix.
+    pub matrix_values: BTreeMap<String, String>,
+    /// Optional concurrency limit scoped to this job's [`Self::matrix_group`].
+    pub matrix_max_parallel: Option<u16>,
+    /// Optional group-scoped fail-fast override for this job's [`Self::matrix_group`].
+    pub matrix_fail_fast: Option<bool>,
 }
 
 impl DagJobSpec {
@@ -55,6 +63,10 @@ impl DagJobSpec {
             retry: RetryPolicy::none(),
             steps: Vec::new(),
             cases: Vec::new(),
+            matrix_group: None,
+            matrix_values: BTreeMap::new(),
+            matrix_max_parallel: None,
+            matrix_fail_fast: None,
         }
     }
 }
@@ -193,6 +205,8 @@ impl DagPlan {
                 dependencies: job.needs.clone(),
                 steps: job.steps.clone(),
                 cases: job.cases.clone(),
+                matrix_group: job.matrix_group.clone(),
+                matrix_values: job.matrix_values.clone(),
             });
         }
 
@@ -261,6 +275,12 @@ pub struct SchedulerOptions {
     pub env: BTreeMap<String, String>,
     /// Workflow variables exposed to `vars.<KEY>` expressions.
     pub vars: BTreeMap<String, String>,
+    /// Optional allowlist of selected job IDs (for `--rerun-failed`). Excluded jobs are skipped
+    /// with [`SkipReason::Filtered`].
+    pub selected_jobs: Option<BTreeSet<String>>,
+    /// Jobs excluded by deterministic sharding (`--shard`), skipped with
+    /// [`SkipReason::ShardExcluded`].
+    pub shard_excluded_jobs: BTreeSet<String>,
 }
 
 impl Default for SchedulerOptions {
@@ -271,6 +291,8 @@ impl Default for SchedulerOptions {
             retry_budget: RetryBudget::unlimited(),
             env: BTreeMap::new(),
             vars: BTreeMap::new(),
+            selected_jobs: None,
+            shard_excluded_jobs: BTreeSet::new(),
         }
     }
 }
@@ -355,6 +377,7 @@ pub struct DagScheduler {
     options: SchedulerOptions,
     states: BTreeMap<String, JobRuntimeState>,
     outputs: BTreeMap<String, BTreeMap<String, String>>,
+    failed_matrix_groups: BTreeSet<String>,
     cancelled: bool,
     any_failed: bool,
 }
@@ -373,6 +396,7 @@ impl DagScheduler {
             options,
             states,
             outputs: BTreeMap::new(),
+            failed_matrix_groups: BTreeSet::new(),
             cancelled: false,
             any_failed: false,
         }
@@ -407,7 +431,9 @@ impl DagScheduler {
     pub fn eval_context_for(&self, job_id: &str) -> EvalContext {
         let mut dependency_results = BTreeMap::new();
         let mut dependency_outputs = BTreeMap::new();
+        let mut matrix = BTreeMap::new();
         if let Some(spec) = self.plan.job(job_id) {
+            matrix = spec.matrix_values.clone();
             for dep in &spec.needs {
                 if let Some(JobRuntimeState::Terminal(status)) = self.states.get(dep) {
                     dependency_results.insert(dep.clone(), *status);
@@ -422,6 +448,7 @@ impl DagScheduler {
             dependency_outputs,
             env: self.options.env.clone(),
             vars: self.options.vars.clone(),
+            matrix,
             run_cancelled: self.cancelled,
             any_prior_failed: self.any_failed,
         }
@@ -460,9 +487,10 @@ impl DagScheduler {
             }
         }
 
-        // Now start eligible ready jobs up to max_workers.
+        // Now start eligible ready jobs up to max_workers and per-matrix-group max_parallel.
         let mut active = self.active_count();
         let limit = usize::from(self.options.max_workers);
+        let mut active_by_group = self.active_matrix_group_counts();
         for job_id in &order {
             if active >= limit {
                 break;
@@ -476,9 +504,19 @@ impl DagScheduler {
             if !self.all_dependencies_terminal(&spec.needs) {
                 continue;
             }
+            if let (Some(group), Some(group_cap)) = (&spec.matrix_group, spec.matrix_max_parallel) {
+                let current_group_active =
+                    active_by_group.get(group.as_str()).copied().unwrap_or(0);
+                if current_group_active >= usize::from(group_cap.max(1)) {
+                    continue;
+                }
+            }
             self.states
                 .insert(job_id.clone(), JobRuntimeState::Running { attempt: 1 });
             active += 1;
+            if let Some(group) = &spec.matrix_group {
+                *active_by_group.entry(group.clone()).or_insert(0) += 1;
+            }
             actions.push(ScheduleAction::Start {
                 job_id: job_id.clone(),
                 attempt: 1,
@@ -542,6 +580,9 @@ impl DagScheduler {
         }
         if outcome.status == Status::Failed {
             self.any_failed = true;
+            if let Some(group) = &spec.matrix_group {
+                self.failed_matrix_groups.insert(group.clone());
+            }
         }
         Ok(None)
     }
@@ -605,6 +646,23 @@ impl DagScheduler {
             .count()
     }
 
+    fn active_matrix_group_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for (job_id, state) in &self.states {
+            if matches!(
+                state,
+                JobRuntimeState::Running { .. } | JobRuntimeState::WaitingRetry { .. }
+            ) && let Some(group) = self
+                .plan
+                .job(job_id)
+                .and_then(|spec| spec.matrix_group.as_ref())
+            {
+                *counts.entry(group.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
     fn all_dependencies_terminal(&self, needs: &[String]) -> bool {
         needs
             .iter()
@@ -612,10 +670,27 @@ impl DagScheduler {
     }
 
     fn skip_reason_for(&self, spec: &DagJobSpec) -> Option<SkipReason> {
+        if self.options.shard_excluded_jobs.contains(&spec.id) {
+            return Some(SkipReason::ShardExcluded);
+        }
+        if let Some(selected) = &self.options.selected_jobs
+            && !selected.contains(&spec.id)
+        {
+            return Some(SkipReason::Filtered);
+        }
+
         let condition = spec.condition.clone().unwrap_or_else(Condition::success);
         let ctx = self.eval_context_for(&spec.id);
 
-        if self.options.fail_fast && self.any_failed && !condition.runs_on_abort() {
+        let matrix_group_aborted = spec.matrix_fail_fast.unwrap_or(false)
+            && spec
+                .matrix_group
+                .as_ref()
+                .is_some_and(|group| self.failed_matrix_groups.contains(group));
+
+        if (self.options.fail_fast && self.any_failed || matrix_group_aborted)
+            && !condition.runs_on_abort()
+        {
             return Some(SkipReason::FailFast);
         }
         if self.cancelled && !condition.runs_on_abort() {

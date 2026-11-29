@@ -13,7 +13,6 @@ mod ipc;
 mod junit;
 mod prepare;
 mod runner;
-mod sha256;
 mod signal;
 mod sse;
 mod ui;

@@ -7,6 +7,7 @@ use crate::RunResult;
 mod exec;
 mod export;
 mod live;
+mod merge;
 mod preview;
 mod publication;
 mod run;
@@ -26,7 +27,8 @@ USAGE:
 
 COMMANDS:
     run       Orchestrate a command over NDJSON v3 IPC and render live/offline progress
-    exec      Execute a declarative TOML or JSON workflow DAG with dependencies, conditions, and retries
+    exec      Execute a declarative TOML or JSON workflow DAG with matrix, sharding, conditions, and retries
+    merge     Merge multiple sharded v2 snapshot JSON files into a single snapshot, HTML report, and JUnit XML
     export    Export a validated v2 snapshot JSON file to CI formats (JUnit XML)
     sample    Generate a standalone offline sample HTML report (no tests executed)
     import    Import a finished v1 or v2 JSON result into a standalone HTML report
@@ -61,6 +63,7 @@ enum Action {
     Print(&'static str),
     Run(run::RunCommand),
     Exec(exec::ExecCommand),
+    Merge(merge::MergeCommand),
     Export(export::ExportCommand),
     Sample,
     Import(OsString),
@@ -76,6 +79,7 @@ pub(crate) async fn dispatch() -> RunResult {
         }
         Action::Run(command) => run::execute(command).await,
         Action::Exec(command) => exec::execute(command).await,
+        Action::Merge(command) => merge::execute(command).await,
         Action::Export(command) => export::execute(command).await,
         Action::Sample => preview::report().await,
         Action::Import(path) => publication::import_report(Path::new(&path)).await,
@@ -97,6 +101,7 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         [cmd, rest @ ..] if cmd == "help" => match rest {
             [sub] if sub == "run" => Ok(Action::Print(run::HELP)),
             [sub] if sub == "exec" => Ok(Action::Print(exec::HELP)),
+            [sub] if sub == "merge" => Ok(Action::Print(merge::HELP)),
             [sub] if sub == "export" => Ok(Action::Print(export::HELP)),
             [sub] if sub == "sample" => Ok(Action::Print(SAMPLE_HELP)),
             [sub] if sub == "import" => Ok(Action::Print(IMPORT_HELP)),
@@ -110,6 +115,10 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         [cmd, rest @ ..] if cmd == "exec" => match exec::parse(rest)? {
             exec::ParsedExec::Help => Ok(Action::Print(exec::HELP)),
             exec::ParsedExec::Command(parsed) => Ok(Action::Exec(parsed)),
+        },
+        [cmd, rest @ ..] if cmd == "merge" => match merge::parse(rest)? {
+            merge::ParsedMerge::Help => Ok(Action::Print(merge::HELP)),
+            merge::ParsedMerge::Command(parsed) => Ok(Action::Merge(parsed)),
         },
         [cmd, rest @ ..] if cmd == "export" => match export::parse(rest)? {
             export::ParsedExport::Help => Ok(Action::Print(export::HELP)),

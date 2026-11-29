@@ -7,7 +7,7 @@
 //! process-group isolation, live terminal/browser SSE presentation, and atomic artifact publication.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
@@ -17,7 +17,8 @@ use std::{
 
 use kat0_pipeline_engine::{
     CompiledJob, CompiledStep, EvalContext, JobOutcome, ScheduleAction, SchedulerOptions,
-    StepCommand, WorkflowDoc,
+    ShardItem, ShardSpec, ShardStrategy, StepCommand, WorkflowDoc, assign_shard,
+    compute_rerun_plan_for_dag, durations_from_snapshot,
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_WORKFLOW_BYTES},
@@ -45,6 +46,7 @@ use crate::{
         terminal::TerminalPresenter,
     },
     validate::{self, Failure, FailureKind, FailureSite},
+    wire,
 };
 
 /// Environment variable pointing to a per-job temporary `KEY=VALUE` output file.
@@ -56,6 +58,10 @@ pub struct ExecOptions {
     pub write_html: bool,
     pub fail_fast_override: Option<bool>,
     pub workers_override: Option<u16>,
+    pub shard: Option<ShardSpec>,
+    pub shard_strategy: ShardStrategy,
+    pub shard_timings: Option<PathBuf>,
+    pub rerun_failed: Option<PathBuf>,
     pub vars_override: BTreeMap<String, String>,
     pub verbose: bool,
     pub output: OutputTarget,
@@ -75,6 +81,10 @@ impl ExecOptions {
             write_html: true,
             fail_fast_override: None,
             workers_override: None,
+            shard: None,
+            shard_strategy: ShardStrategy::ConsistentHash,
+            shard_timings: None,
+            rerun_failed: None,
             vars_override: BTreeMap::new(),
             verbose: false,
             output,
@@ -127,6 +137,23 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     }
 
     let workflow = load_and_compile_workflow(&options.workflow_path).await?;
+    let selected_jobs = match &options.rerun_failed {
+        Some(prev_path) => {
+            let previous = wire::read(prev_path).await?;
+            let plan = compute_rerun_plan_for_dag(&previous, &workflow.plan)?;
+            Some(plan.selected_jobs)
+        }
+        None => None,
+    };
+    let shard_excluded_jobs = resolve_shard_exclusions(
+        &workflow.plan,
+        options.shard,
+        options.shard_strategy,
+        options.shard_timings.as_deref(),
+        selected_jobs.as_ref(),
+    )
+    .await?;
+
     let workers = options.workers_override.unwrap_or(workflow.workers).max(1);
     let fail_fast = options.fail_fast_override.unwrap_or(workflow.fail_fast);
     let mut vars = workflow.vars.clone();
@@ -188,6 +215,8 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         retry_budget: workflow.retry_budget.clone(),
         env: env_ctx,
         vars,
+        selected_jobs,
+        shard_excluded_jobs,
     });
 
     let workspace_root = options
@@ -673,6 +702,56 @@ async fn terminate_child(child: &mut tokio::process::Child, grace: Duration) {
     let _ = child.wait().await;
 }
 
+async fn resolve_shard_exclusions(
+    plan: &kat0_pipeline_engine::DagPlan,
+    shard: Option<ShardSpec>,
+    strategy: ShardStrategy,
+    timings_path: Option<&Path>,
+    selected_jobs: Option<&BTreeSet<String>>,
+) -> RunResult<BTreeSet<String>> {
+    let Some(shard_spec) = shard else {
+        return Ok(BTreeSet::new());
+    };
+    let durations = match timings_path {
+        Some(path) => {
+            let snapshot = wire::read(path).await?;
+            durations_from_snapshot(&snapshot)
+        }
+        None => BTreeMap::new(),
+    };
+    let mut items = Vec::new();
+    let mut shardable_ids = BTreeSet::new();
+    for job_id in plan.topological_order() {
+        let Some(spec) = plan.job(job_id) else {
+            continue;
+        };
+        if !spec.is_test {
+            continue;
+        }
+        if let Some(selected) = selected_jobs
+            && !selected.contains(job_id)
+        {
+            continue;
+        }
+        shardable_ids.insert(job_id.clone());
+        let est = durations.get(job_id).copied().unwrap_or(1);
+        items.push(ShardItem::new(job_id.clone(), est));
+    }
+    let mut owned = assign_shard(&items, shard_spec, strategy);
+    // Keep transitive `needs` of shard-owned jobs active so inter-test dependencies never spuriously fail.
+    let mut queue: VecDeque<String> = owned.iter().cloned().collect();
+    while let Some(job_id) = queue.pop_front() {
+        if let Some(spec) = plan.job(&job_id) {
+            for dep in &spec.needs {
+                if shardable_ids.contains(dep) && owned.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+    Ok(shardable_ids.difference(&owned).cloned().collect())
+}
+
 async fn load_and_compile_workflow(
     path: &Path,
 ) -> RunResult<kat0_pipeline_engine::CompiledWorkflow> {
@@ -857,5 +936,126 @@ steps = [
         let xml = std::fs::read_to_string(&junit_path).unwrap();
         assert!(xml.contains("<flakyFailure"));
         assert!(xml.contains("<skipped message=\"condition false\"/>"));
+    }
+
+    #[tokio::test]
+    async fn exec_supports_matrix_sharding_merge_and_rerun_failed() {
+        use kat0_pipeline_engine::merge_snapshots;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workflow_path = dir.path().join("matrix.toml");
+        let fail_flag = dir.path().join("fail_beta.flag");
+        std::fs::write(&fail_flag, b"fail").unwrap();
+
+        #[cfg(not(windows))]
+        let step_cmd = {
+            let flag = fail_flag.to_str().unwrap().replace('\\', "/");
+            format!(
+                "if [ \"${{{{ matrix.env }}}}\" = \"beta\" ] && [ -f '{flag}' ]; then exit 1; else exit 0; fi"
+            )
+        };
+        #[cfg(windows)]
+        let step_cmd = {
+            let flag = fail_flag.display().to_string();
+            format!("if \"${{{{ matrix.env }}}}\"==\"beta\" (if exist \"{flag}\" exit 1) & exit 0")
+        };
+
+        let toml_body = format!(
+            r#"
+schema_version = 1
+title = "Matrix Sharded Workflow"
+description = "Tests matrix + shard + merge + rerun-failed"
+workers = 2
+
+[jobs.prepare]
+title = "Prepare"
+stage = "Prepare"
+is_test = false
+steps = [{{ id = "init", title = "Init", run = "echo init" }}]
+
+[jobs.check]
+title = "Check ${{{{ matrix.env }}}}"
+stage = "Verify"
+needs = ["prepare"]
+steps = [{{ id = "run", title = "Run ${{{{ matrix.env }}}}", run = {step_cmd:?} }}]
+
+[jobs.check.matrix]
+max_parallel = 2
+
+[jobs.check.matrix.axes]
+env = ["alpha", "beta", "gamma"]
+
+[jobs.cleanup]
+title = "Cleanup"
+stage = "Cleanup"
+is_test = false
+needs = ["check"]
+if = "always()"
+steps = [{{ id = "clean", title = "Clean", run = "echo clean" }}]
+"#
+        );
+        std::fs::write(&workflow_path, toml_body).unwrap();
+
+        // 1) Run shard 1/2 and shard 2/2 and merge them.
+        let shard1_dir = dir.path().join("shard1");
+        let shard2_dir = dir.path().join("shard2");
+
+        let mut opts1 = ExecOptions::with_output(
+            workflow_path.clone(),
+            OutputTarget::FlatDir(shard1_dir.clone()),
+        );
+        opts1.write_html = false;
+        opts1.shard = Some(ShardSpec::new(1, 2).unwrap());
+        opts1.shard_strategy = ShardStrategy::RoundRobin;
+        let _ = execute(opts1).await; // beta fails in one of the shards
+
+        let mut opts2 = ExecOptions::with_output(
+            workflow_path.clone(),
+            OutputTarget::FlatDir(shard2_dir.clone()),
+        );
+        opts2.write_html = false;
+        opts2.shard = Some(ShardSpec::new(2, 2).unwrap());
+        opts2.shard_strategy = ShardStrategy::RoundRobin;
+        let _ = execute(opts2).await;
+
+        let s1 = v2::decode(&std::fs::read(shard1_dir.join("snapshot.json")).unwrap()).unwrap();
+        let s2 = v2::decode(&std::fs::read(shard2_dir.join("snapshot.json")).unwrap()).unwrap();
+        let merged = merge_snapshots(&[s1, s2]).unwrap();
+        assert_eq!(merged.status, Status::Failed);
+        assert_eq!(merged.summary().cases_total, 3);
+        assert_eq!(merged.summary().cases_passed, 2);
+        assert_eq!(merged.summary().cases_failed, 1);
+        assert_eq!(merged.summary().cases_skipped, 0);
+
+        let merged_path = dir.path().join("merged.json");
+        std::fs::write(&merged_path, v2::encode(&merged).unwrap()).unwrap();
+
+        // 2) Fix beta and rerun only failed tasks via --rerun-failed.
+        std::fs::remove_file(&fail_flag).unwrap();
+        let rerun_dir = dir.path().join("rerun");
+        let mut rerun_opts =
+            ExecOptions::with_output(workflow_path, OutputTarget::FlatDir(rerun_dir.clone()));
+        rerun_opts.write_html = false;
+        rerun_opts.rerun_failed = Some(merged_path);
+        execute(rerun_opts).await.unwrap();
+
+        let rerun_snap =
+            v2::decode(&std::fs::read(rerun_dir.join("snapshot.json")).unwrap()).unwrap();
+        assert_eq!(rerun_snap.status, Status::Passed);
+        assert_eq!(rerun_snap.job_status("prepare"), Some(Status::Passed));
+        assert_eq!(rerun_snap.job_status("check__beta"), Some(Status::Passed));
+        assert_eq!(rerun_snap.job_status("cleanup"), Some(Status::Passed));
+        assert_eq!(
+            rerun_snap
+                .row("check__alpha", None)
+                .and_then(|r| r.skip_reason),
+            Some(SkipReason::Filtered)
+        );
+        assert_eq!(
+            rerun_snap
+                .row("check__gamma", None)
+                .and_then(|r| r.skip_reason),
+            Some(SkipReason::Filtered)
+        );
     }
 }

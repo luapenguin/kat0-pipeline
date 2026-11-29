@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Minimal zero-dependency RFC 6234 SHA-256 digest helper for CSP script hashes.
+//! Minimal zero-dependency RFC 6234 SHA-256 digest helper used for deterministic sharding,
+//! collision-safe matrix identifiers, and CSP hashes.
+
+use std::fmt::Write as _;
 
 const INITIAL_HASH: [u32; 8] = [
     0x6a09_e667,
@@ -81,7 +84,7 @@ const ROUND_CONSTANTS: [u32; 64] = [
 ];
 
 /// Computes the 32-byte SHA-256 digest of `data`.
-pub(crate) fn digest(data: &[u8]) -> [u8; 32] {
+pub fn digest(data: &[u8]) -> [u8; 32] {
     let mut state = INITIAL_HASH;
     let bit_len = (data.len() as u64).wrapping_mul(8);
 
@@ -102,6 +105,17 @@ pub(crate) fn digest(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         *slot = word.to_be_bytes();
+    }
+    out
+}
+
+/// Returns the first `byte_count` bytes (`<= 32`) of the SHA-256 digest formatted as lowercase hex.
+pub fn hex_prefix(data: &[u8], byte_count: usize) -> String {
+    let hash = digest(data);
+    let len = byte_count.min(hash.len());
+    let mut out = String::with_capacity(len * 2);
+    for byte in &hash[..len] {
+        let _ = write!(out, "{byte:02x}");
     }
     out
 }
@@ -150,32 +164,23 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
-
     use super::*;
-
-    fn hex(bytes: [u8; 32]) -> String {
-        let mut out = String::with_capacity(64);
-        for byte in bytes {
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
-    }
 
     #[test]
     fn matches_nist_fips_180_4_vectors() {
         assert_eq!(
-            hex(digest(b"")),
+            hex_prefix(b"", 32),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            hex(digest(b"abc")),
+            hex_prefix(b"abc", 32),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
-            hex(digest(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
+            hex_prefix(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                32
+            ),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
     }

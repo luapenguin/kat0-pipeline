@@ -30,6 +30,12 @@ use playwright_rs::{
     Playwright,
 };
 
+pub mod fixtures;
+
+pub use fixtures::{
+    BrowserFixture, BrowserHandle, BrowserKind, ContextFixture, PageFixture, StorageStateFixture,
+    TraceOnFailureConfig, with_trace_on_failure,
+};
 pub use kat0_pipeline_reporter as reporter;
 pub use playwright_rs;
 

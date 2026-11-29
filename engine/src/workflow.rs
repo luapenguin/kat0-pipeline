@@ -14,6 +14,7 @@ use crate::{
     EngineError,
     dag::{DagJobSpec, DagPlan},
     expr::Condition,
+    matrix::{MatrixSpec, interpolate_matrix},
     retry::{BackoffStrategy, RetryBudget, RetryPolicy},
 };
 
@@ -138,6 +139,9 @@ pub struct WorkflowJob {
     /// Additional environment variables scoped to this job.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Optional matrix specification expanding this job into multiple concrete jobs.
+    #[serde(default)]
+    pub matrix: Option<MatrixSpec>,
     /// Ordered steps executed by this job.
     pub steps: Vec<WorkflowStep>,
 }
@@ -299,20 +303,74 @@ impl WorkflowDoc {
             return Err(EngineError::new("Workflow must define at least one job"));
         }
 
-        let mut dag_specs = Vec::with_capacity(self.jobs.len());
-        let mut compiled_jobs = BTreeMap::new();
+        // Phase 1: Expand matrix jobs so downstream `needs` referencing a matrix base job ID
+        // automatically fan-in across all expanded concrete jobs.
+        struct ConcreteJobSpec<'a> {
+            id: String,
+            title: String,
+            source: &'a WorkflowJob,
+            matrix_group: Option<String>,
+            matrix_values: BTreeMap<String, String>,
+            matrix_max_parallel: Option<u16>,
+            matrix_fail_fast: Option<bool>,
+        }
+
+        let mut expanded_by_base: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut concrete_jobs: Vec<ConcreteJobSpec<'_>> = Vec::with_capacity(self.jobs.len());
 
         for (job_id, job) in &self.jobs {
+            if let Some(matrix) = &job.matrix {
+                let entries = matrix.expand(job_id, &job.title)?;
+                let expanded_ids: Vec<String> = entries.iter().map(|e| e.job_id.clone()).collect();
+                expanded_by_base.insert(job_id.clone(), expanded_ids);
+                for entry in entries {
+                    concrete_jobs.push(ConcreteJobSpec {
+                        id: entry.job_id,
+                        title: entry.title,
+                        source: job,
+                        matrix_group: Some(entry.matrix_group),
+                        matrix_values: entry.values,
+                        matrix_max_parallel: matrix.max_parallel,
+                        matrix_fail_fast: matrix.fail_fast,
+                    });
+                }
+            } else {
+                concrete_jobs.push(ConcreteJobSpec {
+                    id: job_id.clone(),
+                    title: job.title.clone(),
+                    source: job,
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
+                    matrix_max_parallel: None,
+                    matrix_fail_fast: None,
+                });
+            }
+        }
+
+        let mut dag_specs = Vec::with_capacity(concrete_jobs.len());
+        let mut compiled_jobs = BTreeMap::new();
+
+        for concrete in concrete_jobs {
+            let job_id = &concrete.id;
+            let job = concrete.source;
+            let matrix_vals = &concrete.matrix_values;
+
             if job.steps.is_empty() {
                 return Err(EngineError::new(format!(
                     "Workflow job {job_id:?} must define at least one step"
                 )));
             }
-            if let Some(dir) = &job.working_dir {
-                validate_relative_working_dir(job_id, dir)?;
-            }
+
+            let working_dir = match &job.working_dir {
+                Some(dir) => {
+                    let resolved = interpolate_matrix(dir, matrix_vals);
+                    validate_relative_working_dir(job_id, &resolved)?;
+                    Some(resolved)
+                }
+                None => None,
+            };
             let job_condition = match &job.if_expr {
-                Some(raw) => Some(Condition::parse(raw)?),
+                Some(raw) => Some(Condition::parse(&interpolate_matrix(raw, matrix_vals))?),
                 None => None,
             };
             let job_retry = match &job.retries {
@@ -320,33 +378,69 @@ impl WorkflowDoc {
                 None => RetryPolicy::none(),
             };
 
+            // Rewrite `needs` referencing matrix base job IDs to depend on all expanded members.
+            let mut resolved_needs = Vec::with_capacity(job.needs.len());
+            for dep in &job.needs {
+                if let Some(members) = expanded_by_base.get(dep) {
+                    resolved_needs.extend(members.iter().cloned());
+                } else {
+                    resolved_needs.push(dep.clone());
+                }
+            }
+
             let mut protocol_steps = Vec::with_capacity(job.steps.len());
             let mut compiled_steps = Vec::with_capacity(job.steps.len());
             for step in &job.steps {
-                let command = compile_step_command(job_id, step)?;
-                let step_condition = match &step.if_expr {
+                let interpolated_step = WorkflowStep {
+                    id: step.id.clone(),
+                    title: interpolate_matrix(&step.title, matrix_vals),
+                    run: step
+                        .run
+                        .as_ref()
+                        .map(|script| interpolate_matrix(script, matrix_vals)),
+                    command: step.command.as_ref().map(|argv| {
+                        argv.iter()
+                            .map(|arg| interpolate_matrix(arg, matrix_vals))
+                            .collect()
+                    }),
+                    if_expr: step
+                        .if_expr
+                        .as_ref()
+                        .map(|raw| interpolate_matrix(raw, matrix_vals)),
+                    retries: step.retries.clone(),
+                    timeout_ms: step.timeout_ms,
+                    env: step
+                        .env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), interpolate_matrix(v, matrix_vals)))
+                        .collect(),
+                };
+                let command = compile_step_command(job_id, &interpolated_step)?;
+                let step_condition = match &interpolated_step.if_expr {
                     Some(raw) => Some(Condition::parse(raw)?),
                     None => None,
                 };
-                let step_retry = match &step.retries {
+                let step_retry = match &interpolated_step.retries {
                     Some(retry) => retry.clone().into_policy()?,
                     None => RetryPolicy::none(),
                 };
                 let mut merged_env = self.env.clone();
-                merged_env.extend(job.env.clone());
-                merged_env.extend(step.env.clone());
+                for (k, v) in &job.env {
+                    merged_env.insert(k.clone(), interpolate_matrix(v, matrix_vals));
+                }
+                merged_env.extend(interpolated_step.env);
 
                 protocol_steps.push(Step {
-                    id: step.id.clone(),
-                    title: step.title.clone(),
+                    id: interpolated_step.id.clone(),
+                    title: interpolated_step.title.clone(),
                 });
                 compiled_steps.push(CompiledStep {
-                    id: step.id.clone(),
-                    title: step.title.clone(),
+                    id: interpolated_step.id,
+                    title: interpolated_step.title,
                     command,
                     condition: step_condition,
                     retry: step_retry,
-                    timeout_ms: step
+                    timeout_ms: interpolated_step
                         .timeout_ms
                         .or(job.timeout_ms)
                         .or(self.default_timeout_ms),
@@ -355,21 +449,25 @@ impl WorkflowDoc {
             }
 
             dag_specs.push(DagJobSpec {
-                id: job_id.clone(),
-                title: job.title.clone(),
+                id: concrete.id.clone(),
+                title: concrete.title,
                 stage: job.stage.clone(),
                 is_test: job.is_test,
-                needs: job.needs.clone(),
+                needs: resolved_needs,
                 condition: job_condition,
                 retry: job_retry,
                 steps: protocol_steps,
                 cases: Vec::new(),
+                matrix_group: concrete.matrix_group,
+                matrix_values: concrete.matrix_values,
+                matrix_max_parallel: concrete.matrix_max_parallel,
+                matrix_fail_fast: concrete.matrix_fail_fast,
             });
             compiled_jobs.insert(
-                job_id.clone(),
+                concrete.id.clone(),
                 CompiledJob {
-                    id: job_id.clone(),
-                    working_dir: job.working_dir.clone(),
+                    id: concrete.id,
+                    working_dir,
                     steps: compiled_steps,
                 },
             );
@@ -576,5 +674,76 @@ steps = [{ id = "s1", title = "S1", run = "echo hi", command = ["echo", "hi"] }]
             WorkflowFormat::Json
         );
         assert!(WorkflowDoc::format_from_extension(Some("yaml")).is_err());
+    }
+
+    #[test]
+    fn expands_matrix_jobs_interpolates_commands_and_rewrites_downstream_needs() {
+        let toml_input = r#"
+schema_version = 1
+title = "Matrix CI"
+description = "Cross-target tests"
+workers = 4
+
+[jobs.build]
+title = "Build"
+stage = "Build"
+is_test = false
+steps = [{ id = "b", title = "Build", run = "echo build" }]
+
+[jobs.test]
+title = "Test ${{ matrix.os }} / ${{ matrix.rust }}"
+stage = "Verify"
+needs = ["build"]
+if = "success() && matrix.os != 'skipme'"
+steps = [
+  { id = "run", title = "Run on ${{ matrix.os }}", run = "echo ${{ matrix.os }}-${{ matrix.rust }}", env = { TARGET = "${{ matrix.os }}" } },
+]
+
+[jobs.test.matrix]
+max_parallel = 2
+fail_fast = true
+
+[jobs.test.matrix.axes]
+os = ["linux", "macos"]
+rust = ["1.88", "stable"]
+
+[[jobs.test.matrix.exclude]]
+os = "macos"
+rust = "1.88"
+
+[jobs.summary]
+title = "Summary"
+stage = "Finalize"
+is_test = false
+needs = ["test"]
+if = "always()"
+steps = [{ id = "done", title = "Done", run = "echo done" }]
+"#;
+        let doc = WorkflowDoc::parse_toml(toml_input).unwrap();
+        let compiled = doc.compile().unwrap();
+        // 1 build + 3 matrix test jobs + 1 summary = 5 jobs.
+        assert_eq!(compiled.plan.topological_order().len(), 5);
+        let summary_spec = compiled.plan.job("summary").unwrap();
+        assert_eq!(
+            summary_spec.needs,
+            vec![
+                "test__linux_1-88",
+                "test__linux_stable",
+                "test__macos_stable"
+            ]
+        );
+        let linux_step = &compiled.jobs.get("test__linux_1-88").unwrap().steps[0];
+        assert_eq!(
+            linux_step.command,
+            StepCommand::Shell("echo linux-1.88".into())
+        );
+        assert_eq!(
+            linux_step.env.get("TARGET").map(String::as_str),
+            Some("linux")
+        );
+        let linux_dag = compiled.plan.job("test__linux_1-88").unwrap();
+        assert_eq!(linux_dag.matrix_group.as_deref(), Some("test"));
+        assert_eq!(linux_dag.matrix_max_parallel, Some(2));
+        assert_eq!(linux_dag.matrix_fail_fast, Some(true));
     }
 }

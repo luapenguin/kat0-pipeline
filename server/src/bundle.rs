@@ -6,9 +6,10 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use kat0_pipeline_engine::sha256;
 use kat0_pipeline_protocol::model::Snapshot;
 
-use crate::{RunResult, sha256};
+use crate::RunResult;
 
 const TEMPLATE: &str = include_str!("../assets/index.html");
 const PANEL_JS: &[u8] = include_bytes!("../assets/panel.js");
@@ -246,6 +247,8 @@ mod tests {
                     dependencies: vec![],
                     steps: vec![],
                     cases: vec![],
+                    matrix_group: None,
+                    matrix_values: Default::default(),
                 }],
             }],
         })

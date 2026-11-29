@@ -2,6 +2,8 @@
 
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
+use kat0_pipeline_engine::ShardSpec;
+
 use crate::{
     RunResult,
     prepare::OutputTarget,
@@ -26,6 +28,8 @@ OPTIONS:
     --output-dir <DIR>          Write index.html and snapshot.json directly into <DIR> (must be empty/new; mutually exclusive with --report-dir)
     --junit <FILE>              Also export results as JUnit XML to <FILE> (refuses overwriting existing files)
     --fail-fast                 Set KAT0_PIPELINE_FAIL_FAST=1 so producers stop on the first failure
+    --shard <K/N>               Set KAT0_PIPELINE_SHARD=<K/N> for deterministic sharded execution
+    --rerun-failed <SNAPSHOT>   Compute a rerun plan from a prior v2 snapshot and pass it via KAT0_PIPELINE_SELECTION_FILE
     --verbose                   Show individual step lines in terminal output
     --grace-ms <MS>             Loopback server grace period after completion (0..=60000, default 2000)
     --shutdown-grace-ms <MS>    Grace period after SIGINT/SIGTERM for child Cleanup (0..=120000, default 15000)
@@ -43,6 +47,8 @@ pub(super) struct RunCommand {
     pub(super) write_html: bool,
     pub(super) no_open: bool,
     pub(super) fail_fast: bool,
+    pub(super) shard: Option<ShardSpec>,
+    pub(super) rerun_failed: Option<PathBuf>,
     pub(super) verbose: bool,
     pub(super) grace: Duration,
     pub(super) shutdown_grace: Duration,
@@ -57,6 +63,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
     let mut write_html = true;
     let mut no_open = false;
     let mut fail_fast = false;
+    let mut shard: Option<ShardSpec> = None;
+    let mut rerun_failed: Option<PathBuf> = None;
     let mut verbose = false;
     let mut grace = DEFAULT_GRACE_PERIOD;
     let mut shutdown_grace = DEFAULT_SHUTDOWN_GRACE;
@@ -94,6 +102,21 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
             Some("--fail-fast") => {
                 fail_fast = true;
                 index += 1;
+            }
+            Some("--shard") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing <index>/<total> for --shard".to_owned())?;
+                shard = Some(ShardSpec::parse(raw).map_err(|error| error.to_string())?);
+                index += 2;
+            }
+            Some("--rerun-failed") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing snapshot path for --rerun-failed".to_owned())?;
+                rerun_failed = Some(PathBuf::from(value));
+                index += 2;
             }
             Some("--verbose") => {
                 verbose = true;
@@ -182,6 +205,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
         write_html,
         no_open,
         fail_fast,
+        shard,
+        rerun_failed,
         verbose,
         grace,
         shutdown_grace,
@@ -197,6 +222,8 @@ pub(super) async fn execute(parsed: RunCommand) -> RunResult {
     options.ui = parsed.ui;
     options.write_html = parsed.write_html;
     options.fail_fast = parsed.fail_fast;
+    options.shard = parsed.shard;
+    options.rerun_failed = parsed.rerun_failed;
     options.verbose = parsed.verbose;
     options.junit_path = parsed.junit_path;
     if parsed.no_open {

@@ -545,6 +545,8 @@ mod tests {
                             title: "Retry write explicitly".into(),
                         }],
                     }],
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
                 }],
             }],
         };

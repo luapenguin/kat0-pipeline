@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `kat0-pipeline-protocol`:
+  - Optional wire-compatible matrix metadata on `Job` (`matrix_group`, `matrix_values`) with bounded validation in `Definition::validate()`.
+  - `SkipReason::ShardExcluded` (`"shard excluded"`) and propagation of `JobFinished(Skipped)` reason to pending child cases/steps in `RunState`.
+  - `Snapshot::from_parts_with_attachments(...)` for constructing validated snapshots preserving evidence attachments.
+  - Protocol bounds in `limits.rs`: `MAX_MATRIX_AXES`, `MAX_MATRIX_VALUES_PER_AXIS`, `MAX_MATRIX_COMBINATIONS`, `MAX_MATRIX_KEY_BYTES`, `MAX_MATRIX_VALUE_BYTES`, `MAX_SHARDS`, and `MAX_MERGE_SNAPSHOTS`.
+- `kat0-pipeline-engine`:
+  - Deterministic matrix expansion (`MatrixSpec`, `ExpandedMatrixEntry`, `interpolate_matrix`) with `axes`, `include`, `exclude`, group-scoped `max_parallel` and `fail_fast`, collision-safe ASCII job IDs, `matrix.<key>` expression support in `Condition`/`EvalContext`, and automatic downstream `needs` fan-in rewriting in `WorkflowDoc::compile()`.
+  - Deterministic sharding (`ShardSpec`, `ShardStrategy::{RoundRobin, ConsistentHash, DurationWeighted}`, `assign_shard`, `durations_from_snapshot`) backed by zero-dependency RFC 6234 SHA-256 (`sha256::digest`).
+  - Failed-task rerun planning (`RerunSelection`, `compute_rerun_plan`, `compute_rerun_plan_for_dag`) selecting `Failed`/`Cancelled` items plus minimal transitive `needs` closure and `always()` cleanup jobs.
+  - Deterministic sharded snapshot merging (`merge_snapshots`) validating topology compatibility, aggregating executed rows/attachments/spans, and verifying v2 protocol invariants.
+- `kat0-pipeline-reporter`:
+  - Browser-agnostic scoped fixture registry (`fixtures::{Fixture, FixtureRegistry, FixturePlan, FixtureScope::{Run, Worker, Job, Case}, FixtureContext, FixtureScopeGuard}`) with topological dependency resolution, scope-hierarchy validation, and guaranteed LIFO asynchronous teardown (including mid-setup rollback).
+  - `PipelineHarness::matrix_job(...)` and CLI/env support for `--shard` (`KAT0_PIPELINE_SHARD`), `--shard-strategy`, `--shard-timings`, and `--rerun-failed` (`KAT0_PIPELINE_SELECTION_FILE`).
+- `kat0-pipeline-playwright`:
+  - Composable optional `Fixture` wrappers over native `playwright-rs` primitives (`BrowserKind`, `BrowserFixture`, `BrowserHandle`, `StorageStateFixture`, `ContextFixture`, `PageFixture`, `TraceOnFailureConfig`, and `with_trace_on_failure` guaranteeing `tracing().stop()` before `context.close()`).
+- `kat0-pipeline` CLI (`server`):
+  - New `kat0-pipeline merge <SNAPSHOT_1> [<SNAPSHOT_2> ...] [--output-dir <DIR> | --report-dir <DIR>] [--junit <FILE>] [--no-html]` subcommand.
+  - Added `--shard`, `--shard-strategy`, `--shard-timings`, and `--rerun-failed` to `kat0-pipeline exec`, and `--shard` + `--rerun-failed` environment propagation to `kat0-pipeline run`.
+- `kat0-pipeline-client`:
+  - Accessible collapsible `.matrix-group` containers in the DAG graph view (with dynamic SVG edge anchoring when collapsed/expanded) and `.matrix-tag` axis badges in job details.
+
+### Changed
+
+- `kat0-pipeline` CLI (`server`): removed duplicated `server/src/sha256.rs` module and reused `kat0_pipeline_engine::sha256::digest` for CSP script hashing.
+
 ## [0.3.1] - 2026-11-28
 
 ### Fixed

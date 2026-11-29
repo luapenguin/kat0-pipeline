@@ -24,6 +24,11 @@ When `kat0-pipeline run` launches a child command:
    ```text
    KAT0_PIPELINE_FAIL_FAST=1
    ```
+   When `kat0-pipeline run --shard <K/N>` or `--rerun-failed <SNAPSHOT>` is passed, the orchestrator sets:
+   ```text
+   KAT0_PIPELINE_SHARD=<K/N>
+   KAT0_PIPELINE_SELECTION_FILE=<path-to-temp-selection.json>
+   ```
 3. Child `stdout` and `stderr` are left untouched for human/CI diagnostics.
 4. The producer connects to the IPC endpoint and writes **UTF-8, `\n`-delimited JSON objects** (one event per line; no embedded `\n` or `\r` inside a record).
 5. Blank lines are ignored. Up to `32` concurrent connections are accepted on the same endpoint, though a single serialized connection (as used by `kat0-pipeline-reporter`) guarantees ordering. Connections that send oversized lines or exceed consecutive protocol error limits are closed immediately.
@@ -60,6 +65,13 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_JOB_OUTPUTS` | `64` | Maximum `KEY=VALUE` output entries recorded per job |
 | `MAX_OUTPUT_VALUE_BYTES` | `4,096` | Maximum UTF-8 byte length of a single job output value |
 | `MAX_WORKFLOW_BYTES` | `256 KiB` | Maximum declarative TOML/JSON workflow document size |
+| `MAX_MATRIX_AXES` | `8` | Maximum axes per matrix specification (`Job.matrix_values`) |
+| `MAX_MATRIX_VALUES_PER_AXIS` | `32` | Maximum distinct values per matrix axis |
+| `MAX_MATRIX_COMBINATIONS` | `64` | Maximum expanded combinations per matrix template job |
+| `MAX_MATRIX_KEY_BYTES` | `64` | Maximum UTF-8 byte length of a matrix axis key |
+| `MAX_MATRIX_VALUE_BYTES` | `128` | Maximum UTF-8 byte length of a matrix axis value |
+| `MAX_SHARDS` | `256` | Maximum total shard count (`1..=256`) |
+| `MAX_MERGE_SNAPSHOTS` | `256` | Maximum shard snapshot files accepted by `kat0-pipeline merge` |
 
 ---
 
@@ -70,7 +82,7 @@ A pipeline `Definition` is a directed acyclic graph organized into ordered stage
 ```text
 Definition
  └── Column[] (stages, left-to-right)
-      └── Job[] (id, title, is_test, dependencies[], steps[], cases[])
+      └── Job[] (id, title, is_test, dependencies[], steps[], cases[], matrix_group?, matrix_values?)
            ├── Step[] (direct steps on the job)
            └── Case[] (nested test cases: id, title, steps[])
                 └── Step[] (steps inside a case)
@@ -78,6 +90,8 @@ Definition
 
 - Every `Job.id` is unique across the entire `Definition`.
 - Every `Job.dependencies` entry must reference a `Job.id` declared in a **strictly earlier** column (guaranteeing acyclicity).
+- Optional `Job.matrix_group` and `Job.matrix_values` tag jobs expanded from a matrix template so UI panels can group them collapsibly and display axis badges while remaining 100% backward compatible when omitted.
+- Structured `SkipReason` values accepted on `skipped` transitions: `condition_false`, `dependency_failed`, `fail_fast`, `filtered`, and `shard_excluded`.
 - `is_test: true` includes the job in the **Jobs**, **Failed Jobs**, and **Tests** tabs.
 - Unknown JSON fields are rejected (`deny_unknown_fields`).
 

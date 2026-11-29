@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     limits::{
-        MAX_CASES_PER_JOB, MAX_COLUMNS, MAX_JOBS, MAX_STEPS_PER_CONTAINER, MAX_TOTAL_CASES,
+        MAX_CASES_PER_JOB, MAX_COLUMNS, MAX_ID_BYTES, MAX_JOBS, MAX_MATRIX_AXES,
+        MAX_MATRIX_KEY_BYTES, MAX_MATRIX_VALUE_BYTES, MAX_STEPS_PER_CONTAINER, MAX_TOTAL_CASES,
         MAX_TOTAL_STEPS,
     },
     v2::{WireError, validate_snapshot},
@@ -110,6 +111,12 @@ pub struct Job {
     /// Optional nested test cases belonging to this job.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cases: Vec<Case>,
+    /// Optional logical matrix group identifier shared by jobs expanded from one matrix template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix_group: Option<String>,
+    /// Optional matrix axis key/value assignments for jobs expanded from a matrix.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub matrix_values: BTreeMap<String, String>,
 }
 
 /// A nested test case belonging to a [`Job`].
@@ -188,6 +195,7 @@ impl Definition {
                         "Pipeline definition exceeds maximum of {MAX_JOBS} jobs"
                     )));
                 }
+                validate_matrix_metadata(&job.id, job.matrix_group.as_deref(), &job.matrix_values)?;
                 validate_step_ids(&job.id, &job.steps)?;
                 total_steps = total_steps.saturating_add(job.steps.len());
                 if total_steps > MAX_TOTAL_STEPS {
@@ -271,6 +279,41 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+fn validate_matrix_metadata(
+    job_id: &str,
+    matrix_group: Option<&str>,
+    matrix_values: &BTreeMap<String, String>,
+) -> Result<(), DefinitionError> {
+    if let Some(group) = matrix_group
+        && (!valid_id(group) || group.len() > MAX_ID_BYTES)
+    {
+        return Err(DefinitionError(format!(
+            "Invalid matrix_group {group:?} on job {job_id:?}"
+        )));
+    }
+    if matrix_values.len() > MAX_MATRIX_AXES {
+        return Err(DefinitionError(format!(
+            "Job {job_id:?} exceeds maximum of {MAX_MATRIX_AXES} matrix axes"
+        )));
+    }
+    for (key, value) in matrix_values {
+        if !valid_id(key) || key.len() > MAX_MATRIX_KEY_BYTES {
+            return Err(DefinitionError(format!(
+                "Invalid matrix axis key {key:?} on job {job_id:?}"
+            )));
+        }
+        if value.trim().is_empty()
+            || value.len() > MAX_MATRIX_VALUE_BYTES
+            || value.chars().any(char::is_control)
+        {
+            return Err(DefinitionError(format!(
+                "Invalid matrix axis value for {key:?} on job {job_id:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Error returned when a [`Definition`] violates structural, ID, or dependency invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefinitionError(String);
@@ -296,6 +339,8 @@ pub enum SkipReason {
     FailFast,
     /// Skipped because it did not match `--filter` or rerun selection.
     Filtered,
+    /// Skipped because it was assigned to a different deterministic execution shard.
+    ShardExcluded,
 }
 
 impl SkipReason {
@@ -306,6 +351,7 @@ impl SkipReason {
             Self::DependencyFailed => "dependency failed",
             Self::FailFast => "fail-fast",
             Self::Filtered => "filtered",
+            Self::ShardExcluded => "shard excluded",
         }
     }
 }
@@ -575,12 +621,23 @@ impl Snapshot {
         elapsed_ms: u64,
         jobs: BTreeMap<String, JobState>,
     ) -> Result<Self, WireError> {
+        Self::from_parts_with_attachments(definition, status, elapsed_ms, jobs, Vec::new())
+    }
+
+    /// Constructs a validated [`Snapshot`] including validated evidence attachments.
+    pub fn from_parts_with_attachments(
+        definition: Definition,
+        status: Status,
+        elapsed_ms: u64,
+        jobs: BTreeMap<String, JobState>,
+        attachments: Vec<AttachmentRecord>,
+    ) -> Result<Self, WireError> {
         let snapshot = Self {
             definition,
             status,
             elapsed_ms,
             jobs,
-            attachments: Vec::new(),
+            attachments,
         };
         validate_snapshot(&snapshot)?;
         Ok(snapshot)
@@ -803,6 +860,8 @@ mod tests {
                 title: "Check".into(),
             }],
             cases: vec![],
+            matrix_group: None,
+            matrix_values: BTreeMap::new(),
         };
         Definition {
             title: "Sample flow".into(),
@@ -877,6 +936,8 @@ mod tests {
                             steps: vec![],
                         },
                     ],
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
                 }],
             }],
         };
@@ -950,6 +1011,8 @@ mod tests {
                                 steps: vec![],
                             },
                         ],
+                        matrix_group: None,
+                        matrix_values: BTreeMap::new(),
                     },
                     Job {
                         id: "performance".into(),
@@ -958,6 +1021,8 @@ mod tests {
                         dependencies: vec![],
                         steps: vec![],
                         cases: vec![],
+                        matrix_group: None,
+                        matrix_values: BTreeMap::new(),
                     },
                 ],
             }],
@@ -1079,6 +1144,8 @@ mod tests {
             dependencies: vec![],
             steps: vec![],
             cases: vec![],
+            matrix_group: None,
+            matrix_values: BTreeMap::new(),
         };
 
         // Exceeding MAX_COLUMNS.
@@ -1126,6 +1193,8 @@ mod tests {
                             steps: vec![],
                         })
                         .collect(),
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
                 }],
             }],
         };
@@ -1149,6 +1218,8 @@ mod tests {
                         })
                         .collect(),
                     cases: vec![],
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
                 }],
             }],
         };
@@ -1175,6 +1246,8 @@ mod tests {
                                 steps: vec![],
                             })
                             .collect(),
+                        matrix_group: None,
+                        matrix_values: BTreeMap::new(),
                     })
                     .collect(),
             }],
@@ -1201,6 +1274,8 @@ mod tests {
                             })
                             .collect(),
                         cases: vec![],
+                        matrix_group: None,
+                        matrix_values: BTreeMap::new(),
                     })
                     .collect(),
             }],

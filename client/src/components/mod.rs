@@ -4,7 +4,7 @@ use kat0_pipeline_protocol::model::{SkipReason, Snapshot, Status};
 use leptos::prelude::*;
 
 mod buttons;
-mod icons;
+pub(crate) mod icons;
 mod tabbar;
 
 pub(crate) use buttons::{JobButton, button_id};
@@ -95,6 +95,6 @@ pub(crate) fn duration_text(ms: Option<u64>) -> String {
     }
 }
 
-fn aria(value: bool) -> &'static str {
+pub(crate) fn aria(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
