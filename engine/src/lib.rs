@@ -47,6 +47,7 @@ pub mod adapter;
 pub mod artifact;
 pub mod cron;
 pub mod dag;
+pub mod distributed;
 pub mod error;
 pub mod expr;
 pub mod flaky;
@@ -77,6 +78,14 @@ pub use cron::{
     CronSchedule, CronTriggerSpec, MisfirePolicy, OverlapPolicy, parse_timezone_offset,
 };
 pub use dag::{DagJobSpec, DagPlan, DagScheduler, JobOutcome, ScheduleAction, SchedulerOptions};
+pub use distributed::{
+    AgentHeartbeatRequest, AgentHeartbeatResponse, AgentInfo, AgentRegisterRequest,
+    AgentRegisterResponse, ArtifactDownloadAssignment, CompletedDistributedRun, CoordinatorConfig,
+    DistributedStepCommand, DistributedStepSpec, ExpiredLeaseEvent, HubCoordinator, JobAssignment,
+    LeaseCompleteRequest, LeaseEventBatchRequest, LeasePollResponse, PollAssignmentResult,
+    ReapLeasesResult, RunStatusResponse, SubmitRunRequest, SubmitRunResponse, labels_match,
+    validate_job_labels, validate_runner_label,
+};
 pub use error::EngineError;
 pub use expr::{Condition, EvalContext};
 pub use flaky::{

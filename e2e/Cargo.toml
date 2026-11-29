@@ -8,15 +8,22 @@ repository.workspace = true
 publish = false
 
 [dev-dependencies]
+kat0-pipeline-agent.workspace = true
+kat0-pipeline-engine.workspace = true
+kat0-pipeline-hub.workspace = true
 kat0-pipeline-playwright.workspace = true
+kat0-pipeline-protocol.workspace = true
+kat0-pipeline-store.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = [
   "fs",
   "io-util",
   "macros",
+  "net",
   "process",
   "rt-multi-thread",
+  "sync",
   "time",
 ] }
 

@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- `kat0-pipeline-protocol`:
+  - Etapa 6 distributed runner quotas in `limits.rs`: `MAX_JOB_LABELS`, `MAX_AGENT_LABELS`, `MAX_LABEL_BYTES`, `MAX_REGISTERED_AGENTS`, `MAX_ACTIVE_DISTRIBUTED_RUNS`, `MAX_HUB_BODY_BYTES`, `MAX_LEASE_EVENT_BATCH`, `DEFAULT_LEASE_TTL_MS`, and `DEFAULT_HEARTBEAT_INTERVAL_MS`.
+- `kat0-pipeline-engine`:
+  - Added declarative `runs_on` runner capability labels to `WorkflowJob` and `CompiledJob` (with matrix and reusable-workflow interpolation and validation).
+  - Added pure Layer 1 distributed control-plane coordination engine (`distributed::{HubCoordinator, CoordinatorConfig, AgentRegisterRequest, AgentRegisterResponse, AgentHeartbeatRequest, AgentHeartbeatResponse, JobAssignment, DistributedStepSpec, DistributedStepCommand, ArtifactDownloadAssignment, LeasePollResponse, LeaseEventBatchRequest, LeaseCompleteRequest, SubmitRunRequest, SubmitRunResponse, RunStatusResponse, AgentInfo, CompletedDistributedRun, ExpiredLeaseEvent, PollAssignmentResult, ReapLeasesResult, labels_match, validate_runner_label, validate_job_labels}`) with least-privilege secret/artifact scope enforcement, lease expiration/re-dispatch, and distributed cancellation.
+- `kat0-pipeline-store`:
+  - Implemented `SecretProvider` for `ChainedSecretProvider` to enable composable secret brokering in `kat0-pipeline-hub`.
+- `kat0-pipeline-hub` *(new opt-in Layer 3 distributed control plane)*:
+  - Standalone Axum + Hyper + `rustls`/`tokio-rustls` (`ring`, zero OpenSSL, `#![forbid(unsafe_code)]`) coordinator supporting TLS 1.3 and mandatory mutual TLS (`--tls-client-ca` + `WebPkiClientVerifier`), registration tokens exchanged for rotatable 256-bit `agent_token`s, ephemeral per-lease `lease_token`s, CAS artifact brokering (restricted to upstream `needs` digests), least-privilege secret brokering, live NDJSON v3 SSE aggregation (`GET /v1/runs/{run_id}/events`), background lease reaper with automatic re-dispatch, and SQLite `HistoryStore` persistence.
+- `kat0-pipeline-agent` *(new opt-in Layer 3 outbound-only worker)*:
+  - Outbound-only HTTP/TLS/mTLS worker (zero inbound ports) advertising capability labels (`--label`), executing leased jobs inside private `0700` ephemeral workspaces with Unix process-group isolation, verifying downloaded artifact SHA-256 digests, redacting secrets from outputs, streaming real-time NDJSON v3 step events to the hub, and draining gracefully on `SIGTERM` or hub-initiated cancellation.
+- `e2e/` & `fuzz/`:
+  - Added `e2e/tests/distributed_runners.rs` verifying `1 Hub + N Agents` over real loopback mTLS (mTLS client-cert enforcement, parallel label-routed DAG, cross-agent CAS artifact handoff, least-privilege secret isolation & zero leakage, simulated agent crash recovery via lease expiration/re-dispatch, and distributed cancellation).
+  - Added `fuzz/fuzz_targets/distributed_protocol.rs` covering all distributed RPC DTOs and runner label validation.
+- `xtask` & CI:
+  - Extended `xtask check-policy`, `xtask ci`, and `.github/workflows/ci.yml` across all 12 workspace crates (9 publishable crates, MSRV `1.89`, strict Layer 3 isolation for `hub` and `agent`).
+
 ## [0.7.0] - 2026-11-29
 
 ### Added

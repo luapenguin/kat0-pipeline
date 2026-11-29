@@ -1024,6 +1024,7 @@ dependencies = [
  "pin-project-lite",
  "smallvec",
  "tokio",
+ "want",
 ]
 
 [[package]]
@@ -1245,6 +1246,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kat0-pipeline-agent"
+version = "0.7.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kat0-pipeline-engine",
+ "kat0-pipeline-protocol",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "kat0-pipeline-client"
 version = "0.7.0"
 dependencies = [
@@ -1279,7 +1300,12 @@ dependencies = [
 name = "kat0-pipeline-e2e"
 version = "0.7.0"
 dependencies = [
+ "kat0-pipeline-agent",
+ "kat0-pipeline-engine",
+ "kat0-pipeline-hub",
  "kat0-pipeline-playwright",
+ "kat0-pipeline-protocol",
+ "kat0-pipeline-store",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1294,6 +1320,29 @@ dependencies = [
  "serde_json",
  "toml",
  "zeroize",
+]
+
+[[package]]
+name = "kat0-pipeline-hub"
+version = "0.7.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hyper",
+ "hyper-util",
+ "kat0-pipeline-engine",
+ "kat0-pipeline-protocol",
+ "kat0-pipeline-store",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -2671,6 +2720,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-tungstenite"
 version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2778,6 +2837,12 @@ checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
 ]
+
+[[package]]
+name = "try-lock"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tungstenite"
@@ -2972,6 +3037,15 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "want"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
+dependencies = [
+ "try-lock",
 ]
 
 [[package]]

@@ -20,7 +20,7 @@ type TaskResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const SPDX_HEADER: &str = "// SPDX-License-Identifier: AGPL-3.0-only";
 
-const SOURCE_ROOTS: [&str; 11] = [
+const SOURCE_ROOTS: [&str; 13] = [
     "protocol",
     "engine",
     "reporter",
@@ -29,6 +29,8 @@ const SOURCE_ROOTS: [&str; 11] = [
     "client",
     "server",
     "daemon",
+    "hub",
+    "agent",
     "xtask",
     "e2e",
     "fuzz",
@@ -208,7 +210,7 @@ fn validate_metadata_boundaries(metadata: &CargoMetadata) -> TaskResult<usize> {
         ],
         &["axum", "leptos"],
     );
-    // Layer 3: host CLI/HTTP/SSE server (strictly free of leptos, playwright-rs, and daemon).
+    // Layer 3: host CLI/HTTP/SSE server (strictly free of leptos, playwright-rs, daemon, hub, agent).
     check_crate(
         "kat0-pipeline",
         &[
@@ -221,9 +223,11 @@ fn validate_metadata_boundaries(metadata: &CargoMetadata) -> TaskResult<usize> {
             "playwright-rs",
             "kat0-pipeline-playwright",
             "kat0-pipeline-daemon",
+            "kat0-pipeline-hub",
+            "kat0-pipeline-agent",
         ],
     );
-    // Layer 3: opt-in cron & webhook daemon (strictly free of CLI server, leptos, and playwright-rs).
+    // Layer 3: opt-in cron & webhook daemon (strictly free of CLI server, hub, agent, leptos, playwright-rs).
     check_crate(
         "kat0-pipeline-daemon",
         &[
@@ -235,6 +239,42 @@ fn validate_metadata_boundaries(metadata: &CargoMetadata) -> TaskResult<usize> {
             "kat0-pipeline",
             "kat0-pipeline-playwright",
             "kat0-pipeline-client",
+            "kat0-pipeline-hub",
+            "kat0-pipeline-agent",
+            "leptos",
+            "playwright-rs",
+        ],
+    );
+    // Layer 3: opt-in distributed control plane hub (Layers 0-2 only; no CLI server, daemon, agent, leptos, playwright).
+    check_crate(
+        "kat0-pipeline-hub",
+        &[
+            "kat0-pipeline-protocol",
+            "kat0-pipeline-engine",
+            "kat0-pipeline-store",
+        ],
+        &[
+            "kat0-pipeline",
+            "kat0-pipeline-daemon",
+            "kat0-pipeline-agent",
+            "kat0-pipeline-playwright",
+            "kat0-pipeline-client",
+            "leptos",
+            "playwright-rs",
+        ],
+    );
+    // Layer 3: opt-in outbound-only distributed worker agent (Layers 0-1 only; no axum, store, hub, server, daemon, leptos, playwright).
+    check_crate(
+        "kat0-pipeline-agent",
+        &["kat0-pipeline-protocol", "kat0-pipeline-engine"],
+        &[
+            "kat0-pipeline",
+            "kat0-pipeline-store",
+            "kat0-pipeline-daemon",
+            "kat0-pipeline-hub",
+            "kat0-pipeline-playwright",
+            "kat0-pipeline-client",
+            "axum",
             "leptos",
             "playwright-rs",
         ],
@@ -254,7 +294,7 @@ fn validate_metadata_boundaries(metadata: &CargoMetadata) -> TaskResult<usize> {
         )
         .into());
     }
-    Ok(8)
+    Ok(10)
 }
 
 #[cfg(test)]
@@ -334,12 +374,26 @@ mod tests {
                     ],
                 ),
                 pkg(
+                    "kat0-pipeline-hub",
+                    &[
+                        "kat0-pipeline-protocol",
+                        "kat0-pipeline-engine",
+                        "kat0-pipeline-store",
+                        "axum",
+                        "tokio",
+                    ],
+                ),
+                pkg(
+                    "kat0-pipeline-agent",
+                    &["kat0-pipeline-protocol", "kat0-pipeline-engine", "tokio"],
+                ),
+                pkg(
                     "kat0-pipeline-client",
                     &["kat0-pipeline-protocol", "leptos"],
                 ),
             ],
         };
-        assert_eq!(validate_metadata_boundaries(&valid).unwrap(), 8);
+        assert_eq!(validate_metadata_boundaries(&valid).unwrap(), 10);
 
         let mut broken_engine = valid;
         broken_engine.packages[1]

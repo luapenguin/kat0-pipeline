@@ -69,3 +69,10 @@ path = "fuzz_targets/cron_and_webhooks.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "distributed_protocol"
+path = "fuzz_targets/distributed_protocol.rs"
+test = false
+doc = false
+bench = false

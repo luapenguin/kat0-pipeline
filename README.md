@@ -6,7 +6,7 @@ Live terminal and browser pipeline runner, NDJSON v3 event protocol, and standal
 
 ## Workspace layout
 
-This workspace contains ten crates sharing a single `Cargo.lock` and producing the core CLI binary (`kat0-pipeline`) plus the opt-in scheduler/webhook daemon (`kat0-pipeline-daemon`):
+This workspace contains twelve crates sharing a single `Cargo.lock` and producing the core CLI binary (`kat0-pipeline`) plus opt-in `kat0-pipeline-daemon`, `kat0-pipeline-hub`, and `kat0-pipeline-agent` binaries:
 
 - [`protocol`](protocol/src/lib.rs) (`kat0-pipeline-protocol`): pure `serde` library with zero I/O or async runtime dependencies. Defines the hierarchical `Job -> Case -> Step` model (`Definition`, `Snapshot`, `RunSummary`, `Status` including `Cancelled`, `FailureKind`, `SkipReason`, `AttemptRecord`, `Attachment`), `PipelineBuilder`, size/security quotas, v2 snapshot codec (with verified root `summary` including `cases_flaky` and `retries_total`), and NDJSON v3 event/reducer state machine with bounded retries.
 - [`engine`](engine/src/lib.rs) (`kat0-pipeline-engine`): pure, I/O-free orchestration domain engine (Layer 1) with zero Tokio or browser dependencies. Provides arbitrary acyclic DAG planning and automatic topological stage layout (`DagPlan`, `DagScheduler`), safe bounded conditional expressions (`Condition`, `EvalContext` including `matrix.<key>`), deterministic retry policies and budgets (`RetryPolicy`, `BackoffStrategy`, `RetryBudget`), deterministic matrix expansion (`MatrixSpec`), sharding (`ShardSpec`, `ShardStrategy::{RoundRobin, ConsistentHash, DurationWeighted}`), failed-task rerun planning (`compute_rerun_plan`), snapshot merging (`merge_snapshots`), step adapter contracts (`StepAdapter`, `AdapterManifest`, `ExternalAdapterConfig`, `AdapterRequest`/`AdapterResponse`), reusable workflow resolution with SHA-256 lockfile verification (`resolve_workflow`, `WorkflowLockfile`), artifact handoff specs (`ArtifactStore`, `JobArtifactsSpec`), and the declarative TOML (primary) + JSON (secondary) workflow compiler (`WorkflowDoc`).
@@ -15,6 +15,8 @@ This workspace contains ten crates sharing a single `Cargo.lock` and producing t
 - [`playwright`](playwright/src/lib.rs) (`kat0-pipeline-playwright`): optional, independent adapter crate isolating `playwright-rs` error classification (`classify_error`, `assertion_error`, `startup_error`), `StepAdapter` integration (`PlaywrightAdapter`), browser-agnostic context/page lifecycle helpers (`with_context<T>`, `with_page<T>`), composable `Fixture` wrappers (`BrowserFixture`, `StorageStateFixture`, `ContextFixture`, `PageFixture`, `with_trace_on_failure`), and Firefox session/pinned-binary helpers (`FirefoxSession::launch`, `FirefoxSession::pinned_executable`).
 - [`server`](server/src/main.rs) (`kat0-pipeline`): host-only CLI binary (`run`, `exec`, `watch`, `merge`, `export`, `history`, `stats`, `vault`, `sample`, `import`, `serve`) with built-in (`exec`, `ndjson`, `http`) and SHA-256-pinned external adapters, reusable workflow lockfile verification, CAS artifact handoffs (`GET /artifacts/{sha256}/{filename}` with `Content-Disposition: attachment`), and embedded WASM/JS/CSS panel assets (no `leptos`, `playwright-rs`, or external webhook listener dependency; loopback-only `127.0.0.1`).
 - [`daemon`](daemon/src/lib.rs) (`kat0-pipeline-daemon`): opt-in Layer 3 cron scheduler and signed webhook ingestion service (Axum + Tokio + SQLite) verifying GitHub (`X-Hub-Signature-256`), GitLab (`X-Gitlab-Token`), and Generic (`X-Kat0-Timestamp` + `X-Kat0-Signature-256`) webhooks in constant time with SQLite anti-replay deduplication, rate limiting, bounded queue backpressure, persistent cron watermarks (`overlap`/`misfire`), and graceful shutdown draining.
+- [`hub`](hub/src/lib.rs) (`kat0-pipeline-hub`): opt-in Layer 3 distributed control plane with TLS 1.3 / mTLS (`rustls` + `ring`, zero OpenSSL), runner label matching (`runs_on`), heartbeats, expiring job leases with automatic re-dispatch, least-privilege CAS artifact and secret brokering, and real-time NDJSON v3 SSE aggregation.
+- [`agent`](agent/src/lib.rs) (`kat0-pipeline-agent`): opt-in Layer 3 outbound-only distributed worker (zero inbound ports) connecting over TLS/mTLS (`rustls`), executing leased jobs inside isolated ephemeral `0700` workspaces with Unix process groups, SHA-256 artifact verification, secret redaction, and graceful drain on `SIGTERM` or distributed cancellation.
 - [`client`](client/src/lib.rs) (`kat0-pipeline-client`, `publish = false`): Leptos CSR WASM panel rendering live SSE (`/events`, `/snapshot` resync), collapsible matrix job groups, matrix axis badges, `Cancelled` status, `Flaky` badges, prior retry attempts, structured skip reasons, evidence attachments, and standalone offline reports.
 - [`xtask`](xtask/src/main.rs) (`publish = false`): reproducible build and SHA-256 verification of the embedded panel assets under [`server/assets/`](server/assets/).
 - [`e2e`](e2e/README.md) (`kat0-pipeline-e2e`, `publish = false`): Firefox browser verification suite for the offline report, live SSE viewer, orchestrated `run`, and declarative `exec` workflows.
@@ -110,6 +112,25 @@ KAT0_GITHUB_WEBHOOK_SECRET="..." cargo run --locked -p kat0-pipeline-daemon -- \
   --workflow kat0-pipeline.toml \
   --history-db .kat0/history.db \
   --bind 127.0.0.1:8787
+```
+
+### Opt-in distributed runners (`kat0-pipeline-hub` + `kat0-pipeline-agent`)
+
+```sh
+# Control plane with mTLS and CAS artifact broker
+KAT0_HUB_ADMIN_TOKEN="..." KAT0_HUB_REGISTRATION_TOKEN="..." \
+  cargo run --locked -p kat0-pipeline-hub -- \
+  --artifact-store .kat0/cas \
+  --history-db .kat0/history.db \
+  --tls-cert certs/server.crt --tls-key certs/server.key --tls-client-ca certs/ca.crt \
+  --bind 127.0.0.1:8844
+
+# Outbound-only worker agent (zero inbound ports) advertising capability labels
+KAT0_HUB_REGISTRATION_TOKEN="..." \
+  cargo run --locked -p kat0-pipeline-agent -- \
+  --hub https://127.0.0.1:8844 \
+  --name worker-linux-1 --label linux --label x86_64 \
+  --ca-cert certs/ca.crt --client-cert certs/client.crt --client-key certs/client.key
 ```
 
 ### Merge sharded snapshots (`merge`)

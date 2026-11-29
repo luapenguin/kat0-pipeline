@@ -779,6 +779,11 @@ fn interpolate_job_inputs(
         uses: None,
         with: BTreeMap::new(),
         secrets: job.secrets.clone(),
+        runs_on: job
+            .runs_on
+            .iter()
+            .map(|label| interpolate_inputs(label, inputs))
+            .collect(),
         artifacts,
         steps,
     }
