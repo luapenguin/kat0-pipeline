@@ -460,11 +460,13 @@ async fn run_compiled_job(
     tx: &mpsc::Sender<WorkerMsg>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> JobOutcome {
-    let output_file = match tempfile::Builder::new().prefix("kat0-output-").tempfile() {
-        Ok(file) => file,
+    // Use a private temporary directory so the output file is never held open by the parent
+    // process (which causes sharing violations on Windows when child shells append to it).
+    let output_dir = match tempfile::Builder::new().prefix("kat0-output-").tempdir() {
+        Ok(dir) => dir,
         Err(_) => return JobOutcome::failed(ProtocolFailureKind::Startup),
     };
-    let output_path = output_file.path().to_path_buf();
+    let output_path = output_dir.path().join("outputs.env");
 
     let cwd = match &job.working_dir {
         Some(rel) => workspace_root.join(rel),
@@ -592,9 +594,10 @@ async fn run_single_step(
         StepCommand::Shell(script) => {
             #[cfg(windows)]
             let command = {
-                let mut c = Command::new("cmd");
-                c.args(["/C", script]);
-                c
+                use std::os::windows::process::CommandExt as _;
+                let mut std_cmd = std::process::Command::new("cmd");
+                std_cmd.arg("/C").raw_arg(script);
+                Command::from(std_cmd)
             };
             #[cfg(not(windows))]
             let command = {
@@ -770,12 +773,16 @@ mod tests {
         let report_dir = dir.path().join("report");
         let junit_path = dir.path().join("junit.xml");
 
-        let marker_str = marker.to_str().unwrap().replace('\\', "/");
         #[cfg(not(windows))]
-        let (emit_cmd, flaky_cmd) = (
-            r#"echo target=staging >> "$KAT0_PIPELINE_OUTPUT""#.to_owned(),
-            format!("if [ -f '{marker_str}' ]; then exit 0; else touch '{marker_str}'; exit 1; fi"),
-        );
+        let (emit_cmd, flaky_cmd) = {
+            let marker_str = marker.to_str().unwrap().replace('\\', "/");
+            (
+                r#"echo target=staging >> "$KAT0_PIPELINE_OUTPUT""#.to_owned(),
+                format!(
+                    "if [ -f '{marker_str}' ]; then exit 0; else touch '{marker_str}'; exit 1; fi"
+                ),
+            )
+        };
         #[cfg(windows)]
         let (emit_cmd, flaky_cmd) = {
             let win_marker = marker.display().to_string();
