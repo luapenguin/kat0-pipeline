@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-28
+
+### Fixed
+
+- `kat0-pipeline` CLI (`exec` on Windows):
+  - Store per-job `KAT0_PIPELINE_OUTPUT` files inside a private temporary directory instead of holding an open `NamedTempFile` handle in the parent process, preventing Windows file-sharing violations when child shells append outputs.
+  - Invoke `cmd /C` using `std::os::windows::process::CommandExt::raw_arg` (safe, zero `unsafe`) so embedded quotes in workflow shell commands are not escaped with backslashes.
+
 ## [0.3.0] - 2026-11-28
 
 ### Added
