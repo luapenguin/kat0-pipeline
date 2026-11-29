@@ -8,6 +8,7 @@ members = [
   "playwright",
   "client",
   "server",
+  "daemon",
   "xtask",
   "e2e",
 ]

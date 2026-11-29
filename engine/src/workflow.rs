@@ -19,6 +19,7 @@ use crate::{
     matrix::{MatrixSpec, interpolate_matrix},
     retry::{BackoffStrategy, RetryBudget, RetryPolicy},
     reusable::{WorkflowInputSpec, WorkflowOutputSpec},
+    trigger::WorkflowTriggers,
 };
 
 /// Current declarative workflow schema version.
@@ -216,6 +217,9 @@ pub struct WorkflowDoc {
     /// Pinned external process adapters declared for steps using `adapter = "<name>"`.
     #[serde(default)]
     pub adapters: BTreeMap<String, ExternalAdapterConfig>,
+    /// Declarative cron schedules and inbound webhook routing rules.
+    #[serde(default)]
+    pub triggers: WorkflowTriggers,
     /// Jobs keyed by unique ASCII job ID.
     pub jobs: BTreeMap<String, WorkflowJob>,
 }
@@ -292,6 +296,8 @@ pub struct CompiledWorkflow {
     pub env: BTreeMap<String, String>,
     /// Validated pinned external process adapters referenced by steps.
     pub adapters: BTreeMap<String, ExternalAdapterConfig>,
+    /// Validated cron schedules and webhook triggers declared by this workflow.
+    pub triggers: WorkflowTriggers,
     /// Compiled execution details keyed by job ID.
     pub jobs: BTreeMap<String, CompiledJob>,
 }
@@ -352,6 +358,7 @@ impl WorkflowDoc {
         if self.jobs.is_empty() {
             return Err(EngineError::new("Workflow must define at least one job"));
         }
+        self.triggers.validate()?;
         for (adapter_name, adapter_cfg) in &self.adapters {
             if builtin_adapter_manifest(adapter_name).is_some() {
                 return Err(EngineError::new(format!(
@@ -597,6 +604,7 @@ impl WorkflowDoc {
             vars: self.vars.clone(),
             env: self.env.clone(),
             adapters: self.adapters.clone(),
+            triggers: self.triggers.clone(),
             jobs: compiled_jobs,
         })
     }

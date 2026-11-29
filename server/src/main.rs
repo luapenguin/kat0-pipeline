@@ -18,6 +18,7 @@ mod signal;
 mod sse;
 mod ui;
 mod validate;
+mod watch;
 mod wire;
 
 pub(crate) type RunResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

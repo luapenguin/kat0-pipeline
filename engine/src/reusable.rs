@@ -488,6 +488,7 @@ fn resolve_recursive(
         vars: doc.vars.clone(),
         env: doc.env.clone(),
         adapters: merged_adapters,
+        triggers: doc.triggers.clone(),
         jobs: expanded_jobs,
     })
 }

@@ -333,3 +333,19 @@ Step `result.status` accepts `"passed"`, `"failed"` (with `"kind": "startup" | "
   - Informational annotations (`[[cases]] job_id, case_id, reason`) evaluated in `stats --flaky [--window 20] [--quarantine-file <FILE>]`; never silences real run failures (*Secure by Default*).
 - **Encrypted Local Vault Envelope (`schema_version = 1`, JSON):**
   - Authenticated `ChaCha20-Poly1305` AEAD with `PBKDF2-HMAC-SHA256` (`100_000` default iterations, 16-byte OS CSPRNG salt, 12-byte OS CSPRNG nonce, AAD `kat0-pipeline-vault-v1`), `0600` Unix permissions, symlink rejection, and zeroized key/plaintext memory (`MAX_VAULT_SECRETS = 256`, `MAX_VAULT_FILE_BYTES = 4 MiB`).
+
+---
+
+## 9. Declarative Triggers, Cron Schedules & Signed Webhooks (`v0.7` extensions)
+
+- **Workflow `triggers` block (`WorkflowDoc.triggers`, `#[serde(deny_unknown_fields)]`):**
+  - `[[triggers.schedule]]`: `id` (optional ASCII), `cron` (5-field POSIX or `@hourly`/`@daily`/`@weekly`/`@monthly`/`@yearly`, `<= 128 B`), `timezone` (`"UTC"`, `"Z"`, or fixed `"+HH:MM"`/`"-HH:MM"` in `-12:00..=+14:00`), `overlap` (`"forbid"` | `"allow"` | `"cancel_previous"`), `misfire` (`"coalesce"` | `"skip"`). Bounded by `MAX_WORKFLOW_SCHEDULES = 32`.
+  - `[[triggers.webhooks]]`: `id`, `provider` (`"github"` | `"gitlab"` | `"generic"`), `events` (`"push"`, `"pull_request"`, `"tag"`, `"webhook_custom"`), `branches`, `tags`, `paths` (linear-time glob patterns), optional `secret_env`. Bounded by `MAX_WORKFLOW_WEBHOOKS = 32` and `MAX_TRIGGER_FILTERS = 32`.
+- **Expression Context (`event.<KEY>`):**
+  - `Condition` expressions may reference `event.<KEY>` (bounded by `MAX_WEBHOOK_EVENT_FIELDS = 32`, `MAX_WEBHOOK_EVENT_VALUE_BYTES = 1024`, control-character stripped), populated via `--event KEY=VALUE`, `--event-file <JSON>`, `kat0-pipeline watch`, or `kat0-pipeline-daemon`.
+- **SQLite Migration v2 (`cron_state` & `webhook_deliveries`):**
+  - `cron_state` persists `last_fired_secs` per schedule key so daemon restarts never trigger duplicate ticks.
+  - `webhook_deliveries` atomically claims delivery IDs with TTL expiration to block replays (`409 Conflict`).
+- **Daemon Webhook Endpoints (`kat0-pipeline-daemon`):**
+  - `GET /healthz` (`200 OK`), `POST /webhooks/github` (`X-Hub-Signature-256`, `X-GitHub-Event`, `X-GitHub-Delivery`), `POST /webhooks/gitlab` (`X-Gitlab-Token`, `X-Gitlab-Event`, `X-Gitlab-Event-UUID`/`X-Request-Id`), `POST /webhooks/generic` (`X-Kat0-Timestamp`, `X-Kat0-Signature-256`, `X-Kat0-Delivery`, `X-Kat0-Event`).
+  - Status codes: `202 Accepted`, `400 Bad Request`, `401 Unauthorized`, `403 Forbidden` (unconfigured secret), `409 Conflict` (replay), `413 Payload Too Large` (`> 256 KiB`), `429 Too Many Requests`, `503 Service Unavailable` (bounded queue full).

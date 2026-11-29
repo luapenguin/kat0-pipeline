@@ -1,0 +1,54 @@
+[package]
+name = "kat0-pipeline-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Opt-in cron scheduler and signed webhook ingestion daemon for kat0-pipeline"
+keywords = ["pipeline", "cron", "webhooks", "daemon", "ci"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+include = ["Cargo.toml", "LICENSE", "README.md", "src/**", "tests/**"]
+
+[lib]
+name = "kat0_pipeline_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kat0-pipeline-daemon"
+path = "src/main.rs"
+
+[dependencies]
+kat0-pipeline-engine.workspace = true
+kat0-pipeline-protocol.workspace = true
+kat0-pipeline-store.workspace = true
+axum = { version = "0.8", default-features = false, features = [
+  "http1",
+  "json",
+  "tokio",
+] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = [
+  "fs",
+  "macros",
+  "net",
+  "process",
+  "rt",
+  "signal",
+  "sync",
+  "time",
+] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["process"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[lints]
+workspace = true

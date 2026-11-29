@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- `kat0-pipeline-protocol`:
+  - Etapa 5 quotas in `limits.rs`: `MAX_WORKFLOW_SCHEDULES`, `MAX_WORKFLOW_WEBHOOKS`, `MAX_TRIGGER_FILTERS`, `MAX_CRON_EXPR_BYTES`, `MAX_WEBHOOK_BODY_BYTES`, `MAX_WEBHOOK_DELIVERY_ID_BYTES`, `MAX_WEBHOOK_EVENT_FIELDS`, `MAX_WEBHOOK_EVENT_VALUE_BYTES`, `MAX_QUEUED_RUNS`, `MAX_WATCH_PATHS`, and `MAX_WATCH_ENTRIES`.
+- `kat0-pipeline-engine`:
+  - Extended conditional expression DSL (`EvalContext.event` and `SchedulerOptions.event`) with bounded `event.<KEY>` references.
+  - Zero-dependency 5-field cron parser and fixed-offset timezone scheduler (`cron::{CronSchedule, CronTriggerSpec, OverlapPolicy, MisfirePolicy, parse_timezone_offset}`) with leap-year calendar arithmetic and deterministic `due_fire` misfire coalescing/skipping.
+  - Declarative `triggers.schedule` and `triggers.webhooks` workflow schema (`trigger::{WorkflowTriggers, WebhookProvider, WebhookTriggerSpec, WebhookEvent}`), constant-time webhook verifiers (`verify_github_signature`, `verify_gitlab_token`, `verify_generic_signature`), bounded JSON payload summarizer (`parse_webhook_event`), and ReDoS-resistant linear-time glob routing (`glob_matches`, `match_webhook_trigger`).
+- `kat0-pipeline-store`:
+  - Incremental SQLite schema migration v2 adding `cron_state` (`get_cron_last_fired`, `record_cron_fired`) and `webhook_deliveries` (`claim_webhook_delivery`, `prune_expired_deliveries`) for restart-safe cron scheduling and anti-replay deduplication.
+- `kat0-pipeline` CLI (`server`):
+  - Local zero-network watch trigger `kat0-pipeline watch <workflow.toml> [--paths <PATH>...] [--debounce-ms N] [--max-runs N]` with debounced graceful cancellation of in-flight runs.
+  - Added `--event <KEY=VALUE>`, `--event-file <FILE>`, and `--trigger <NAME>` flags to `kat0-pipeline exec` without adding any external network dependencies to the CLI.
+- `kat0-pipeline-daemon` *(new opt-in Layer 3 crate)*:
+  - Standalone Axum + Tokio cron scheduler and cryptographically verified webhook ingestion daemon (`GET /healthz`, `POST /webhooks/{github,gitlab,generic}`) enforcing `403` when unconfigured, constant-time HMAC/token verification (`401`), SQLite anti-replay (`409`), `DefaultBodyLimit` (`413`), per-source rate limiting (`429`), bounded `RunQueue` backpressure (`503`), process-group isolated `CliRunDispatcher` with private `0600` `--event-file` handoffs, and graceful shutdown draining.
+- `fuzz/`:
+  - Added `cron_and_webhooks` libFuzzer target covering `CronSchedule::parse`, `parse_timezone_offset`, `WorkflowTriggers`, webhook signature verifiers, `parse_webhook_event`, and `glob_matches`.
+- `xtask` & CI:
+  - Extended `xtask check-policy`, `xtask ci`, and `.github/workflows/ci.yml` to enforce SPDX headers, strict 10-crate layer boundaries, linting, rustdoc, tests (Linux + Windows), MSRV `1.89`, and `< 10 MiB` packaging for `kat0-pipeline-daemon`.
+
 ## [0.6.0] - 2026-11-29
 
 ### Added
