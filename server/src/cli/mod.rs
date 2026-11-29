@@ -14,6 +14,7 @@ mod publication;
 mod run;
 mod stats;
 mod vault;
+mod watch;
 
 const VERSION_LINE: &str = concat!(
     "kat0-pipeline ",
@@ -31,6 +32,7 @@ USAGE:
 COMMANDS:
     run       Orchestrate a command over NDJSON v3 IPC and render live/offline progress
     exec      Execute a declarative TOML or JSON workflow DAG with matrix, sharding, conditions, and retries
+    watch     Watch local paths with debounce and re-run a declarative workflow on changes
     merge     Merge multiple sharded v2 snapshot JSON files into a single snapshot, HTML report, and JUnit XML
     export    Export a validated v2 snapshot JSON file to CI formats (JUnit XML)
     history   List, inspect, diff, and prune persisted SQLite run history
@@ -69,6 +71,7 @@ enum Action {
     Print(&'static str),
     Run(Box<run::RunCommand>),
     Exec(Box<exec::ExecCommand>),
+    Watch(Box<watch::WatchCommand>),
     Merge(merge::MergeCommand),
     Export(export::ExportCommand),
     History(history::HistoryCommand),
@@ -88,6 +91,7 @@ pub(crate) async fn dispatch() -> RunResult {
         }
         Action::Run(command) => run::execute(*command).await,
         Action::Exec(command) => exec::execute(*command).await,
+        Action::Watch(command) => watch::execute(*command).await,
         Action::Merge(command) => merge::execute(command).await,
         Action::Export(command) => export::execute(command).await,
         Action::History(command) => history::execute(command).await,
@@ -113,6 +117,7 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         [cmd, rest @ ..] if cmd == "help" => match rest {
             [sub] if sub == "run" => Ok(Action::Print(run::HELP)),
             [sub] if sub == "exec" => Ok(Action::Print(exec::HELP)),
+            [sub] if sub == "watch" => Ok(Action::Print(watch::HELP)),
             [sub] if sub == "merge" => Ok(Action::Print(merge::HELP)),
             [sub] if sub == "export" => Ok(Action::Print(export::HELP)),
             [sub] if sub == "history" => Ok(Action::Print(history::HELP)),
@@ -130,6 +135,10 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         [cmd, rest @ ..] if cmd == "exec" => match exec::parse(rest)? {
             exec::ParsedExec::Help => Ok(Action::Print(exec::HELP)),
             exec::ParsedExec::Command(parsed) => Ok(Action::Exec(parsed)),
+        },
+        [cmd, rest @ ..] if cmd == "watch" => match watch::parse(rest)? {
+            watch::ParsedWatch::Help => Ok(Action::Print(watch::HELP)),
+            watch::ParsedWatch::Command(parsed) => Ok(Action::Watch(parsed)),
         },
         [cmd, rest @ ..] if cmd == "merge" => match merge::parse(rest)? {
             merge::ParsedMerge::Help => Ok(Action::Print(merge::HELP)),

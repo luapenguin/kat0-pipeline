@@ -62,3 +62,10 @@ path = "fuzz_targets/flaky_and_vault.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "cron_and_webhooks"
+path = "fuzz_targets/cron_and_webhooks.rs"
+test = false
+doc = false
+bench = false

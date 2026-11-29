@@ -45,6 +45,7 @@
 
 pub mod adapter;
 pub mod artifact;
+pub mod cron;
 pub mod dag;
 pub mod error;
 pub mod expr;
@@ -58,6 +59,7 @@ pub mod reusable;
 pub mod secret;
 pub mod sha256;
 pub mod shard;
+pub mod trigger;
 pub mod workflow;
 
 pub use adapter::{
@@ -70,6 +72,9 @@ pub use artifact::{
     ArtifactDescriptor, ArtifactDownloadSpec, ArtifactPutRequest, ArtifactQuota, ArtifactStore,
     ArtifactUploadSpec, JobArtifactsSpec, validate_artifact_name, validate_safe_rel_path,
     validate_sha256_hex,
+};
+pub use cron::{
+    CronSchedule, CronTriggerSpec, MisfirePolicy, OverlapPolicy, parse_timezone_offset,
 };
 pub use dag::{DagJobSpec, DagPlan, DagScheduler, JobOutcome, ScheduleAction, SchedulerOptions};
 pub use error::EngineError;
@@ -99,6 +104,11 @@ pub use secret::{
     SecretString, resolve_job_secrets, validate_secret_name, validate_secret_value,
 };
 pub use shard::{ShardItem, ShardSpec, ShardStrategy, assign_shard, durations_from_snapshot};
+pub use trigger::{
+    WebhookEvent, WebhookProvider, WebhookTriggerSpec, WorkflowTriggers, glob_matches,
+    match_webhook_trigger, parse_webhook_event, sign_hmac_sha256_hex, validate_delivery_id,
+    verify_generic_signature, verify_github_signature, verify_gitlab_token,
+};
 pub use workflow::{
     CompiledJob, CompiledStep, CompiledWorkflow, StepCommand, WORKFLOW_SCHEMA_VERSION, WorkflowDoc,
     WorkflowFormat, WorkflowJob, WorkflowRetry, WorkflowStep,

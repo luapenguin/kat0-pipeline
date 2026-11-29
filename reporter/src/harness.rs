@@ -1186,6 +1186,7 @@ async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
         retry_budget,
         env: env_map,
         vars,
+        event: BTreeMap::new(),
         selected_jobs,
         shard_excluded_jobs: BTreeSet::new(),
     });

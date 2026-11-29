@@ -20,7 +20,7 @@ type TaskResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const SPDX_HEADER: &str = "// SPDX-License-Identifier: AGPL-3.0-only";
 
-const SOURCE_ROOTS: [&str; 10] = [
+const SOURCE_ROOTS: [&str; 11] = [
     "protocol",
     "engine",
     "reporter",
@@ -28,6 +28,7 @@ const SOURCE_ROOTS: [&str; 10] = [
     "playwright",
     "client",
     "server",
+    "daemon",
     "xtask",
     "e2e",
     "fuzz",
@@ -207,7 +208,7 @@ fn validate_metadata_boundaries(metadata: &CargoMetadata) -> TaskResult<usize> {
         ],
         &["axum", "leptos"],
     );
-    // Layer 3: host CLI/HTTP/SSE server (strictly free of leptos and playwright-rs).
+    // Layer 3: host CLI/HTTP/SSE server (strictly free of leptos, playwright-rs, and daemon).
     check_crate(
         "kat0-pipeline",
         &[
@@ -215,7 +216,28 @@ fn validate_metadata_boundaries(metadata: &CargoMetadata) -> TaskResult<usize> {
             "kat0-pipeline-engine",
             "kat0-pipeline-store",
         ],
-        &["leptos", "playwright-rs", "kat0-pipeline-playwright"],
+        &[
+            "leptos",
+            "playwright-rs",
+            "kat0-pipeline-playwright",
+            "kat0-pipeline-daemon",
+        ],
+    );
+    // Layer 3: opt-in cron & webhook daemon (strictly free of CLI server, leptos, and playwright-rs).
+    check_crate(
+        "kat0-pipeline-daemon",
+        &[
+            "kat0-pipeline-protocol",
+            "kat0-pipeline-engine",
+            "kat0-pipeline-store",
+        ],
+        &[
+            "kat0-pipeline",
+            "kat0-pipeline-playwright",
+            "kat0-pipeline-client",
+            "leptos",
+            "playwright-rs",
+        ],
     );
     // Layer 3: WASM CSR client (depends only on protocol; zero server/async/browser crates).
     check_crate(
@@ -232,7 +254,7 @@ fn validate_metadata_boundaries(metadata: &CargoMetadata) -> TaskResult<usize> {
         )
         .into());
     }
-    Ok(7)
+    Ok(8)
 }
 
 #[cfg(test)]
@@ -302,12 +324,22 @@ mod tests {
                     ],
                 ),
                 pkg(
+                    "kat0-pipeline-daemon",
+                    &[
+                        "kat0-pipeline-protocol",
+                        "kat0-pipeline-engine",
+                        "kat0-pipeline-store",
+                        "axum",
+                        "tokio",
+                    ],
+                ),
+                pkg(
                     "kat0-pipeline-client",
                     &["kat0-pipeline-protocol", "leptos"],
                 ),
             ],
         };
-        assert_eq!(validate_metadata_boundaries(&valid).unwrap(), 7);
+        assert_eq!(validate_metadata_boundaries(&valid).unwrap(), 8);
 
         let mut broken_engine = valid;
         broken_engine.packages[1]

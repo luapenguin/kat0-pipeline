@@ -77,6 +77,9 @@ pub struct ExecOptions {
     pub vault_path: Option<PathBuf>,
     pub vault_key: Option<SecretString>,
     pub vars_override: BTreeMap<String, String>,
+    pub event_context: BTreeMap<String, String>,
+    pub trigger_name: String,
+    pub external_cancel: Option<watch::Receiver<bool>>,
     pub verbose: bool,
     pub output: OutputTarget,
     pub junit_path: Option<PathBuf>,
@@ -105,6 +108,9 @@ impl ExecOptions {
             vault_path: None,
             vault_key: None,
             vars_override: BTreeMap::new(),
+            event_context: BTreeMap::new(),
+            trigger_name: "exec".to_owned(),
+            external_cancel: None,
             verbose: false,
             output,
             junit_path: None,
@@ -307,6 +313,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         retry_budget: workflow.retry_budget.clone(),
         env: env_ctx,
         vars,
+        event: options.event_context.clone(),
         selected_jobs,
         shard_excluded_jobs,
     });
@@ -326,6 +333,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
 
     let (msg_tx, mut msg_rx) = mpsc::channel::<WorkerMsg>(512);
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let mut external_cancel = options.external_cancel;
     let mut in_flight: JoinSet<()> = JoinSet::new();
     let mut interrupted = false;
 
@@ -377,6 +385,15 @@ pub async fn execute(options: ExecOptions) -> RunResult {
                 let _ = cancel_tx.send(true);
                 eprintln!(
                     "[kat0-pipeline] Cancellation requested; waiting up to {}ms for active steps to exit.",
+                    options.shutdown_grace.as_millis()
+                );
+            }
+            () = wait_external_cancel(&mut external_cancel), if !interrupted => {
+                interrupted = true;
+                scheduler.mark_cancelled();
+                let _ = cancel_tx.send(true);
+                eprintln!(
+                    "[kat0-pipeline] Run cancelled; waiting up to {}ms for active steps to exit.",
                     options.shutdown_grace.as_millis()
                 );
             }
@@ -503,7 +520,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
             started_at_ms: run_started_unix_ms,
             git_sha: detect_git_metadata(&["rev-parse", "HEAD"]),
             git_branch: detect_git_metadata(&["rev-parse", "--abbrev-ref", "HEAD"]),
-            trigger: "exec".to_owned(),
+            trigger: options.trigger_name.clone(),
             snapshot_path: Some(snapshot_path.display().to_string()),
             parent_run_id,
         };
@@ -568,6 +585,23 @@ pub async fn execute(options: ExecOptions) -> RunResult {
 
     report_validation?;
     Ok(())
+}
+
+async fn wait_external_cancel(rx: &mut Option<watch::Receiver<bool>>) {
+    match rx {
+        Some(receiver) => {
+            if *receiver.borrow() {
+                return;
+            }
+            while receiver.changed().await.is_ok() {
+                if *receiver.borrow() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 struct JobRuntimeContext {

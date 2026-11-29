@@ -1259,6 +1259,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kat0-pipeline-daemon"
+version = "0.6.0"
+dependencies = [
+ "axum",
+ "kat0-pipeline-engine",
+ "kat0-pipeline-protocol",
+ "kat0-pipeline-store",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "kat0-pipeline-e2e"
 version = "0.6.0"
 dependencies = [

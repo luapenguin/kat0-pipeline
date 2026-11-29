@@ -97,3 +97,25 @@ pub const MAX_SECRET_NAME_BYTES: usize = 128;
 pub const MAX_SECRET_VALUE_BYTES: usize = 32 * 1024;
 /// Maximum serialized byte size of an encrypted local vault file (4 MiB).
 pub const MAX_VAULT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum number of cron schedules declared under `triggers.schedule` in a workflow.
+pub const MAX_WORKFLOW_SCHEDULES: usize = 32;
+/// Maximum number of webhook triggers declared under `triggers.webhooks` in a workflow.
+pub const MAX_WORKFLOW_WEBHOOKS: usize = 32;
+/// Maximum number of branch, tag, or path filters declared on a single trigger.
+pub const MAX_TRIGGER_FILTERS: usize = 32;
+/// Maximum UTF-8 byte length for a cron expression string.
+pub const MAX_CRON_EXPR_BYTES: usize = 128;
+/// Maximum HTTP request body size accepted by webhook endpoints (256 KiB).
+pub const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
+/// Maximum UTF-8 byte length for a webhook delivery ID or anti-replay nonce.
+pub const MAX_WEBHOOK_DELIVERY_ID_BYTES: usize = 128;
+/// Maximum number of `event.*` key/value pairs extracted from a webhook or trigger payload.
+pub const MAX_WEBHOOK_EVENT_FIELDS: usize = 32;
+/// Maximum UTF-8 byte length for a single `event.*` field value.
+pub const MAX_WEBHOOK_EVENT_VALUE_BYTES: usize = 1_024;
+/// Maximum number of triggered runs queued concurrently in `kat0-pipeline-daemon`.
+pub const MAX_QUEUED_RUNS: usize = 64;
+/// Maximum number of filesystem paths watched by `kat0-pipeline watch`.
+pub const MAX_WATCH_PATHS: usize = 64;
+/// Maximum number of directory entries scanned per poll cycle in `kat0-pipeline watch`.
+pub const MAX_WATCH_ENTRIES: usize = 50_000;

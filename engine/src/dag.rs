@@ -279,6 +279,8 @@ pub struct SchedulerOptions {
     pub env: BTreeMap<String, String>,
     /// Workflow variables exposed to `vars.<KEY>` expressions.
     pub vars: BTreeMap<String, String>,
+    /// Trigger or webhook event fields exposed to `event.<KEY>` expressions.
+    pub event: BTreeMap<String, String>,
     /// Optional allowlist of selected job IDs (for `--rerun-failed`). Excluded jobs are skipped
     /// with [`SkipReason::Filtered`].
     pub selected_jobs: Option<BTreeSet<String>>,
@@ -295,6 +297,7 @@ impl Default for SchedulerOptions {
             retry_budget: RetryBudget::unlimited(),
             env: BTreeMap::new(),
             vars: BTreeMap::new(),
+            event: BTreeMap::new(),
             selected_jobs: None,
             shard_excluded_jobs: BTreeSet::new(),
         }
@@ -453,6 +456,7 @@ impl DagScheduler {
             env: self.options.env.clone(),
             vars: self.options.vars.clone(),
             matrix,
+            event: self.options.event.clone(),
             run_cancelled: self.cancelled,
             any_prior_failed: self.any_failed,
         }

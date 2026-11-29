@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf, time::Duration};
 
 use kat0_pipeline_engine::{ShardSpec, ShardStrategy};
+use kat0_pipeline_protocol::limits::{MAX_WEBHOOK_EVENT_FIELDS, MAX_WEBHOOK_EVENT_VALUE_BYTES};
 
 use crate::{
     RunResult,
@@ -41,6 +42,9 @@ OPTIONS:
     --history-db <PATH>         Persist run metrics/audit into SQLite history DB (e.g. .kat0/history.db; stateless if omitted)
     --vault <FILE>              Encrypted local secrets vault (ChaCha20-Poly1305; key via KAT0_PIPELINE_VAULT_KEY)
     --var <KEY=VALUE>           Set or override a workflow variable exposed via vars.<KEY> (repeatable)
+    --event <KEY=VALUE>         Set an event context field exposed via event.<KEY> (repeatable)
+    --event-file <FILE>         Load bounded JSON object of event.<KEY> fields from <FILE>
+    --trigger <NAME>            Trigger label stored in SQLite history (default: exec)
     --verbose                   Show individual step lines in terminal output
     --grace-ms <MS>             Loopback server grace period after completion (0..=60000, default 2000)
     --shutdown-grace-ms <MS>    Grace period after SIGINT/SIGTERM before SIGKILL (0..=120000, default 15000)
@@ -68,6 +72,9 @@ pub(super) struct ExecCommand {
     pub(super) history_db: Option<PathBuf>,
     pub(super) vault_path: Option<PathBuf>,
     pub(super) vars: BTreeMap<String, String>,
+    pub(super) event: BTreeMap<String, String>,
+    pub(super) event_file: Option<PathBuf>,
+    pub(super) trigger_name: String,
     pub(super) verbose: bool,
     pub(super) grace: Duration,
     pub(super) shutdown_grace: Duration,
@@ -91,6 +98,9 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
     let mut history_db: Option<PathBuf> = None;
     let mut vault_path: Option<PathBuf> = None;
     let mut vars = BTreeMap::new();
+    let mut event = BTreeMap::new();
+    let mut event_file: Option<PathBuf> = None;
+    let mut trigger_name = "exec".to_owned();
     let mut verbose = false;
     let mut grace = DEFAULT_GRACE_PERIOD;
     let mut shutdown_grace = DEFAULT_SHUTDOWN_GRACE;
@@ -219,6 +229,46 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
                 vars.insert(key.to_owned(), value.to_owned());
                 index += 2;
             }
+            Some("--event") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing KEY=VALUE after --event".to_owned())?;
+                let Some((key, value)) = raw.split_once('=') else {
+                    return Err(format!("Invalid --event {raw:?}; expected KEY=VALUE"));
+                };
+                validate_event_kv(key, value)?;
+                if event.len() >= MAX_WEBHOOK_EVENT_FIELDS && !event.contains_key(key) {
+                    return Err(format!(
+                        "--event exceeds maximum of {MAX_WEBHOOK_EVENT_FIELDS} fields"
+                    ));
+                }
+                event.insert(key.to_owned(), value.to_owned());
+                index += 2;
+            }
+            Some("--event-file") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing path for --event-file".to_owned())?;
+                event_file = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--trigger") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing name for --trigger".to_owned())?;
+                if raw.is_empty()
+                    || raw.len() > 64
+                    || !raw
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                {
+                    return Err(format!("Invalid --trigger value {raw:?}"));
+                }
+                trigger_name = raw.to_owned();
+                index += 2;
+            }
             Some("--report-dir") => {
                 let value = args
                     .get(index + 1)
@@ -321,6 +371,9 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
         history_db,
         vault_path,
         vars,
+        event,
+        event_file,
+        trigger_name,
         verbose,
         grace,
         shutdown_grace,
@@ -347,6 +400,38 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
     options.history_db = parsed.history_db;
     options.vault_path = parsed.vault_path;
     options.vars_override = parsed.vars;
+    let mut event_ctx = BTreeMap::new();
+    if let Some(path) = &parsed.event_file {
+        let raw = fs::read(path)
+            .map_err(|err| format!("Failed to read --event-file {}: {err}", path.display()))?;
+        if raw.len() > 64 * 1024 {
+            return Err("--event-file exceeds maximum size of 64 KiB".into());
+        }
+        let map: BTreeMap<String, String> = serde_json::from_slice(&raw)
+            .map_err(|err| format!("Invalid JSON object in --event-file: {err}"))?;
+        if map.len() > MAX_WEBHOOK_EVENT_FIELDS {
+            return Err(format!(
+                "--event-file contains {} fields (maximum {MAX_WEBHOOK_EVENT_FIELDS})",
+                map.len()
+            )
+            .into());
+        }
+        for (k, v) in map {
+            validate_event_kv(&k, &v)?;
+            event_ctx.insert(k, v);
+        }
+    }
+    for (k, v) in parsed.event {
+        if event_ctx.len() >= MAX_WEBHOOK_EVENT_FIELDS && !event_ctx.contains_key(&k) {
+            return Err(format!(
+                "Combined event context exceeds maximum of {MAX_WEBHOOK_EVENT_FIELDS} fields"
+            )
+            .into());
+        }
+        event_ctx.insert(k, v);
+    }
+    options.event_context = event_ctx;
+    options.trigger_name = parsed.trigger_name;
     options.verbose = parsed.verbose;
     options.junit_path = parsed.junit_path;
     if parsed.no_open {
@@ -355,6 +440,28 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
     options.browser_grace = parsed.grace;
     options.shutdown_grace = parsed.shutdown_grace;
     exec::execute(options).await
+}
+
+fn validate_event_kv(key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!("Invalid event field name {key:?}"));
+    }
+    if value.len() > MAX_WEBHOOK_EVENT_VALUE_BYTES {
+        return Err(format!(
+            "Event field {key:?} exceeds maximum of {MAX_WEBHOOK_EVENT_VALUE_BYTES} bytes"
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!(
+            "Event field {key:?} cannot contain control characters"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

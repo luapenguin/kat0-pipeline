@@ -13,6 +13,7 @@
 //!   - `env.<KEY>`
 //!   - `vars.<KEY>`
 //!   - `matrix.<KEY>`
+//!   - `event.<KEY>`
 //! - Operators (lowest to highest precedence): `||`, `&&`, `!`, `==`, `!=`, parentheses `(...)`
 
 use std::collections::BTreeMap;
@@ -39,6 +40,8 @@ pub struct EvalContext {
     pub vars: BTreeMap<String, String>,
     /// Matrix axis values for jobs expanded from a matrix (`matrix.<KEY>`).
     pub matrix: BTreeMap<String, String>,
+    /// Trigger or webhook event fields exposed via `event.<KEY>`.
+    pub event: BTreeMap<String, String>,
     /// Whether the pipeline run has been cancelled.
     pub run_cancelled: bool,
     /// Whether any earlier job in the run has failed.
@@ -156,6 +159,7 @@ enum PathRef {
     Env(String),
     Var(String),
     Matrix(String),
+    Event(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,6 +265,7 @@ fn eval_value(expr: &Expr, ctx: &EvalContext) -> Value {
             PathRef::Env(key) => Value::Str(ctx.env.get(key).cloned().unwrap_or_default()),
             PathRef::Var(key) => Value::Str(ctx.vars.get(key).cloned().unwrap_or_default()),
             PathRef::Matrix(key) => Value::Str(ctx.matrix.get(key).cloned().unwrap_or_default()),
+            PathRef::Event(key) => Value::Str(ctx.event.get(key).cloned().unwrap_or_default()),
         },
         Expr::Not(inner) => Value::Bool(!eval_value(inner, ctx).is_truthy()),
         Expr::And(left, right) => {
@@ -580,6 +585,11 @@ impl<'a> Parser<'a> {
                 let key = self.expect_ident("matrix axis name")?;
                 Ok(Expr::Ref(PathRef::Matrix(key)))
             }
+            "event" => {
+                self.expect_dot()?;
+                let key = self.expect_ident("event field name")?;
+                Ok(Expr::Ref(PathRef::Event(key)))
+            }
             "needs" => {
                 self.expect_dot()?;
                 let job_id = self.expect_ident("dependency job ID")?;
@@ -598,7 +608,7 @@ impl<'a> Parser<'a> {
                 }
             }
             other => Err(EngineError::new(format!(
-                "Unknown identifier {other:?}; expected boolean literal, predicate, or env/vars/needs reference"
+                "Unknown identifier {other:?}; expected boolean literal, predicate, or env/vars/matrix/event/needs reference"
             ))),
         }
     }
@@ -633,8 +643,20 @@ mod tests {
         );
         ctx.env.insert("DEPLOY_ENV".into(), "staging".into());
         ctx.vars.insert("smoke".into(), "true".into());
+        ctx.event.insert("type".into(), "push".into());
+        ctx.event.insert("branch".into(), "main".into());
 
         assert!(Condition::parse("success()").unwrap().evaluate(&ctx));
+        assert!(
+            Condition::parse("event.type == 'push' && event.branch == 'main'")
+                .unwrap()
+                .evaluate(&ctx)
+        );
+        assert!(
+            !Condition::parse("event.type == 'tag'")
+                .unwrap()
+                .evaluate(&ctx)
+        );
         assert!(!Condition::parse("failure()").unwrap().evaluate(&ctx));
         assert!(Condition::parse("always()").unwrap().evaluate(&ctx));
         assert!(!Condition::parse("cancelled()").unwrap().evaluate(&ctx));

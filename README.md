@@ -6,14 +6,15 @@ Live terminal and browser pipeline runner, NDJSON v3 event protocol, and standal
 
 ## Workspace layout
 
-This workspace contains nine crates sharing a single `Cargo.lock` and producing a single CLI binary (`kat0-pipeline`):
+This workspace contains ten crates sharing a single `Cargo.lock` and producing the core CLI binary (`kat0-pipeline`) plus the opt-in scheduler/webhook daemon (`kat0-pipeline-daemon`):
 
 - [`protocol`](protocol/src/lib.rs) (`kat0-pipeline-protocol`): pure `serde` library with zero I/O or async runtime dependencies. Defines the hierarchical `Job -> Case -> Step` model (`Definition`, `Snapshot`, `RunSummary`, `Status` including `Cancelled`, `FailureKind`, `SkipReason`, `AttemptRecord`, `Attachment`), `PipelineBuilder`, size/security quotas, v2 snapshot codec (with verified root `summary` including `cases_flaky` and `retries_total`), and NDJSON v3 event/reducer state machine with bounded retries.
 - [`engine`](engine/src/lib.rs) (`kat0-pipeline-engine`): pure, I/O-free orchestration domain engine (Layer 1) with zero Tokio or browser dependencies. Provides arbitrary acyclic DAG planning and automatic topological stage layout (`DagPlan`, `DagScheduler`), safe bounded conditional expressions (`Condition`, `EvalContext` including `matrix.<key>`), deterministic retry policies and budgets (`RetryPolicy`, `BackoffStrategy`, `RetryBudget`), deterministic matrix expansion (`MatrixSpec`), sharding (`ShardSpec`, `ShardStrategy::{RoundRobin, ConsistentHash, DurationWeighted}`), failed-task rerun planning (`compute_rerun_plan`), snapshot merging (`merge_snapshots`), step adapter contracts (`StepAdapter`, `AdapterManifest`, `ExternalAdapterConfig`, `AdapterRequest`/`AdapterResponse`), reusable workflow resolution with SHA-256 lockfile verification (`resolve_workflow`, `WorkflowLockfile`), artifact handoff specs (`ArtifactStore`, `JobArtifactsSpec`), and the declarative TOML (primary) + JSON (secondary) workflow compiler (`WorkflowDoc`).
 - [`reporter`](reporter/src/lib.rs) (`kat0-pipeline-reporter`): async producer library (Tokio + private Unix socket / Windows Named Pipe IPC) with zero `axum`, `leptos`, or `playwright-rs` dependencies. Provides clonable `Send + Sync` `Reporter` + `ReporterBuilder` (secret redaction & `--fail-fast`), scoped `JobReporter`/`CaseReporter`, generic scoped fixtures (`FixtureRegistry` with `Run`/`Worker`/`Job`/`Case` scopes and guaranteed LIFO async teardown), `TypedFailure` constructors, orchestrator-aware `SnapshotSink`, DAG-powered `PipelineHarness` (`matrix_job`, `needs`, `when`/`when_fn`, `--retries`, `--shard`, `--rerun-failed`, `--filter`/`--list`/`--fail-fast`/`--workers`), and execution combinators (`execute::retry`, `execute::within`, `execute::with_cleanup`).
 - [`store`](store/src/lib.rs) (`kat0-pipeline-store`): local content-addressed artifact store (CAS, Layer 2) implementing `kat0_pipeline_engine::ArtifactStore` with SHA-256 deduplication and read-time integrity checks, atomic staging (`sync_all` + `persist_noclobber`), anti-symlink/anti-traversal workspace upload/download, per-artifact/per-run quotas, and TTL retention pruning with unreferenced blob GC.
 - [`playwright`](playwright/src/lib.rs) (`kat0-pipeline-playwright`): optional, independent adapter crate isolating `playwright-rs` error classification (`classify_error`, `assertion_error`, `startup_error`), `StepAdapter` integration (`PlaywrightAdapter`), browser-agnostic context/page lifecycle helpers (`with_context<T>`, `with_page<T>`), composable `Fixture` wrappers (`BrowserFixture`, `StorageStateFixture`, `ContextFixture`, `PageFixture`, `with_trace_on_failure`), and Firefox session/pinned-binary helpers (`FirefoxSession::launch`, `FirefoxSession::pinned_executable`).
-- [`server`](server/src/main.rs) (`kat0-pipeline`): host-only CLI binary (`run`, `exec`, `merge`, `export`, `sample`, `import`, `serve`) with built-in (`exec`, `ndjson`, `http`) and SHA-256-pinned external adapters, reusable workflow lockfile verification, CAS artifact handoffs (`GET /artifacts/{sha256}/{filename}` with `Content-Disposition: attachment`), and embedded WASM/JS/CSS panel assets (no `leptos` or `playwright-rs` dependency, no runtime Cargo/WASM build required).
+- [`server`](server/src/main.rs) (`kat0-pipeline`): host-only CLI binary (`run`, `exec`, `watch`, `merge`, `export`, `history`, `stats`, `vault`, `sample`, `import`, `serve`) with built-in (`exec`, `ndjson`, `http`) and SHA-256-pinned external adapters, reusable workflow lockfile verification, CAS artifact handoffs (`GET /artifacts/{sha256}/{filename}` with `Content-Disposition: attachment`), and embedded WASM/JS/CSS panel assets (no `leptos`, `playwright-rs`, or external webhook listener dependency; loopback-only `127.0.0.1`).
+- [`daemon`](daemon/src/lib.rs) (`kat0-pipeline-daemon`): opt-in Layer 3 cron scheduler and signed webhook ingestion service (Axum + Tokio + SQLite) verifying GitHub (`X-Hub-Signature-256`), GitLab (`X-Gitlab-Token`), and Generic (`X-Kat0-Timestamp` + `X-Kat0-Signature-256`) webhooks in constant time with SQLite anti-replay deduplication, rate limiting, bounded queue backpressure, persistent cron watermarks (`overlap`/`misfire`), and graceful shutdown draining.
 - [`client`](client/src/lib.rs) (`kat0-pipeline-client`, `publish = false`): Leptos CSR WASM panel rendering live SSE (`/events`, `/snapshot` resync), collapsible matrix job groups, matrix axis badges, `Cancelled` status, `Flaky` badges, prior retry attempts, structured skip reasons, evidence attachments, and standalone offline reports.
 - [`xtask`](xtask/src/main.rs) (`publish = false`): reproducible build and SHA-256 verification of the embedded panel assets under [`server/assets/`](server/assets/).
 - [`e2e`](e2e/README.md) (`kat0-pipeline-e2e`, `publish = false`): Firefox browser verification suite for the offline report, live SSE viewer, orchestrated `run`, and declarative `exec` workflows.
@@ -96,6 +97,19 @@ kat0-pipeline stats --flaky --window 20 --quarantine-file .kat0/quarantine.toml 
 # Authenticated encrypted local secrets vault (ChaCha20-Poly1305, 0600 permissions)
 KAT0_PIPELINE_VAULT_KEY="..." kat0-pipeline vault set API_TOKEN --from-env API_TOKEN
 KAT0_PIPELINE_VAULT_KEY="..." kat0-pipeline vault list
+```
+
+### Local file watch (`watch`) and opt-in cron/webhook daemon (`kat0-pipeline-daemon`)
+
+```sh
+# Local development watch mode (zero network exposure, debounced graceful restart)
+kat0-pipeline watch --paths src --debounce-ms 300 kat0-pipeline.toml
+
+# Opt-in cron scheduler & signed webhook ingestion daemon
+KAT0_GITHUB_WEBHOOK_SECRET="..." cargo run --locked -p kat0-pipeline-daemon -- \
+  --workflow kat0-pipeline.toml \
+  --history-db .kat0/history.db \
+  --bind 127.0.0.1:8787
 ```
 
 ### Merge sharded snapshots (`merge`)
