@@ -4,6 +4,7 @@
 
 mod ci;
 mod panel;
+mod policy;
 mod sha256;
 
 use std::process::ExitCode;
@@ -12,6 +13,7 @@ const USAGE: &str = "\
 Usage:
     cargo run --locked -p xtask -- build-panel
     cargo run --locked -p xtask -- verify-panel [--manifest-only]
+    cargo run --locked -p xtask -- check-policy
     cargo run --locked -p xtask -- ci [--list | --only <check>[,<check>...]]";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -19,6 +21,7 @@ enum Task {
     Help,
     BuildPanel,
     VerifyPanel { rebuild: bool },
+    CheckPolicy,
     Ci(ci::CiAction),
 }
 
@@ -42,6 +45,7 @@ fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
         }
         Task::BuildPanel => panel::build_and_stage(),
         Task::VerifyPanel { rebuild } => panel::verify(rebuild),
+        Task::CheckPolicy => policy::verify(&panel::workspace_root()),
         Task::Ci(action) => ci::execute(action),
     }
 }
@@ -52,6 +56,7 @@ fn parse(args: &[&str]) -> Result<Task, Box<dyn std::error::Error>> {
         ["build-panel"] => Ok(Task::BuildPanel),
         ["verify-panel"] => Ok(Task::VerifyPanel { rebuild: true }),
         ["verify-panel", "--manifest-only"] => Ok(Task::VerifyPanel { rebuild: false }),
+        ["check-policy"] => Ok(Task::CheckPolicy),
         ["ci", rest @ ..] => Ok(Task::Ci(ci::parse_args(rest)?)),
         _ => Err(USAGE.into()),
     }
@@ -73,6 +78,7 @@ mod tests {
             parse(&["verify-panel", "--manifest-only"]).unwrap(),
             Task::VerifyPanel { rebuild: false }
         );
+        assert_eq!(parse(&["check-policy"]).unwrap(), Task::CheckPolicy);
         assert_eq!(
             parse(&["ci"]).unwrap(),
             Task::Ci(ci::CiAction::Run(ci::Check::ALL.to_vec()))

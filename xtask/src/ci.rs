@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::panel;
+use crate::{panel, policy};
 
 type TaskResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -91,7 +91,7 @@ impl Check {
     pub fn description(self) -> &'static str {
         match self {
             Self::LintAndUnit => {
-                "cargo fmt, clippy (host + WASM), rustdoc, unit/doc tests, and asset manifest"
+                "cargo fmt, policy (SPDX + layer boundaries), clippy (host + WASM), rustdoc, tests, and asset manifest"
             }
             Self::MsrvCore => {
                 "MSRV Rust 1.88 on core publishable crates (protocol, engine, reporter, store, server)"
@@ -248,6 +248,7 @@ fn run_lint_and_unit(root: &Path) -> TaskResult {
     let skip_driver = [("PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD", "1")];
 
     run_cmd(root, "cargo", &["fmt", "--all", "--", "--check"], &[])?;
+    policy::verify(root)?;
 
     let mut host_clippy = vec!["clippy", "--locked"];
     extend_package_flags(&mut host_clippy, &HOST_CRATES);
