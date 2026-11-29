@@ -1143,6 +1143,7 @@ dependencies = [
  "kat0-pipeline-engine",
  "kat0-pipeline-protocol",
  "kat0-pipeline-reporter",
+ "kat0-pipeline-store",
  "rustix",
  "serde",
  "serde_json",
@@ -1188,6 +1189,7 @@ dependencies = [
 name = "kat0-pipeline-playwright"
 version = "0.4.0"
 dependencies = [
+ "kat0-pipeline-engine",
  "kat0-pipeline-reporter",
  "playwright-rs",
  "tempfile",
@@ -1211,6 +1213,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "kat0-pipeline-store"
+version = "0.4.0"
+dependencies = [
+ "kat0-pipeline-engine",
+ "kat0-pipeline-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

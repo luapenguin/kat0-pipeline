@@ -30,8 +30,10 @@ use playwright_rs::{
     Playwright,
 };
 
+pub mod adapter;
 pub mod fixtures;
 
+pub use adapter::{PlaywrightAdapter, PlaywrightStepConfig};
 pub use fixtures::{
     BrowserFixture, BrowserHandle, BrowserKind, ContextFixture, PageFixture, StorageStateFixture,
     TraceOnFailureConfig, with_trace_on_failure,

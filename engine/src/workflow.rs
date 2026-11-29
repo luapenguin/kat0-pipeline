@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     EngineError,
+    adapter::{ExternalAdapterConfig, builtin_adapter_manifest},
+    artifact::JobArtifactsSpec,
     dag::{DagJobSpec, DagPlan},
     expr::Condition,
     matrix::{MatrixSpec, interpolate_matrix},
     retry::{BackoffStrategy, RetryBudget, RetryPolicy},
+    reusable::{WorkflowInputSpec, WorkflowOutputSpec},
 };
 
 /// Current declarative workflow schema version.
@@ -88,13 +91,20 @@ pub struct WorkflowStep {
     /// Display title for the step.
     pub title: String,
     /// Shell command string executed via `sh -c` (Unix) / `cmd /C` (Windows).
-    /// Mutually exclusive with [`Self::command`].
+    /// Mutually exclusive with [`Self::command`] and [`Self::adapter`].
     #[serde(default)]
     pub run: Option<String>,
     /// Direct argv vector executed without a shell (`[program, arg1, ...]`).
-    /// Mutually exclusive with [`Self::run`].
+    /// Mutually exclusive with [`Self::run`] and [`Self::adapter`].
     #[serde(default)]
     pub command: Option<Vec<String>>,
+    /// Built-in (`exec`, `ndjson`, `http`) or declared external adapter name.
+    /// Mutually exclusive with [`Self::run`] and [`Self::command`].
+    #[serde(default)]
+    pub adapter: Option<String>,
+    /// Key/value inputs supplied when [`Self::adapter`] is set.
+    #[serde(default)]
+    pub with: BTreeMap<String, String>,
     /// Optional conditional expression controlling whether this step runs.
     #[serde(rename = "if", default)]
     pub if_expr: Option<String>,
@@ -113,7 +123,8 @@ pub struct WorkflowStep {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowJob {
-    /// Display title rendered on the job card.
+    /// Display title rendered on the job card (required for concrete jobs; optional for `uses`).
+    #[serde(default)]
     pub title: String,
     /// Optional stage column heading hint.
     #[serde(default)]
@@ -142,7 +153,21 @@ pub struct WorkflowJob {
     /// Optional matrix specification expanding this job into multiple concrete jobs.
     #[serde(default)]
     pub matrix: Option<MatrixSpec>,
-    /// Ordered steps executed by this job.
+    /// Optional repository-relative path to a reusable workflow (`uses = "./workflows/build.toml"`).
+    /// Mutually exclusive with [`Self::steps`].
+    #[serde(default)]
+    pub uses: Option<String>,
+    /// Typed key/value inputs passed when [`Self::uses`] is set.
+    #[serde(default)]
+    pub with: BTreeMap<String, String>,
+    /// Explicit secret names declared for or passed to this job (no implicit inheritance).
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    /// Declarative artifact upload/download handoffs scoped to this job.
+    #[serde(default)]
+    pub artifacts: JobArtifactsSpec,
+    /// Ordered steps executed by this job (required unless [`Self::uses`] is set).
+    #[serde(default)]
     pub steps: Vec<WorkflowStep>,
 }
 
@@ -173,12 +198,24 @@ pub struct WorkflowDoc {
     /// Optional run-wide retry cap across all jobs and steps.
     #[serde(default)]
     pub retry_budget: Option<usize>,
+    /// Typed inputs declared when this document is invoked as a reusable workflow (`uses`).
+    #[serde(default)]
+    pub inputs: BTreeMap<String, WorkflowInputSpec>,
+    /// Declared outputs exported by this reusable workflow.
+    #[serde(default)]
+    pub outputs: BTreeMap<String, WorkflowOutputSpec>,
+    /// Explicit secret names required when invoking this reusable workflow.
+    #[serde(default)]
+    pub secrets: Vec<String>,
     /// Workflow variables exposed via `vars.<KEY>` in conditional expressions.
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
     /// Workflow-wide environment variables exposed to steps and `env.<KEY>` expressions.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Pinned external process adapters declared for steps using `adapter = "<name>"`.
+    #[serde(default)]
+    pub adapters: BTreeMap<String, ExternalAdapterConfig>,
     /// Jobs keyed by unique ASCII job ID.
     pub jobs: BTreeMap<String, WorkflowJob>,
 }
@@ -194,6 +231,13 @@ pub enum StepCommand {
         program: String,
         /// Positional arguments passed to `program`.
         args: Vec<String>,
+    },
+    /// Built-in (`exec`, `ndjson`, `http`) or pinned external step adapter invocation.
+    Adapter {
+        /// Adapter identifier.
+        name: String,
+        /// Resolved and validated key/value inputs.
+        inputs: BTreeMap<String, String>,
     },
 }
 
@@ -223,6 +267,10 @@ pub struct CompiledJob {
     pub id: String,
     /// Optional validated relative working directory.
     pub working_dir: Option<String>,
+    /// Explicit secret names allowed for this job.
+    pub allowed_secrets: BTreeSet<String>,
+    /// Validated artifact upload/download specifications for this job.
+    pub artifacts: JobArtifactsSpec,
     /// Ordered compiled steps.
     pub steps: Vec<CompiledStep>,
 }
@@ -242,6 +290,8 @@ pub struct CompiledWorkflow {
     pub vars: BTreeMap<String, String>,
     /// Workflow environment values for `env.<KEY>`.
     pub env: BTreeMap<String, String>,
+    /// Validated pinned external process adapters referenced by steps.
+    pub adapters: BTreeMap<String, ExternalAdapterConfig>,
     /// Compiled execution details keyed by job ID.
     pub jobs: BTreeMap<String, CompiledJob>,
 }
@@ -302,6 +352,14 @@ impl WorkflowDoc {
         if self.jobs.is_empty() {
             return Err(EngineError::new("Workflow must define at least one job"));
         }
+        for (adapter_name, adapter_cfg) in &self.adapters {
+            if builtin_adapter_manifest(adapter_name).is_some() {
+                return Err(EngineError::new(format!(
+                    "External adapter {adapter_name:?} cannot shadow built-in adapter name"
+                )));
+            }
+            adapter_cfg.validate(adapter_name)?;
+        }
 
         // Phase 1: Expand matrix jobs so downstream `needs` referencing a matrix base job ID
         // automatically fan-in across all expanded concrete jobs.
@@ -319,6 +377,16 @@ impl WorkflowDoc {
         let mut concrete_jobs: Vec<ConcreteJobSpec<'_>> = Vec::with_capacity(self.jobs.len());
 
         for (job_id, job) in &self.jobs {
+            if job.uses.is_some() {
+                return Err(EngineError::new(format!(
+                    "Workflow job {job_id:?} uses a reusable workflow and must be resolved via resolve_workflow() before compile()"
+                )));
+            }
+            if job.title.trim().is_empty() {
+                return Err(EngineError::new(format!(
+                    "Workflow job {job_id:?} must specify a non-empty `title`"
+                )));
+            }
             if let Some(matrix) = &job.matrix {
                 let entries = matrix.expand(job_id, &job.title)?;
                 let expanded_ids: Vec<String> = entries.iter().map(|e| e.job_id.clone()).collect();
@@ -387,6 +455,40 @@ impl WorkflowDoc {
                     resolved_needs.push(dep.clone());
                 }
             }
+            let needs_set: BTreeSet<&str> = resolved_needs.iter().map(String::as_str).collect();
+
+            // Interpolate and validate declarative artifact upload/download specs.
+            let artifacts = JobArtifactsSpec {
+                upload: job
+                    .artifacts
+                    .upload
+                    .iter()
+                    .map(|up| crate::artifact::ArtifactUploadSpec {
+                        name: interpolate_matrix(&up.name, matrix_vals),
+                        path: interpolate_matrix(&up.path, matrix_vals),
+                        retention_days: up.retention_days,
+                    })
+                    .collect(),
+                download: job
+                    .artifacts
+                    .download
+                    .iter()
+                    .map(|dl| crate::artifact::ArtifactDownloadSpec {
+                        from_job: interpolate_matrix(&dl.from_job, matrix_vals),
+                        name: interpolate_matrix(&dl.name, matrix_vals),
+                        into: interpolate_matrix(&dl.into, matrix_vals),
+                    })
+                    .collect(),
+            };
+            artifacts.validate(job_id)?;
+            for dl in &artifacts.download {
+                if !needs_set.contains(dl.from_job.as_str()) {
+                    return Err(EngineError::new(format!(
+                        "Artifact download {:?} on job {job_id:?} references {:?}, which is not listed in `needs`",
+                        dl.name, dl.from_job
+                    )));
+                }
+            }
 
             let mut protocol_steps = Vec::with_capacity(job.steps.len());
             let mut compiled_steps = Vec::with_capacity(job.steps.len());
@@ -403,6 +505,12 @@ impl WorkflowDoc {
                             .map(|arg| interpolate_matrix(arg, matrix_vals))
                             .collect()
                     }),
+                    adapter: step.adapter.clone(),
+                    with: step
+                        .with
+                        .iter()
+                        .map(|(k, v)| (k.clone(), interpolate_matrix(v, matrix_vals)))
+                        .collect(),
                     if_expr: step
                         .if_expr
                         .as_ref()
@@ -415,7 +523,7 @@ impl WorkflowDoc {
                         .map(|(k, v)| (k.clone(), interpolate_matrix(v, matrix_vals)))
                         .collect(),
                 };
-                let command = compile_step_command(job_id, &interpolated_step)?;
+                let command = compile_step_command(job_id, &interpolated_step, &self.adapters)?;
                 let step_condition = match &interpolated_step.if_expr {
                     Some(raw) => Some(Condition::parse(raw)?),
                     None => None,
@@ -468,6 +576,8 @@ impl WorkflowDoc {
                 CompiledJob {
                     id: concrete.id,
                     working_dir,
+                    allowed_secrets: job.secrets.iter().cloned().collect(),
+                    artifacts,
                     steps: compiled_steps,
                 },
             );
@@ -486,6 +596,7 @@ impl WorkflowDoc {
             retry_budget,
             vars: self.vars.clone(),
             env: self.env.clone(),
+            adapters: self.adapters.clone(),
             jobs: compiled_jobs,
         })
     }
@@ -501,9 +612,19 @@ fn check_workflow_size(input: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn compile_step_command(job_id: &str, step: &WorkflowStep) -> Result<StepCommand, EngineError> {
-    match (&step.run, &step.command) {
-        (Some(script), None) => {
+fn compile_step_command(
+    job_id: &str,
+    step: &WorkflowStep,
+    external_adapters: &BTreeMap<String, ExternalAdapterConfig>,
+) -> Result<StepCommand, EngineError> {
+    match (&step.run, &step.command, &step.adapter) {
+        (Some(script), None, None) => {
+            if !step.with.is_empty() {
+                return Err(EngineError::new(format!(
+                    "Step {:?} in job {job_id:?} specifies `with` inputs without `adapter`",
+                    step.id
+                )));
+            }
             if script.trim().is_empty() {
                 return Err(EngineError::new(format!(
                     "Step {:?} in job {job_id:?} has an empty `run` command",
@@ -512,7 +633,13 @@ fn compile_step_command(job_id: &str, step: &WorkflowStep) -> Result<StepCommand
             }
             Ok(StepCommand::Shell(script.clone()))
         }
-        (None, Some(argv)) => {
+        (None, Some(argv), None) => {
+            if !step.with.is_empty() {
+                return Err(EngineError::new(format!(
+                    "Step {:?} in job {job_id:?} specifies `with` inputs without `adapter`",
+                    step.id
+                )));
+            }
             let Some((program, args)) = argv.split_first() else {
                 return Err(EngineError::new(format!(
                     "Step {:?} in job {job_id:?} has an empty `command` array",
@@ -530,12 +657,31 @@ fn compile_step_command(job_id: &str, step: &WorkflowStep) -> Result<StepCommand
                 args: args.to_vec(),
             })
         }
-        (Some(_), Some(_)) => Err(EngineError::new(format!(
-            "Step {:?} in job {job_id:?} cannot specify both `run` and `command`",
+        (None, None, Some(adapter_name)) => {
+            if let Some(manifest) = builtin_adapter_manifest(adapter_name) {
+                let inputs = manifest.resolve_inputs(&step.with)?;
+                return Ok(StepCommand::Adapter {
+                    name: adapter_name.clone(),
+                    inputs,
+                });
+            }
+            if external_adapters.contains_key(adapter_name) {
+                return Ok(StepCommand::Adapter {
+                    name: adapter_name.clone(),
+                    inputs: step.with.clone(),
+                });
+            }
+            Err(EngineError::new(format!(
+                "Step {:?} in job {job_id:?} references unknown adapter {adapter_name:?}",
+                step.id
+            )))
+        }
+        (None, None, None) => Err(EngineError::new(format!(
+            "Step {:?} in job {job_id:?} must specify one of `run`, `command`, or `adapter`",
             step.id
         ))),
-        (None, None) => Err(EngineError::new(format!(
-            "Step {:?} in job {job_id:?} must specify either `run` or `command`",
+        _ => Err(EngineError::new(format!(
+            "Step {:?} in job {job_id:?} cannot combine `run`, `command`, and `adapter`",
             step.id
         ))),
     }
@@ -745,5 +891,103 @@ steps = [{ id = "done", title = "Done", run = "echo done" }]
         assert_eq!(linux_dag.matrix_group.as_deref(), Some("test"));
         assert_eq!(linux_dag.matrix_max_parallel, Some(2));
         assert_eq!(linux_dag.matrix_fail_fast, Some(true));
+    }
+
+    #[test]
+    fn compiles_builtin_and_external_adapters_and_validates_artifacts() {
+        let toml_input = r#"
+schema_version = 1
+title = "Adapters and Artifacts"
+description = "Test adapters and CAS handoff"
+
+[adapters.custom]
+path = "tools/kat0-adapter-custom"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+capabilities = ["exec_process"]
+
+[jobs.build]
+title = "Build"
+stage = "Build"
+is_test = false
+steps = [
+  { id = "probe", title = "Health", adapter = "http", with = { url = "http://127.0.0.1:8080/health" } },
+  { id = "ext", title = "Custom", adapter = "custom", with = { mode = "fast" } },
+]
+[jobs.build.artifacts]
+upload = [{ name = "dist-bundle", path = "dist/app.tar.gz", retention_days = 7 }]
+
+[jobs.verify]
+title = "Verify"
+stage = "Verify"
+needs = ["build"]
+steps = [{ id = "v", title = "Check", run = "echo ok" }]
+[jobs.verify.artifacts]
+download = [{ from_job = "build", name = "dist-bundle", into = "in/app.tar.gz" }]
+"#;
+        let doc = WorkflowDoc::parse_toml(toml_input).unwrap();
+        let compiled = doc.compile().unwrap();
+        let build_job = compiled.jobs.get("build").unwrap();
+        match &build_job.steps[0].command {
+            StepCommand::Adapter { name, inputs } => {
+                assert_eq!(name, "http");
+                assert_eq!(inputs.get("method").map(String::as_str), Some("GET"));
+                assert_eq!(inputs.get("expect_status").map(String::as_str), Some("200"));
+            }
+            other => panic!("expected http adapter command, got {other:?}"),
+        }
+        assert_eq!(build_job.artifacts.upload.len(), 1);
+        assert_eq!(
+            compiled
+                .jobs
+                .get("verify")
+                .unwrap()
+                .artifacts
+                .download
+                .len(),
+            1
+        );
+
+        // External adapter shadowing a built-in name must be rejected.
+        let shadow_toml = r#"
+schema_version = 1
+title = "Shadow"
+description = "Bad"
+[adapters.http]
+path = "tools/fake-http"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[jobs.a]
+title = "A"
+stage = "S"
+steps = [{ id = "s", title = "S", run = "echo a" }]
+"#;
+        assert!(
+            WorkflowDoc::parse_toml(shadow_toml)
+                .unwrap()
+                .compile()
+                .is_err()
+        );
+
+        // Artifact download from a job not in `needs` must be rejected.
+        let bad_download = r#"
+schema_version = 1
+title = "Bad Download"
+description = "Missing needs"
+[jobs.build]
+title = "Build"
+stage = "Build"
+steps = [{ id = "b", title = "B", run = "echo b" }]
+[jobs.verify]
+title = "Verify"
+stage = "Verify"
+steps = [{ id = "v", title = "V", run = "echo v" }]
+[jobs.verify.artifacts]
+download = [{ from_job = "build", name = "bundle", into = "in/bundle" }]
+"#;
+        assert!(
+            WorkflowDoc::parse_toml(bad_download)
+                .unwrap()
+                .compile()
+                .is_err()
+        );
     }
 }

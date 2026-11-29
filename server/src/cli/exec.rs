@@ -36,6 +36,8 @@ OPTIONS:
     --shard-strategy <MODE>     Sharding strategy: hash (default), round-robin, or duration
     --shard-timings <SNAPSHOT>  Prior v2 snapshot JSON supplying durations for --shard-strategy duration
     --rerun-failed <SNAPSHOT>   Rerun only failed/cancelled jobs from a prior v2 snapshot plus transitive needs
+    --artifact-store <DIR>      Directory for the local content-addressed artifact store (CAS)
+    --lockfile <FILE>           SHA-256 lockfile pinning reusable workflows (defaults to .kat0/workflows.lock if present)
     --var <KEY=VALUE>           Set or override a workflow variable exposed via vars.<KEY> (repeatable)
     --verbose                   Show individual step lines in terminal output
     --grace-ms <MS>             Loopback server grace period after completion (0..=60000, default 2000)
@@ -45,7 +47,7 @@ OPTIONS:
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ParsedExec {
     Help,
-    Command(ExecCommand),
+    Command(Box<ExecCommand>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub(super) struct ExecCommand {
     pub(super) shard_strategy: ShardStrategy,
     pub(super) shard_timings: Option<PathBuf>,
     pub(super) rerun_failed: Option<PathBuf>,
+    pub(super) artifact_store: Option<PathBuf>,
+    pub(super) lockfile_path: Option<PathBuf>,
     pub(super) vars: BTreeMap<String, String>,
     pub(super) verbose: bool,
     pub(super) grace: Duration,
@@ -78,6 +82,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
     let mut shard_strategy = ShardStrategy::ConsistentHash;
     let mut shard_timings: Option<PathBuf> = None;
     let mut rerun_failed: Option<PathBuf> = None;
+    let mut artifact_store: Option<PathBuf> = None;
+    let mut lockfile_path: Option<PathBuf> = None;
     let mut vars = BTreeMap::new();
     let mut verbose = false;
     let mut grace = DEFAULT_GRACE_PERIOD;
@@ -163,6 +169,20 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
                     .get(index + 1)
                     .ok_or_else(|| "Missing snapshot path for --rerun-failed".to_owned())?;
                 rerun_failed = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--artifact-store") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing directory path for --artifact-store".to_owned())?;
+                artifact_store = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--lockfile") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing path for --lockfile".to_owned())?;
+                lockfile_path = Some(PathBuf::from(value));
                 index += 2;
             }
             Some("--var") => {
@@ -266,7 +286,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
         );
     };
 
-    Ok(ParsedExec::Command(ExecCommand {
+    Ok(ParsedExec::Command(Box::new(ExecCommand {
         ui,
         write_html,
         no_open,
@@ -276,6 +296,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
         shard_strategy,
         shard_timings,
         rerun_failed,
+        artifact_store,
+        lockfile_path,
         vars,
         verbose,
         grace,
@@ -283,7 +305,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
         output,
         junit_path,
         workflow_path,
-    }))
+    })))
 }
 
 pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
@@ -298,6 +320,8 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
     options.shard_strategy = parsed.shard_strategy;
     options.shard_timings = parsed.shard_timings;
     options.rerun_failed = parsed.rerun_failed;
+    options.artifact_store = parsed.artifact_store;
+    options.lockfile_path = parsed.lockfile_path;
     options.vars_override = parsed.vars;
     options.verbose = parsed.verbose;
     options.junit_path = parsed.junit_path;

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `kat0-pipeline-protocol`:
+  - Etapa 3 security and resource quotas in `limits.rs`: `MAX_WORKFLOW_INCLUDE_DEPTH`, `MAX_WORKFLOW_INPUTS`, `MAX_WORKFLOW_SECRETS`, `MAX_ADAPTER_CAPABILITIES`, `MAX_ARTIFACTS_PER_JOB`, `MAX_ARTIFACTS_PER_RUN`, `MAX_ARTIFACT_NAME_BYTES`, `MAX_ARTIFACT_BYTES`, and `MAX_RUN_ARTIFACTS_BYTES`.
+- `kat0-pipeline-engine`:
+  - Step adapter domain contracts (`StepAdapter`, `AdapterManifest`, `AdapterInputSchema`, `AdapterInputType`, `AdapterCapability`, `ExternalAdapterConfig`, `AdapterRequest`/`AdapterResponse` JSON-line RPC envelopes, and built-in manifests for `exec`, `ndjson`, and `http`).
+  - Reusable workflow composition (`resolve_workflow`, `WorkflowSource`, `MemoryWorkflowSource`, `WorkflowInputSpec`, `WorkflowOutputSpec`, `WorkflowLockfile`, `WorkflowLockEntry`, `normalize_workflow_ref`, `interpolate_inputs`) with typed inputs, explicit secret passing (zero implicit inheritance), static job ID prefixing, downstream `needs` rewriting, cycle/depth checks (`<= 8`), and SHA-256 lockfile verification.
+  - Content-addressed artifact domain contracts (`ArtifactStore`, `ArtifactDescriptor`, `ArtifactQuota`, `JobArtifactsSpec`, `ArtifactUploadSpec`, `ArtifactDownloadSpec`, `validate_artifact_name`, `validate_safe_rel_path`, `validate_sha256_hex`) and declarative `artifacts.upload`/`download` validation in `WorkflowDoc::compile()`.
+- `kat0-pipeline-store` *(new Layer 2 local CAS crate)*:
+  - `LocalCasStore` implementing `kat0_pipeline_engine::ArtifactStore` with SHA-256 content addressing (`blobs/<2-hex>/<64-hex>`), atomic staging (`sync_all` + `persist_noclobber`), read-time integrity checks, anti-traversal and anti-symlink workspace `upload_from_workspace`/`download_to_workspace`, per-artifact/per-run quotas, and TTL retention pruning with unreferenced blob GC.
+- `kat0-pipeline` CLI (`server`):
+  - Built-in runtime adapters (`exec`, `ndjson` over private `EventSocket`, and bounded zero-dependency `http` probe) plus SHA-256-pinned external process adapters with capability allowlists and bounded JSON-line RPC (`server/src/adapters.rs`).
+  - Workspace reusable workflow resolution (`FsWorkflowSource`), automatic `.kat0/workflows.lock` or `--lockfile <FILE>` SHA-256 verification, and declarative CAS artifact upload/download handoff via `--artifact-store <DIR>` in `kat0-pipeline exec`.
+  - Safe loopback artifact download endpoint `GET /artifacts/{sha256}/{filename}` enforcing `Host`, `Sec-Fetch-Site`, `Content-Disposition: attachment`, `application/octet-stream`, `X-Content-Type-Options: nosniff`, and strict digest/filename validation.
+- `kat0-pipeline-playwright`:
+  - `PlaywrightAdapter` implementing `kat0_pipeline_engine::StepAdapter` with typed `PlaywrightStepConfig` validation while keeping `kat0-pipeline` core completely independent of `playwright-rs`.
+- `fuzz/`:
+  - Added `reusable_and_artifacts` libFuzzer target covering reusable workflow resolution, lockfiles, artifact validators, and adapter RPC envelopes.
+
+### Changed
+
+- `xtask` and GitHub Actions (`ci.yml`, `release.yml`) now lint, rustdoc, test (Linux, Windows, and MSRV `1.88`), and package `kat0-pipeline-store` alongside the other publishable crates.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added

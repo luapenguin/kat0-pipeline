@@ -1,0 +1,637 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Runtime execution of built-in (`exec`, `ndjson`, `http`) and pinned external process step
+//! adapters.
+//!
+//! Security invariants:
+//! - External adapters must live inside `workspace_root` (no path traversal, no symlinks) and
+//!   their on-disk SHA-256 digest is verified against `ExternalAdapterConfig.sha256` before spawn.
+//! - External adapter RPC messages over stdin/stdout are bounded to [`MAX_ADAPTER_MESSAGE_BYTES`].
+//! - Built-in `http` probes reject CRLF header injection, bound response reads to 64 KiB, and
+//!   honor step timeouts and cancellation signals.
+//! - Built-in `ndjson` steps reuse the platform-isolated private [`EventSocket`] transport.
+
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use kat0_pipeline_engine::{
+    ADAPTER_PROTOCOL_SCHEMA_VERSION, AdapterRequest, AdapterResponse, ExternalAdapterConfig,
+    MAX_ADAPTER_MESSAGE_BYTES, sha256, validate_safe_rel_path,
+};
+use kat0_pipeline_protocol::{
+    limits::{MAX_ARTIFACT_BYTES, MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES},
+    model::{FailureKind as ProtocolFailureKind, Status},
+    v3::{Event, RunOutcome},
+};
+use tokio::{
+    fs::OpenOptions,
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    process::Command,
+    sync::watch,
+    time::timeout,
+};
+
+use crate::{
+    exec::{JOB_OUTPUT_ENV, StepRunOutcome, build_shell_command, terminate_child},
+    ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
+    signal,
+};
+
+/// Maximum HTTP response bytes read by the built-in `http` probe adapter (64 KiB).
+const MAX_HTTP_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Default timeout for the built-in `http` probe adapter when step `timeout_ms` is unset.
+const DEFAULT_HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Execution context supplied by `exec.rs` to run an adapter step.
+pub(crate) struct AdapterRunContext<'a> {
+    pub(crate) job_id: &'a str,
+    pub(crate) step_id: &'a str,
+    pub(crate) cwd: &'a Path,
+    pub(crate) workspace_root: &'a Path,
+    pub(crate) output_path: &'a Path,
+    pub(crate) env: &'a BTreeMap<String, String>,
+    pub(crate) timeout_ms: Option<u64>,
+    pub(crate) shutdown_grace: Duration,
+    pub(crate) external_adapters: &'a BTreeMap<String, ExternalAdapterConfig>,
+}
+
+/// Dispatches a compiled `StepCommand::Adapter` to a built-in or SHA-256-pinned external adapter.
+pub(crate) async fn run_adapter_step(
+    name: &str,
+    inputs: &BTreeMap<String, String>,
+    ctx: &AdapterRunContext<'_>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> StepRunOutcome {
+    match name {
+        "exec" => run_builtin_exec(inputs, ctx, cancel_rx).await,
+        "ndjson" => run_builtin_ndjson(inputs, ctx, cancel_rx).await,
+        "http" => run_builtin_http(inputs, ctx, cancel_rx).await,
+        other => match ctx.external_adapters.get(other) {
+            Some(config) => run_external_adapter(other, config, inputs, ctx, cancel_rx).await,
+            None => {
+                eprintln!("[kat0-pipeline] Unknown step adapter {other:?}");
+                StepRunOutcome::Failed(ProtocolFailureKind::Startup)
+            }
+        },
+    }
+}
+
+async fn run_builtin_exec(
+    inputs: &BTreeMap<String, String>,
+    ctx: &AdapterRunContext<'_>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> StepRunOutcome {
+    let Some(script) = inputs.get("run").filter(|s| !s.trim().is_empty()) else {
+        return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+    };
+    let mut cmd = build_shell_command(script);
+    cmd.current_dir(ctx.cwd)
+        .env(JOB_OUTPUT_ENV, ctx.output_path)
+        .envs(ctx.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    signal::configure_child_command(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return StepRunOutcome::Failed(ProtocolFailureKind::Startup),
+    };
+    wait_child_with_timeout(&mut child, ctx.timeout_ms, ctx.shutdown_grace, cancel_rx).await
+}
+
+async fn run_builtin_ndjson(
+    inputs: &BTreeMap<String, String>,
+    ctx: &AdapterRunContext<'_>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> StepRunOutcome {
+    let Some(script) = inputs.get("run").filter(|s| !s.trim().is_empty()) else {
+        return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+    };
+
+    let (socket, mut rx) = match EventSocket::bind() {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("[kat0-pipeline] Failed to bind NDJSON adapter IPC socket: {err}");
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+
+    let mut cmd = build_shell_command(script);
+    cmd.current_dir(ctx.cwd)
+        .env(JOB_OUTPUT_ENV, ctx.output_path)
+        .env(EVENTS_SOCK_ENV, socket.path())
+        .envs(ctx.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    signal::configure_child_command(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            socket.close().await;
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+
+    let drain_handle = tokio::spawn(async move {
+        let mut saw_failure = false;
+        let mut saw_cancelled = false;
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                IncomingMessage::Event(Event::RunFinished { status, .. }) => match status {
+                    RunOutcome::Failed => saw_failure = true,
+                    RunOutcome::Cancelled => saw_cancelled = true,
+                    RunOutcome::Passed | _ => {}
+                },
+                IncomingMessage::Event(_) => {}
+                IncomingMessage::ProtocolError(err) => {
+                    eprintln!("[kat0-pipeline] NDJSON adapter protocol error: {err}");
+                    saw_failure = true;
+                }
+            }
+        }
+        (saw_failure, saw_cancelled)
+    });
+
+    let child_outcome =
+        wait_child_with_timeout(&mut child, ctx.timeout_ms, ctx.shutdown_grace, cancel_rx).await;
+    socket.close().await;
+    let (saw_failure, saw_cancelled) = drain_handle.await.unwrap_or((true, false));
+
+    match child_outcome {
+        StepRunOutcome::Passed if saw_cancelled => StepRunOutcome::Cancelled,
+        StepRunOutcome::Passed if saw_failure => {
+            StepRunOutcome::Failed(ProtocolFailureKind::Assertion)
+        }
+        other => other,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedHttpUrl {
+    connect_addr: String,
+    host_header: String,
+    path_and_query: String,
+}
+
+fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
+    if url.chars().any(char::is_control) {
+        return Err("HTTP adapter URL must not contain control characters".to_owned());
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return Err(
+            "Built-in `http` adapter supports plain `http://host[:port]/path` probes only"
+                .to_owned(),
+        );
+    };
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') || authority.contains(' ') {
+        return Err("Invalid HTTP authority in probe URL".to_owned());
+    }
+    if path_and_query.contains(' ') {
+        return Err("HTTP path must not contain spaces".to_owned());
+    }
+
+    let (host, port) = if let Some(bracket_rest) = authority.strip_prefix('[') {
+        let Some(end) = bracket_rest.find(']') else {
+            return Err("Malformed IPv6 host in probe URL".to_owned());
+        };
+        let ipv6 = &bracket_rest[..end];
+        let after = &bracket_rest[end + 1..];
+        let port = if after.is_empty() {
+            80u16
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port in probe URL: {port_str:?}"))?
+        } else {
+            return Err("Malformed port after IPv6 literal".to_owned());
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port in probe URL: {port_str:?}"))?;
+        (h.to_owned(), port)
+    } else {
+        (authority.to_owned(), 80u16)
+    };
+
+    if host.is_empty() || port == 0 {
+        return Err("HTTP probe URL requires a non-empty host and non-zero port".to_owned());
+    }
+
+    Ok(ParsedHttpUrl {
+        connect_addr: format!("{host}:{port}"),
+        host_header: authority.to_owned(),
+        path_and_query: path_and_query.to_owned(),
+    })
+}
+
+async fn run_builtin_http(
+    inputs: &BTreeMap<String, String>,
+    ctx: &AdapterRunContext<'_>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> StepRunOutcome {
+    let Some(url) = inputs.get("url") else {
+        return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+    };
+    let parsed = match parse_http_url(url) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("[kat0-pipeline] HTTP adapter invalid URL: {err}");
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+    let method = inputs.get("method").map(String::as_str).unwrap_or("GET");
+    if !matches!(method, "GET" | "HEAD" | "POST") {
+        return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+    }
+    let expect_status: u16 = match inputs
+        .get("expect_status")
+        .map(String::as_str)
+        .unwrap_or("200")
+        .parse()
+    {
+        Ok(code) if (100..=599).contains(&code) => code,
+        _ => return StepRunOutcome::Failed(ProtocolFailureKind::Startup),
+    };
+    let expect_body = inputs.get("expect_body_contains").map(String::as_str);
+
+    let probe_timeout = ctx
+        .timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_HTTP_PROBE_TIMEOUT);
+
+    let probe_future = async {
+        let mut stream = TcpStream::connect(&parsed.connect_addr)
+            .await
+            .map_err(|_| ProtocolFailureKind::Execution)?;
+        let request = format!(
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: kat0-pipeline-http-adapter\r\nConnection: close\r\n\r\n",
+            parsed.path_and_query, parsed.host_header
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|_| ProtocolFailureKind::Execution)?;
+        let _ = stream.shutdown().await;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while buf.len() < MAX_HTTP_PROBE_RESPONSE_BYTES {
+            let to_read = (MAX_HTTP_PROBE_RESPONSE_BYTES - buf.len()).min(chunk.len());
+            let read_len = stream
+                .read(&mut chunk[..to_read])
+                .await
+                .map_err(|_| ProtocolFailureKind::Execution)?;
+            if read_len == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read_len]);
+        }
+
+        let response_text = String::from_utf8_lossy(&buf);
+        let status_code =
+            parse_http_status_line(&response_text).ok_or(ProtocolFailureKind::Execution)?;
+        if status_code != expect_status {
+            eprintln!(
+                "[kat0-pipeline] HTTP adapter probe {url} returned status {status_code}, expected {expect_status}"
+            );
+            return Err(ProtocolFailureKind::Assertion);
+        }
+        if let Some(needle) = expect_body {
+            let body = response_text
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body)
+                .unwrap_or("");
+            if !body.contains(needle) {
+                eprintln!(
+                    "[kat0-pipeline] HTTP adapter probe {url} body did not contain expected substring"
+                );
+                return Err(ProtocolFailureKind::Assertion);
+            }
+        }
+        Ok(())
+    };
+
+    tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                return StepRunOutcome::Cancelled;
+            }
+            StepRunOutcome::Failed(ProtocolFailureKind::Execution)
+        }
+        res = timeout(probe_timeout, probe_future) => match res {
+            Ok(Ok(())) => StepRunOutcome::Passed,
+            Ok(Err(kind)) => StepRunOutcome::Failed(kind),
+            Err(_) => StepRunOutcome::Failed(ProtocolFailureKind::Timeout),
+        }
+    }
+}
+
+fn parse_http_status_line(response: &str) -> Option<u16> {
+    let first_line = response.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+async fn run_external_adapter(
+    name: &str,
+    config: &ExternalAdapterConfig,
+    inputs: &BTreeMap<String, String>,
+    ctx: &AdapterRunContext<'_>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> StepRunOutcome {
+    let binary_path = match verify_pinned_adapter_binary(ctx.workspace_root, config) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("[kat0-pipeline] Refusing to execute external adapter {name:?}: {err}");
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+
+    let request = AdapterRequest {
+        schema_version: ADAPTER_PROTOCOL_SCHEMA_VERSION,
+        adapter: name.to_owned(),
+        job_id: ctx.job_id.to_owned(),
+        step_id: ctx.step_id.to_owned(),
+        inputs: inputs.clone(),
+        capabilities: config.capabilities.clone(),
+    };
+    let request_line = match request.encode_line() {
+        Ok(line) => format!("{line}\n"),
+        Err(err) => {
+            eprintln!("[kat0-pipeline] Failed to encode adapter request for {name:?}: {err}");
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+
+    let mut cmd = Command::new(&binary_path);
+    cmd.current_dir(ctx.cwd)
+        .env(JOB_OUTPUT_ENV, ctx.output_path)
+        .envs(ctx.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    signal::configure_child_command(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!("[kat0-pipeline] Failed to spawn external adapter {name:?}: {err}");
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(request_line.as_bytes()).await.is_err() {
+            terminate_child(&mut child, ctx.shutdown_grace).await;
+            return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
+        }
+        let _ = stdin.shutdown().await;
+    }
+
+    let Some(mut stdout) = child.stdout.take() else {
+        terminate_child(&mut child, ctx.shutdown_grace).await;
+        return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
+    };
+
+    let exchange = async {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let max_len = MAX_ADAPTER_MESSAGE_BYTES + 2;
+        while raw.len() < max_len {
+            let to_read = (max_len - raw.len()).min(chunk.len());
+            let n = stdout
+                .read(&mut chunk[..to_read])
+                .await
+                .map_err(|_| ProtocolFailureKind::Execution)?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| ProtocolFailureKind::Execution)?;
+        if raw.len() > MAX_ADAPTER_MESSAGE_BYTES + 2 {
+            return Err(ProtocolFailureKind::Execution);
+        }
+        let text = String::from_utf8(raw).map_err(|_| ProtocolFailureKind::Execution)?;
+        let first_line = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .ok_or(ProtocolFailureKind::Execution)?;
+        let resp =
+            AdapterResponse::decode_line(first_line).map_err(|_| ProtocolFailureKind::Execution)?;
+        Ok((status.success(), resp))
+    };
+
+    let waited = tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                terminate_child(&mut child, ctx.shutdown_grace).await;
+                return StepRunOutcome::Cancelled;
+            }
+            return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
+        }
+        result = async {
+            match ctx.timeout_ms {
+                Some(ms) => match timeout(Duration::from_millis(ms), exchange).await {
+                    Ok(inner) => inner,
+                    Err(_) => Err(ProtocolFailureKind::Timeout),
+                },
+                None => exchange.await,
+            }
+        } => result,
+    };
+
+    match waited {
+        Ok((child_ok, resp)) => {
+            if !resp.outputs.is_empty() {
+                let _ = append_sanitized_outputs(ctx.output_path, &resp.outputs).await;
+            }
+            match resp.status {
+                Status::Passed if child_ok => StepRunOutcome::Passed,
+                Status::Cancelled => StepRunOutcome::Cancelled,
+                _ => StepRunOutcome::Failed(
+                    resp.failure_kind.unwrap_or(ProtocolFailureKind::Execution),
+                ),
+            }
+        }
+        Err(kind) => {
+            terminate_child(&mut child, ctx.shutdown_grace).await;
+            StepRunOutcome::Failed(kind)
+        }
+    }
+}
+
+fn verify_pinned_adapter_binary(
+    workspace_root: &Path,
+    config: &ExternalAdapterConfig,
+) -> Result<PathBuf, String> {
+    validate_safe_rel_path(&config.path, "external adapter path").map_err(|err| err.to_string())?;
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|err| format!("Failed to canonicalize workspace root: {err}"))?;
+    let mut current = canonical_root.clone();
+    for segment in config.path.split('/') {
+        current.push(segment);
+        let meta = fs::symlink_metadata(&current)
+            .map_err(|err| format!("Adapter binary {:?} not accessible: {err}", config.path))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Adapter binary {:?} must not traverse a symlink",
+                config.path
+            ));
+        }
+    }
+    let meta = fs::symlink_metadata(&current)
+        .map_err(|err| format!("Failed to inspect adapter binary: {err}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Adapter binary {:?} must be a regular file",
+            config.path
+        ));
+    }
+    if meta.len() > MAX_ARTIFACT_BYTES {
+        return Err(format!(
+            "Adapter binary {:?} exceeds maximum size ({MAX_ARTIFACT_BYTES} bytes)",
+            config.path
+        ));
+    }
+    let canonical_bin = fs::canonicalize(&current)
+        .map_err(|err| format!("Failed to canonicalize adapter binary: {err}"))?;
+    if !canonical_bin.starts_with(&canonical_root) {
+        return Err(format!(
+            "Adapter binary {:?} escapes workspace root",
+            config.path
+        ));
+    }
+    let bytes = fs::read(&canonical_bin)
+        .map_err(|err| format!("Failed to read adapter binary for SHA-256 verification: {err}"))?;
+    let actual_sha = sha256::hex_prefix(&bytes, 32);
+    if actual_sha != config.sha256 {
+        return Err(format!(
+            "SHA-256 mismatch for external adapter {:?}: expected {}, got {actual_sha}",
+            config.path, config.sha256
+        ));
+    }
+    Ok(canonical_bin)
+}
+
+async fn append_sanitized_outputs(
+    output_path: &Path,
+    outputs: &BTreeMap<String, String>,
+) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(output_path)
+        .await?;
+    for (key, value) in outputs.iter().take(MAX_JOB_OUTPUTS) {
+        if !key.is_empty()
+            && key.len() <= 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && value.len() <= MAX_OUTPUT_VALUE_BYTES
+            && !value.chars().any(char::is_control)
+        {
+            file.write_all(format!("{key}={value}\n").as_bytes())
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn wait_child_with_timeout(
+    child: &mut tokio::process::Child,
+    timeout_ms: Option<u64>,
+    shutdown_grace: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> StepRunOutcome {
+    let wait_step = async {
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    terminate_child(child, shutdown_grace).await;
+                    return StepRunOutcome::Cancelled;
+                }
+                match child.wait().await {
+                    Ok(status) if status.success() => StepRunOutcome::Passed,
+                    _ => StepRunOutcome::Failed(ProtocolFailureKind::Execution),
+                }
+            }
+            waited = child.wait() => {
+                match waited {
+                    Ok(status) if status.success() => StepRunOutcome::Passed,
+                    _ => StepRunOutcome::Failed(ProtocolFailureKind::Execution),
+                }
+            }
+        }
+    };
+
+    match timeout_ms {
+        Some(limit_ms) => match timeout(Duration::from_millis(limit_ms), wait_step).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                terminate_child(child, Duration::from_secs(2)).await;
+                StepRunOutcome::Failed(ProtocolFailureKind::Timeout)
+            }
+        },
+        None => wait_step.await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_http_probe_urls_and_rejects_malformed_or_injection() {
+        assert_eq!(
+            parse_http_url("http://127.0.0.1:8080/healthz?ok=1").unwrap(),
+            ParsedHttpUrl {
+                connect_addr: "127.0.0.1:8080".into(),
+                host_header: "127.0.0.1:8080".into(),
+                path_and_query: "/healthz?ok=1".into(),
+            }
+        );
+        assert_eq!(
+            parse_http_url("http://localhost").unwrap(),
+            ParsedHttpUrl {
+                connect_addr: "localhost:80".into(),
+                host_header: "localhost".into(),
+                path_and_query: "/".into(),
+            }
+        );
+        assert!(parse_http_url("https://example.com").is_err());
+        assert!(parse_http_url("http://127.0.0.1:8080/a\r\nX-Inject: 1").is_err());
+        assert!(parse_http_url("http://user@127.0.0.1:8080/").is_err());
+        assert!(parse_http_url("http://127.0.0.1:0/").is_err());
+    }
+}

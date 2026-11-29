@@ -13,6 +13,7 @@ categories = ["development-tools::testing", "web-programming"]
 include = ["Cargo.toml", "LICENSE", "src/**", "examples/**"]
 
 [dependencies]
+kat0-pipeline-engine.workspace = true
 kat0-pipeline-reporter.workspace = true
 playwright-rs = { version = "0.21", default-features = false, features = [
   "ring",

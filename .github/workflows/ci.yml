@@ -63,6 +63,7 @@ jobs:
           -p kat0-pipeline-protocol
           -p kat0-pipeline-engine
           -p kat0-pipeline-reporter
+          -p kat0-pipeline-store
           -p kat0-pipeline-playwright
           -p kat0-pipeline
           -p xtask
@@ -83,6 +84,7 @@ jobs:
           -p kat0-pipeline-protocol
           -p kat0-pipeline-engine
           -p kat0-pipeline-reporter
+          -p kat0-pipeline-store
           -p kat0-pipeline-playwright
           --no-deps
 
@@ -92,6 +94,7 @@ jobs:
           -p kat0-pipeline-protocol
           -p kat0-pipeline-engine
           -p kat0-pipeline-reporter
+          -p kat0-pipeline-store
           -p kat0-pipeline-playwright
           -p kat0-pipeline
           -p xtask
@@ -134,6 +137,7 @@ jobs:
           -p kat0-pipeline-protocol
           -p kat0-pipeline-engine
           -p kat0-pipeline-reporter
+          -p kat0-pipeline-store
           -p kat0-pipeline-playwright
           -p kat0-pipeline
           -p xtask
@@ -156,7 +160,7 @@ jobs:
         run: |
           set -euo pipefail
           max_bytes=$((10 * 1024 * 1024))
-          for pkg in kat0-pipeline-protocol kat0-pipeline-engine kat0-pipeline-reporter kat0-pipeline-playwright kat0-pipeline; do
+          for pkg in kat0-pipeline-protocol kat0-pipeline-engine kat0-pipeline-reporter kat0-pipeline-store kat0-pipeline-playwright kat0-pipeline; do
             files="$(cargo package --list --locked -p "${pkg}")"
             grep -qx 'LICENSE' <<< "${files}" || { echo "${pkg} is missing LICENSE"; exit 1; }
             grep -qx 'README.md' <<< "${files}" || { echo "${pkg} is missing README.md"; exit 1; }
@@ -166,6 +170,7 @@ jobs:
             -p kat0-pipeline-protocol \
             -p kat0-pipeline-engine \
             -p kat0-pipeline-reporter \
+            -p kat0-pipeline-store \
             -p kat0-pipeline-playwright \
             -p kat0-pipeline
           for crate in target/package/*.crate; do
@@ -213,6 +218,7 @@ jobs:
           -p kat0-pipeline-protocol
           -p kat0-pipeline-engine
           -p kat0-pipeline-reporter
+          -p kat0-pipeline-store
           -p kat0-pipeline
 
   msrv-playwright:

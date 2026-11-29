@@ -47,3 +47,10 @@ path = "fuzz_targets/expr_and_workflow.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "reusable_and_artifacts"
+path = "fuzz_targets/reusable_and_artifacts.rs"
+test = false
+doc = false
+bench = false

@@ -9,22 +9,25 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsStr,
+    fs as std_fs,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use kat0_pipeline_engine::{
-    CompiledJob, CompiledStep, EvalContext, JobOutcome, ScheduleAction, SchedulerOptions,
-    ShardItem, ShardSpec, ShardStrategy, StepCommand, WorkflowDoc, assign_shard,
-    compute_rerun_plan_for_dag, durations_from_snapshot,
+    ArtifactPutRequest, ArtifactQuota, CompiledJob, CompiledStep, EngineError, EvalContext,
+    ExternalAdapterConfig, JobOutcome, ScheduleAction, SchedulerOptions, ShardItem, ShardSpec,
+    ShardStrategy, StepCommand, WorkflowDoc, WorkflowLockfile, WorkflowSource, assign_shard,
+    compute_rerun_plan_for_dag, durations_from_snapshot, normalize_workflow_ref, resolve_workflow,
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_WORKFLOW_BYTES},
     model::{FailureKind as ProtocolFailureKind, SkipReason, Status},
     v3::{Event, RunOutcome, RunState, SCHEMA_VERSION, TerminalStatus},
 };
+use kat0_pipeline_store::LocalCasStore;
 use tokio::{
     fs,
     process::Command,
@@ -35,6 +38,7 @@ use tokio::{
 
 use crate::{
     RunResult,
+    adapters::{AdapterRunContext, run_adapter_step},
     bundle::Bundle,
     junit,
     prepare::{OutputTarget, prepare_output, validate_flat_output_dir},
@@ -62,6 +66,8 @@ pub struct ExecOptions {
     pub shard_strategy: ShardStrategy,
     pub shard_timings: Option<PathBuf>,
     pub rerun_failed: Option<PathBuf>,
+    pub artifact_store: Option<PathBuf>,
+    pub lockfile_path: Option<PathBuf>,
     pub vars_override: BTreeMap<String, String>,
     pub verbose: bool,
     pub output: OutputTarget,
@@ -85,6 +91,8 @@ impl ExecOptions {
             shard_strategy: ShardStrategy::ConsistentHash,
             shard_timings: None,
             rerun_failed: None,
+            artifact_store: None,
+            lockfile_path: None,
             vars_override: BTreeMap::new(),
             verbose: false,
             output,
@@ -136,7 +144,36 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         junit::validate_target(junit_path).await?;
     }
 
-    let workflow = load_and_compile_workflow(&options.workflow_path).await?;
+    let workspace_root = options
+        .workflow_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let workflow = load_and_compile_workflow(
+        &options.workflow_path,
+        &workspace_root,
+        options.lockfile_path.as_deref(),
+    )
+    .await?;
+    let needs_artifact_store = options.artifact_store.is_some()
+        || workflow
+            .jobs
+            .values()
+            .any(|job| !job.artifacts.upload.is_empty() || !job.artifacts.download.is_empty());
+    let (_ephemeral_store_guard, artifact_store) = if let Some(dir) = &options.artifact_store {
+        let store = LocalCasStore::open(dir, ArtifactQuota::default())?;
+        (None, Some(Arc::new(store)))
+    } else if needs_artifact_store {
+        let tmp = tempfile::Builder::new().prefix("kat0-cas-").tempdir()?;
+        let store = LocalCasStore::open(tmp.path(), ArtifactQuota::default())?;
+        (Some(tmp), Some(Arc::new(store)))
+    } else {
+        (None, None)
+    };
+    let run_id = format!("run-{}", current_unix_ms());
+    let external_adapters = Arc::new(workflow.adapters.clone());
     let selected_jobs = match &options.rerun_failed {
         Some(prev_path) => {
             let previous = wire::read(prev_path).await?;
@@ -186,10 +223,11 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     let browser = if options.ui.uses_browser()
         && let Some(bundle_ref) = bundle.as_ref()
     {
-        match BrowserSession::start(
+        match BrowserSession::start_with_artifacts(
             Arc::new(state.snapshot().clone()),
             Arc::clone(bundle_ref),
             options.open_browser,
+            artifact_store.clone(),
         ) {
             Ok(session) => Some(session),
             Err(error) => {
@@ -219,12 +257,14 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         shard_excluded_jobs,
     });
 
-    let workspace_root = options
-        .workflow_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let job_runtime = Arc::new(JobRuntimeContext {
+        run_id,
+        workspace_root,
+        started_at,
+        shutdown_grace: options.shutdown_grace,
+        external_adapters,
+        artifact_store,
+    });
 
     let (msg_tx, mut msg_rx) = mpsc::channel::<WorkerMsg>(512);
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -259,9 +299,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
                         &mut in_flight,
                         compiled_job,
                         eval_ctx,
-                        workspace_root.clone(),
-                        started_at,
-                        options.shutdown_grace,
+                        Arc::clone(&job_runtime),
                         msg_tx.clone(),
                         cancel_rx.clone(),
                     );
@@ -328,9 +366,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
                                     &mut in_flight,
                                     compiled_job,
                                     eval_ctx,
-                                    workspace_root.clone(),
-                                    started_at,
-                                    options.shutdown_grace,
+                                    Arc::clone(&job_runtime),
                                     msg_tx.clone(),
                                     cancel_rx.clone(),
                                 );
@@ -449,28 +485,25 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct JobRuntimeContext {
+    run_id: String,
+    workspace_root: PathBuf,
+    started_at: Instant,
+    shutdown_grace: Duration,
+    external_adapters: Arc<BTreeMap<String, ExternalAdapterConfig>>,
+    artifact_store: Option<Arc<LocalCasStore>>,
+}
+
 fn spawn_job_attempt(
     set: &mut JoinSet<()>,
     job: CompiledJob,
     eval_ctx: EvalContext,
-    workspace_root: PathBuf,
-    started_at: Instant,
-    shutdown_grace: Duration,
+    runtime: Arc<JobRuntimeContext>,
     tx: mpsc::Sender<WorkerMsg>,
     cancel_rx: watch::Receiver<bool>,
 ) {
     set.spawn(async move {
-        let outcome = run_compiled_job(
-            &job,
-            &eval_ctx,
-            &workspace_root,
-            started_at,
-            shutdown_grace,
-            &tx,
-            cancel_rx,
-        )
-        .await;
+        let outcome = run_compiled_job(&job, &eval_ctx, &runtime, &tx, cancel_rx).await;
         let _ = tx
             .send(WorkerMsg::JobDone {
                 job_id: job.id,
@@ -483,9 +516,7 @@ fn spawn_job_attempt(
 async fn run_compiled_job(
     job: &CompiledJob,
     eval_ctx: &EvalContext,
-    workspace_root: &Path,
-    started_at: Instant,
-    shutdown_grace: Duration,
+    runtime: &JobRuntimeContext,
     tx: &mpsc::Sender<WorkerMsg>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> JobOutcome {
@@ -498,9 +529,54 @@ async fn run_compiled_job(
     let output_path = output_dir.path().join("outputs.env");
 
     let cwd = match &job.working_dir {
-        Some(rel) => workspace_root.join(rel),
-        None => workspace_root.to_path_buf(),
+        Some(rel) => runtime.workspace_root.join(rel),
+        None => runtime.workspace_root.clone(),
     };
+
+    // Materialize declared upstream artifacts before starting job steps.
+    if !job.artifacts.download.is_empty() {
+        let Some(store) = runtime.artifact_store.as_ref() else {
+            eprintln!(
+                "[kat0-pipeline] Job {:?} requires artifacts but no CAS store is initialized",
+                job.id
+            );
+            return JobOutcome::failed(ProtocolFailureKind::Startup);
+        };
+        for dl in &job.artifacts.download {
+            let desc = match store.find_artifact(&runtime.run_id, &dl.from_job, &dl.name) {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    eprintln!(
+                        "[kat0-pipeline] Job {:?} missing upstream artifact {:?} from job {:?}",
+                        job.id, dl.name, dl.from_job
+                    );
+                    return JobOutcome::failed(ProtocolFailureKind::Startup);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[kat0-pipeline] Failed to look up artifact {:?} for job {:?}: {err}",
+                        dl.name, job.id
+                    );
+                    return JobOutcome::failed(ProtocolFailureKind::Startup);
+                }
+            };
+            if let Err(err) = store.download_to_workspace(&desc, &cwd, &dl.into) {
+                eprintln!(
+                    "[kat0-pipeline] Failed to download artifact {:?} into {:?} for job {:?}: {err}",
+                    dl.name, dl.into, job.id
+                );
+                return JobOutcome::failed(ProtocolFailureKind::Startup);
+            }
+        }
+    }
+
+    // Propagate explicitly declared secrets (never implicit inheritance) when present in host env.
+    let mut job_secret_env = BTreeMap::new();
+    for secret_name in &job.allowed_secrets {
+        if let Ok(value) = std::env::var(secret_name) {
+            job_secret_env.insert(secret_name.clone(), value);
+        }
+    }
 
     for step in &job.steps {
         if *cancel_rx.borrow() {
@@ -509,7 +585,7 @@ async fn run_compiled_job(
         if let Some(condition) = &step.condition
             && !condition.evaluate(eval_ctx)
         {
-            let at_ms = elapsed_since(started_at);
+            let at_ms = elapsed_since(runtime.started_at);
             let _ = tx
                 .send(WorkerMsg::Event(Event::StepFinished {
                     job_id: job.id.clone(),
@@ -526,7 +602,7 @@ async fn run_compiled_job(
 
         let mut attempt = 1u16;
         loop {
-            let start_ms = elapsed_since(started_at);
+            let start_ms = elapsed_since(runtime.started_at);
             let _ = tx
                 .send(WorkerMsg::Event(Event::StepStarted {
                     job_id: job.id.clone(),
@@ -538,9 +614,17 @@ async fn run_compiled_job(
                 }))
                 .await;
 
-            let step_outcome =
-                run_single_step(step, &cwd, &output_path, shutdown_grace, &mut cancel_rx).await;
-            let finish_ms = elapsed_since(started_at);
+            let step_outcome = run_single_step(
+                &job.id,
+                step,
+                &cwd,
+                &output_path,
+                &job_secret_env,
+                runtime,
+                &mut cancel_rx,
+            )
+            .await;
+            let finish_ms = elapsed_since(runtime.started_at);
 
             match step_outcome {
                 StepRunOutcome::Passed => {
@@ -602,50 +686,104 @@ async fn run_compiled_job(
         }
     }
 
+    // Upload declared job artifacts into the CAS store after all steps succeed.
+    if !job.artifacts.upload.is_empty() {
+        let Some(store) = runtime.artifact_store.as_ref() else {
+            eprintln!(
+                "[kat0-pipeline] Job {:?} declares artifact uploads but no CAS store is initialized",
+                job.id
+            );
+            return JobOutcome::failed(ProtocolFailureKind::Execution);
+        };
+        let now_ms = current_unix_ms();
+        for up in &job.artifacts.upload {
+            let ttl_secs = up
+                .retention_days
+                .map(|days| u64::from(days).saturating_mul(86_400));
+            if let Err(err) = store.upload_from_workspace(
+                ArtifactPutRequest {
+                    run_id: &runtime.run_id,
+                    job_id: &job.id,
+                    name: &up.name,
+                    original_rel_path: &up.path,
+                    created_at_ms: now_ms,
+                    ttl_secs,
+                },
+                &cwd,
+            ) {
+                eprintln!(
+                    "[kat0-pipeline] Failed to upload artifact {:?} from {:?} in job {:?}: {err}",
+                    up.name, up.path, job.id
+                );
+                return JobOutcome::failed(ProtocolFailureKind::Execution);
+            }
+        }
+    }
+
     let outputs = read_job_outputs(&output_path).await.unwrap_or_default();
     JobOutcome::passed().with_outputs(outputs)
 }
 
-enum StepRunOutcome {
+pub(crate) enum StepRunOutcome {
     Passed,
     Failed(ProtocolFailureKind),
     Cancelled,
 }
 
+pub(crate) fn build_shell_command(script: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        let mut std_cmd = std::process::Command::new("cmd");
+        std_cmd.arg("/C").raw_arg(script);
+        Command::from(std_cmd)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.args(["-e", "-c", script]);
+        c
+    }
+}
+
 async fn run_single_step(
+    job_id: &str,
     step: &CompiledStep,
     cwd: &Path,
     output_path: &Path,
-    shutdown_grace: Duration,
+    job_secret_env: &BTreeMap<String, String>,
+    runtime: &JobRuntimeContext,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
+    let mut merged_env = job_secret_env.clone();
+    merged_env.extend(step.env.clone());
+
     let mut cmd = match &step.command {
-        StepCommand::Shell(script) => {
-            #[cfg(windows)]
-            let command = {
-                use std::os::windows::process::CommandExt as _;
-                let mut std_cmd = std::process::Command::new("cmd");
-                std_cmd.arg("/C").raw_arg(script);
-                Command::from(std_cmd)
-            };
-            #[cfg(not(windows))]
-            let command = {
-                let mut c = Command::new("sh");
-                c.args(["-e", "-c", script]);
-                c
-            };
-            command
-        }
+        StepCommand::Shell(script) => build_shell_command(script),
         StepCommand::Argv { program, args } => {
             let mut command = Command::new(program);
             command.args(args);
             command
         }
+        StepCommand::Adapter { name, inputs } => {
+            let adapter_ctx = AdapterRunContext {
+                job_id,
+                step_id: &step.id,
+                cwd,
+                workspace_root: &runtime.workspace_root,
+                output_path,
+                env: &merged_env,
+                timeout_ms: step.timeout_ms,
+                shutdown_grace: runtime.shutdown_grace,
+                external_adapters: &runtime.external_adapters,
+            };
+            return run_adapter_step(name, inputs, &adapter_ctx, cancel_rx).await;
+        }
     };
 
     cmd.current_dir(cwd)
         .env(JOB_OUTPUT_ENV, output_path)
-        .envs(&step.env)
+        .envs(&merged_env)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -662,7 +800,7 @@ async fn run_single_step(
             biased;
             changed = cancel_rx.changed() => {
                 if changed.is_ok() && *cancel_rx.borrow() {
-                    terminate_child(&mut child, shutdown_grace).await;
+                    terminate_child(&mut child, runtime.shutdown_grace).await;
                     return StepRunOutcome::Cancelled;
                 }
                 match child.wait().await {
@@ -691,7 +829,7 @@ async fn run_single_step(
     }
 }
 
-async fn terminate_child(child: &mut tokio::process::Child, grace: Duration) {
+pub(crate) async fn terminate_child(child: &mut tokio::process::Child, grace: Duration) {
     if !grace.is_zero()
         && signal::send_graceful_terminate(child)
         && timeout(grace, child.wait()).await.is_ok()
@@ -752,8 +890,106 @@ async fn resolve_shard_exclusions(
     Ok(shardable_ids.difference(&owned).cloned().collect())
 }
 
+struct FsWorkflowSource {
+    workspace_root: PathBuf,
+}
+
+impl WorkflowSource for FsWorkflowSource {
+    fn load(&self, reference: &str) -> Result<String, EngineError> {
+        let normalized = normalize_workflow_ref("", reference)?;
+        let canonical_root = std_fs::canonicalize(&self.workspace_root).map_err(|err| {
+            EngineError::new(format!(
+                "Failed to canonicalize workspace root {}: {err}",
+                self.workspace_root.display()
+            ))
+        })?;
+        let mut current = canonical_root.clone();
+        for segment in normalized.split('/') {
+            current.push(segment);
+            let meta = std_fs::symlink_metadata(&current).map_err(|err| {
+                EngineError::new(format!(
+                    "Reusable workflow {normalized:?} not accessible: {err}"
+                ))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(EngineError::new(format!(
+                    "Reusable workflow {normalized:?} must not traverse a symlink"
+                )));
+            }
+        }
+        let meta = std_fs::symlink_metadata(&current)
+            .map_err(|err| EngineError::new(format!("Failed to inspect {normalized:?}: {err}")))?;
+        if !meta.file_type().is_file() {
+            return Err(EngineError::new(format!(
+                "Reusable workflow {normalized:?} must be a regular file"
+            )));
+        }
+        if meta.len() > MAX_WORKFLOW_BYTES as u64 {
+            return Err(EngineError::new(format!(
+                "Reusable workflow {normalized:?} exceeds maximum of {} KiB",
+                MAX_WORKFLOW_BYTES / 1024
+            )));
+        }
+        let canonical_file = std_fs::canonicalize(&current).map_err(|err| {
+            EngineError::new(format!("Failed to canonicalize {normalized:?}: {err}"))
+        })?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return Err(EngineError::new(format!(
+                "Reusable workflow {normalized:?} escapes workspace root"
+            )));
+        }
+        std_fs::read_to_string(&canonical_file).map_err(|err| {
+            EngineError::new(format!(
+                "Failed to read reusable workflow {normalized:?}: {err}"
+            ))
+        })
+    }
+}
+
+async fn load_lockfile(
+    workspace_root: &Path,
+    explicit_path: Option<&Path>,
+) -> RunResult<Option<WorkflowLockfile>> {
+    let path = match explicit_path {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let default_path = workspace_root.join(".kat0").join("workflows.lock");
+            if !default_path.exists() {
+                return Ok(None);
+            }
+            default_path
+        }
+    };
+    let meta = fs::metadata(&path)
+        .await
+        .map_err(|err| format!("Failed to inspect lockfile {}: {err}", path.display()))?;
+    if meta.len() > MAX_WORKFLOW_BYTES as u64 {
+        return Err(format!(
+            "Workflow lockfile {} exceeds maximum of {} KiB",
+            path.display(),
+            MAX_WORKFLOW_BYTES / 1024
+        )
+        .into());
+    }
+    let content = fs::read_to_string(&path)
+        .await
+        .map_err(|err| format!("Failed to read lockfile {}: {err}", path.display()))?;
+    let lockfile = if path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        WorkflowLockfile::parse_json(&content)?
+    } else {
+        WorkflowLockfile::parse_toml(&content)?
+    };
+    Ok(Some(lockfile))
+}
+
 async fn load_and_compile_workflow(
     path: &Path,
+    workspace_root: &Path,
+    lockfile_path: Option<&Path>,
 ) -> RunResult<kat0_pipeline_engine::CompiledWorkflow> {
     let format = WorkflowDoc::format_from_extension(path.extension().and_then(OsStr::to_str))?;
     let meta = fs::metadata(path)
@@ -771,7 +1007,19 @@ async fn load_and_compile_workflow(
         .await
         .map_err(|error| format!("Failed to read workflow {}: {error}", path.display()))?;
     let doc = WorkflowDoc::parse(format, &content)?;
-    Ok(doc.compile()?)
+    let lockfile = load_lockfile(workspace_root, lockfile_path).await?;
+    let source = FsWorkflowSource {
+        workspace_root: workspace_root.to_path_buf(),
+    };
+    let resolved = resolve_workflow(&doc, "", &source, lockfile.as_ref())?;
+    Ok(resolved.compile()?)
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 async fn read_job_outputs(path: &Path) -> Result<BTreeMap<String, String>, std::io::Error> {
@@ -1057,5 +1305,203 @@ steps = [{{ id = "clean", title = "Clean", run = "echo clean" }}]
                 .and_then(|r| r.skip_reason),
             Some(SkipReason::Filtered)
         );
+    }
+
+    #[tokio::test]
+    async fn exec_resolves_reusable_workflows_with_lockfile_and_artifact_cas_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let workflows_dir = dir.path().join("workflows");
+        std_fs::create_dir_all(&workflows_dir).unwrap();
+        std_fs::create_dir_all(dir.path().join(".kat0")).unwrap();
+
+        #[cfg(not(windows))]
+        let write_cmd = "mkdir -p dist && printf 'artifact-%s' '${{ inputs.tag }}' > dist/out.txt";
+        #[cfg(windows)]
+        let write_cmd =
+            "if not exist dist mkdir dist && <nul set /p=artifact-${{ inputs.tag }}> dist\\out.txt";
+
+        let reusable_body = format!(
+            r#"
+schema_version = 1
+title = "Reusable Producer"
+description = "Writes a tagged artifact"
+
+[inputs.tag]
+type = "string"
+required = true
+
+[jobs.produce]
+title = "Produce ${{{{ inputs.tag }}}}"
+stage = "Build"
+is_test = false
+steps = [
+  {{ id = "gen", title = "Generate", run = {write_cmd:?} }},
+]
+[jobs.produce.artifacts]
+upload = [{{ name = "bundle", path = "dist/out.txt", retention_days = 1 }}]
+"#
+        );
+        let reusable_path = workflows_dir.join("produce.toml");
+        std_fs::write(&reusable_path, &reusable_body).unwrap();
+
+        let digest = kat0_pipeline_engine::sha256::hex_prefix(reusable_body.as_bytes(), 32);
+        let lockfile_body = format!(
+            "schema_version = 1\n\n[workflows.\"workflows/produce.toml\"]\nsha256 = \"{digest}\"\n"
+        );
+        let lockfile_path = dir.path().join(".kat0").join("workflows.lock");
+        std_fs::write(&lockfile_path, &lockfile_body).unwrap();
+
+        #[cfg(not(windows))]
+        let verify_cmd = "grep -qx 'artifact-v5' in/out.txt";
+        #[cfg(windows)]
+        let verify_cmd = "findstr /X /C:\"artifact-v5\" in\\out.txt >nul";
+
+        let root_toml = format!(
+            r#"
+schema_version = 1
+title = "Root Pipeline"
+description = "Reusable workflow + CAS artifact handoff"
+workers = 2
+
+[jobs.prep]
+uses = "./workflows/produce.toml"
+with = {{ tag = "v5" }}
+
+[jobs.verify]
+title = "Verify downloaded artifact"
+stage = "Verify"
+needs = ["prep"]
+steps = [
+  {{ id = "check", title = "Verify content", run = {verify_cmd:?} }},
+]
+[jobs.verify.artifacts]
+download = [{{ from_job = "prep__produce", name = "bundle", into = "in/out.txt" }}]
+"#
+        );
+        let workflow_path = dir.path().join("kat0-pipeline.toml");
+        std_fs::write(&workflow_path, root_toml).unwrap();
+
+        let cas_dir = dir.path().join("cas-store");
+        let report_dir = dir.path().join("report");
+        let mut opts = ExecOptions::with_output(
+            workflow_path.clone(),
+            OutputTarget::FlatDir(report_dir.clone()),
+        );
+        opts.write_html = false;
+        opts.artifact_store = Some(cas_dir.clone());
+        execute(opts).await.unwrap();
+
+        let snap = v2::decode(&std_fs::read(report_dir.join("snapshot.json")).unwrap()).unwrap();
+        assert_eq!(snap.status, Status::Passed);
+        assert_eq!(snap.job_status("prep__produce"), Some(Status::Passed));
+        assert_eq!(snap.job_status("verify"), Some(Status::Passed));
+        assert_eq!(
+            std_fs::read_to_string(dir.path().join("in/out.txt")).unwrap(),
+            "artifact-v5"
+        );
+
+        // Tampering with the lockfile digest must reject execution before running any job.
+        let bad_lock = "schema_version = 1\n\n[workflows.\"workflows/produce.toml\"]\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n";
+        std_fs::write(&lockfile_path, bad_lock).unwrap();
+        let bad_report = dir.path().join("report-bad-lock");
+        let mut bad_opts =
+            ExecOptions::with_output(workflow_path, OutputTarget::FlatDir(bad_report));
+        bad_opts.write_html = false;
+        assert!(execute(bad_opts).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn exec_runs_http_adapter_and_pinned_external_adapter_with_sha256_enforcement() {
+        use axum::{Router, routing::get};
+
+        let server = crate::http::LocalServer::start(None, |_| {
+            Router::new().route("/health", get(|| async { "service-ready" }))
+        })
+        .unwrap();
+        let health_url = format!("{}/health", server.origin());
+
+        let dir = tempfile::tempdir().unwrap();
+        let tools_dir = dir.path().join("tools");
+        std_fs::create_dir_all(&tools_dir).unwrap();
+
+        #[cfg(not(windows))]
+        let (adapter_rel, adapter_bytes) = {
+            let script = "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"schema_version\":1,\"status\":\"passed\",\"outputs\":{\"greeting\":\"hello-adapter\"}}'\n";
+            ("tools/kat0-adapter-echo.sh", script.as_bytes().to_vec())
+        };
+        #[cfg(windows)]
+        let (adapter_rel, adapter_bytes) = {
+            let script = "@echo off\r\nset /p _req=\r\necho {\"schema_version\":1,\"status\":\"passed\",\"outputs\":{\"greeting\":\"hello-adapter\"}}\r\n";
+            ("tools/kat0-adapter-echo.cmd", script.as_bytes().to_vec())
+        };
+        let adapter_path = dir.path().join(adapter_rel);
+        std_fs::write(&adapter_path, &adapter_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std_fs::set_permissions(&adapter_path, std_fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let adapter_sha = kat0_pipeline_engine::sha256::hex_prefix(&adapter_bytes, 32);
+
+        let workflow_toml = format!(
+            r#"
+schema_version = 1
+title = "Adapter Suite"
+description = "HTTP probe + pinned external adapter"
+
+[adapters.echo_ext]
+path = {adapter_rel:?}
+sha256 = {adapter_sha:?}
+capabilities = ["exec_process"]
+
+[jobs.probe_and_ext]
+title = "Probe and External"
+stage = "Verify"
+steps = [
+  {{ id = "http_ok", title = "HTTP 200", adapter = "http", with = {{ url = {health_url:?}, expect_status = "200", expect_body_contains = "service-ready" }} }},
+  {{ id = "ext_ok", title = "External echo", adapter = "echo_ext", with = {{ mode = "test" }} }},
+]
+
+[jobs.after]
+title = "Consume output"
+stage = "Done"
+needs = ["probe_and_ext"]
+if = "needs.probe_and_ext.outputs.greeting == 'hello-adapter'"
+steps = [
+  {{ id = "ok", title = "OK", adapter = "exec", with = {{ run = "echo ok" }} }},
+]
+"#
+        );
+        let workflow_path = dir.path().join("kat0-pipeline.toml");
+        std_fs::write(&workflow_path, workflow_toml).unwrap();
+
+        let report_dir = dir.path().join("report-ok");
+        let mut opts = ExecOptions::with_output(
+            workflow_path.clone(),
+            OutputTarget::FlatDir(report_dir.clone()),
+        );
+        opts.write_html = false;
+        execute(opts).await.unwrap();
+
+        let snap = v2::decode(&std_fs::read(report_dir.join("snapshot.json")).unwrap()).unwrap();
+        assert_eq!(snap.status, Status::Passed);
+        assert_eq!(snap.job_status("probe_and_ext"), Some(Status::Passed));
+        assert_eq!(snap.job_status("after"), Some(Status::Passed));
+
+        // Tampering with the external adapter binary on disk must cause SHA-256 refusal!
+        let mut tampered = adapter_bytes;
+        tampered.extend_from_slice(b"\n# tampered\n");
+        std_fs::write(&adapter_path, &tampered).unwrap();
+        let bad_report = dir.path().join("report-tampered");
+        let mut bad_opts =
+            ExecOptions::with_output(workflow_path, OutputTarget::FlatDir(bad_report.clone()));
+        bad_opts.write_html = false;
+        assert!(execute(bad_opts).await.is_err());
+        let bad_snap =
+            v2::decode(&std_fs::read(bad_report.join("snapshot.json")).unwrap()).unwrap();
+        assert_eq!(bad_snap.status, Status::Failed);
+        assert_eq!(bad_snap.job_status("probe_and_ext"), Some(Status::Failed));
+
+        server.close().await.unwrap();
     }
 }

@@ -62,7 +62,7 @@ prints the origin URL to stdout, and shuts down cleanly on stdin EOF.";
 enum Action {
     Print(&'static str),
     Run(run::RunCommand),
-    Exec(exec::ExecCommand),
+    Exec(Box<exec::ExecCommand>),
     Merge(merge::MergeCommand),
     Export(export::ExportCommand),
     Sample,
@@ -78,7 +78,7 @@ pub(crate) async fn dispatch() -> RunResult {
             Ok(())
         }
         Action::Run(command) => run::execute(command).await,
-        Action::Exec(command) => exec::execute(command).await,
+        Action::Exec(command) => exec::execute(*command).await,
         Action::Merge(command) => merge::execute(command).await,
         Action::Export(command) => export::execute(command).await,
         Action::Sample => preview::report().await,

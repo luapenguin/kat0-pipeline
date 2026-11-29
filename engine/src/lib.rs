@@ -43,6 +43,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod adapter;
+pub mod artifact;
 pub mod dag;
 pub mod error;
 pub mod expr;
@@ -50,10 +52,22 @@ pub mod matrix;
 pub mod merge;
 pub mod rerun;
 pub mod retry;
+pub mod reusable;
 pub mod sha256;
 pub mod shard;
 pub mod workflow;
 
+pub use adapter::{
+    ADAPTER_MANIFEST_SCHEMA_VERSION, ADAPTER_PROTOCOL_SCHEMA_VERSION, AdapterCapability,
+    AdapterInputSchema, AdapterInputType, AdapterManifest, AdapterRequest, AdapterResponse,
+    ExternalAdapterConfig, MAX_ADAPTER_MESSAGE_BYTES, StepAdapter, builtin_adapter_manifest,
+    builtin_exec_manifest, builtin_http_manifest, builtin_ndjson_manifest,
+};
+pub use artifact::{
+    ArtifactDescriptor, ArtifactDownloadSpec, ArtifactPutRequest, ArtifactQuota, ArtifactStore,
+    ArtifactUploadSpec, JobArtifactsSpec, validate_artifact_name, validate_safe_rel_path,
+    validate_sha256_hex,
+};
 pub use dag::{DagJobSpec, DagPlan, DagScheduler, JobOutcome, ScheduleAction, SchedulerOptions};
 pub use error::EngineError;
 pub use expr::{Condition, EvalContext};
@@ -64,6 +78,11 @@ pub use rerun::{
     RERUN_SELECTION_SCHEMA_VERSION, RerunSelection, compute_rerun_plan, compute_rerun_plan_for_dag,
 };
 pub use retry::{BackoffStrategy, MAX_BACKOFF_MS, RetryBudget, RetryDecision, RetryPolicy};
+pub use reusable::{
+    MemoryWorkflowSource, WORKFLOW_LOCKFILE_SCHEMA_VERSION, WorkflowInputSpec, WorkflowLockEntry,
+    WorkflowLockfile, WorkflowOutputSpec, WorkflowSource, interpolate_inputs,
+    normalize_workflow_ref, resolve_workflow,
+};
 pub use shard::{ShardItem, ShardSpec, ShardStrategy, assign_shard, durations_from_snapshot};
 pub use workflow::{
     CompiledJob, CompiledStep, CompiledWorkflow, StepCommand, WORKFLOW_SCHEMA_VERSION, WorkflowDoc,
