@@ -219,57 +219,71 @@ fn merge_case_defs(
     total_cases: &mut usize,
     total_steps: &mut usize,
 ) -> Result<Vec<Case>, EngineError> {
-    let mut case_order: Vec<String> = Vec::new();
-    let mut case_titles: BTreeMap<String, String> = BTreeMap::new();
-    let mut case_steps: BTreeMap<String, Vec<Step>> = BTreeMap::new();
-    let mut case_step_seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    struct PendingCase {
+        id: String,
+        title: String,
+        steps: Vec<Step>,
+        seen_steps: BTreeSet<String>,
+    }
+
+    let mut pending: Vec<PendingCase> = Vec::new();
+    let mut index_by_id: BTreeMap<String, usize> = BTreeMap::new();
 
     for job in jobs {
         for case in &job.cases {
-            if !case_titles.contains_key(&case.id) {
-                case_order.push(case.id.clone());
-                case_titles.insert(case.id.clone(), case.title.clone());
-                case_steps.insert(case.id.clone(), Vec::new());
-                case_step_seen.insert(case.id.clone(), BTreeSet::new());
-            }
-            let steps_out = case_steps.get_mut(&case.id).expect("inserted");
-            let seen = case_step_seen.get_mut(&case.id).expect("inserted");
+            let slot = match index_by_id.get(&case.id).copied() {
+                Some(idx) => &mut pending[idx],
+                None => {
+                    let idx = pending.len();
+                    index_by_id.insert(case.id.clone(), idx);
+                    pending.push(PendingCase {
+                        id: case.id.clone(),
+                        title: case.title.clone(),
+                        steps: Vec::new(),
+                        seen_steps: BTreeSet::new(),
+                    });
+                    &mut pending[idx]
+                }
+            };
             for step in &case.steps {
-                if seen.insert(step.id.clone()) {
-                    steps_out.push(step.clone());
+                if slot.seen_steps.insert(step.id.clone()) {
+                    slot.steps.push(step.clone());
                 }
             }
         }
     }
 
-    if case_order.len() > MAX_CASES_PER_JOB {
+    if pending.len() > MAX_CASES_PER_JOB {
         return Err(EngineError::new(format!(
             "Merged job exceeds maximum of {MAX_CASES_PER_JOB} cases"
         )));
     }
-    *total_cases = total_cases.saturating_add(case_order.len());
+    *total_cases = total_cases.saturating_add(pending.len());
     if *total_cases > MAX_TOTAL_CASES {
         return Err(EngineError::new(format!(
             "Merged snapshot exceeds maximum of {MAX_TOTAL_CASES} total cases"
         )));
     }
 
-    let mut merged = Vec::with_capacity(case_order.len());
-    for id in case_order {
-        let steps = case_steps.remove(&id).unwrap_or_default();
-        if steps.len() > MAX_STEPS_PER_CONTAINER {
+    let mut merged = Vec::with_capacity(pending.len());
+    for entry in pending {
+        if entry.steps.len() > MAX_STEPS_PER_CONTAINER {
             return Err(EngineError::new(format!(
-                "Merged case {id:?} exceeds maximum of {MAX_STEPS_PER_CONTAINER} steps"
+                "Merged case {:?} exceeds maximum of {MAX_STEPS_PER_CONTAINER} steps",
+                entry.id
             )));
         }
-        *total_steps = total_steps.saturating_add(steps.len());
+        *total_steps = total_steps.saturating_add(entry.steps.len());
         if *total_steps > MAX_TOTAL_STEPS {
             return Err(EngineError::new(format!(
                 "Merged snapshot exceeds maximum of {MAX_TOTAL_STEPS} total steps"
             )));
         }
-        let title = case_titles.remove(&id).unwrap_or_else(|| id.clone());
-        merged.push(Case { id, title, steps });
+        merged.push(Case {
+            id: entry.id,
+            title: entry.title,
+            steps: entry.steps,
+        });
     }
     Ok(merged)
 }

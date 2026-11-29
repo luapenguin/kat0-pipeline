@@ -1,0 +1,4 @@
+# Allow `.unwrap()` and `.expect()` inside unit/integration tests while
+# denying them across all production library, CLI, and WASM paths.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

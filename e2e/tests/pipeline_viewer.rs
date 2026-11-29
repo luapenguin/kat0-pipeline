@@ -75,8 +75,7 @@ async fn pipeline_viewer_renders_offline_and_observes_live_snapshots() -> TestRe
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("e2e lives directly under the kat0-pipeline workspace root")
-        .to_owned()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
 async fn within<T, E: Into<BoxError>>(
