@@ -4,6 +4,7 @@ members = [
   "protocol",
   "engine",
   "reporter",
+  "store",
   "playwright",
   "client",
   "server",
@@ -25,6 +26,7 @@ readme = "README.md"
 kat0-pipeline-protocol = { path = "protocol", version = "0.4.0" }
 kat0-pipeline-engine = { path = "engine", version = "0.4.0" }
 kat0-pipeline-reporter = { path = "reporter", version = "0.4.0" }
+kat0-pipeline-store = { path = "store", version = "0.4.0" }
 kat0-pipeline-playwright = { path = "playwright", version = "0.4.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,0 +1,23 @@
+[package]
+name = "kat0-pipeline-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/kat0-pipeline-store"
+readme.workspace = true
+description = "Local content-addressed artifact store (CAS) with SHA-256 verification, atomic staging, quotas, and TTL pruning for kat0-pipeline"
+keywords = ["pipeline", "artifacts", "cas", "sha256", "storage"]
+categories = ["development-tools::testing", "filesystem"]
+include = ["Cargo.toml", "LICENSE", "src/**"]
+
+[dependencies]
+kat0-pipeline-engine.workspace = true
+kat0-pipeline-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

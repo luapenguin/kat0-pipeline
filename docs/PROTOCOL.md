@@ -308,3 +308,16 @@ Accepted by `kat0-pipeline import` (up to `64 KiB` and `64` steps) for single-jo
 ```
 
 Step `result.status` accepts `"passed"`, `"failed"` (with `"kind": "startup" | "assertion" | "execution"`), or `"skipped"`.
+
+---
+
+## 7. External Adapter RPC, Reusable Lockfile & CAS Artifacts (`v0.5` extensions)
+
+- **External Adapter JSON-Line RPC (`schema_version = 1`, `<= 256 KiB` per line):**
+  - Orchestrator writes one `AdapterRequest` JSON line (`schema_version`, `adapter`, `job_id`, `step_id`, `inputs`, `capabilities`) to `stdin` and closes `stdin`, after verifying the binary's on-disk SHA-256 matches `ExternalAdapterConfig.sha256` and that no symlink escapes the workspace.
+  - Adapter responds on `stdout` with one `AdapterResponse` JSON line (`schema_version`, `status: "passed"|"failed"|"cancelled"`, optional `failure_kind`, optional sanitized `outputs`, optional `message`).
+- **Reusable Workflow Lockfile (`.kat0/workflows.lock`, `schema_version = 1`):**
+  - Maps canonical workspace-relative workflow paths under `[workflows."<path>"]` to a 64-hex `sha256` digest verified before resolving `uses = "./..."` inclusions (max depth `MAX_WORKFLOW_INCLUDE_DEPTH = 8`, strict cycle detection, zero implicit secret inheritance).
+- **Content-Addressed Artifact Store (`kat0-pipeline-store`) & Safe HTTP Download:**
+  - Blobs are stored under `blobs/<2-hex>/<64-hex>` with per-run `runs/<run_id>/index.json` (`schema_version = 1`), enforced quotas (`MAX_ARTIFACTS_PER_JOB = 16`, `MAX_ARTIFACTS_PER_RUN = 128`, `MAX_ARTIFACT_BYTES = 64 MiB`, `MAX_RUN_ARTIFACTS_BYTES = 256 MiB`), and SHA-256 read verification.
+  - When live browser mode runs with an artifact store, `GET /artifacts/{sha256}/{filename}` validates the digest and filename, blocks cross-site `Sec-Fetch-Site`, and returns `application/octet-stream` with `Content-Disposition: attachment; filename="<filename>"` and `X-Content-Type-Options: nosniff`.

@@ -10,13 +10,15 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{Path as AxumPath, Request, State},
     http::{HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
+use kat0_pipeline_engine::{ArtifactStore, validate_artifact_name, validate_sha256_hex};
 use kat0_pipeline_protocol::model::Snapshot;
+use kat0_pipeline_store::LocalCasStore;
 use tokio::{net::TcpListener, runtime::Handle, sync::watch, task::JoinHandle, time::timeout};
 
 use crate::{
@@ -129,22 +131,39 @@ impl LocalServer {
 }
 
 /// Serves an in-memory live run backed by a `watch` channel of pre-serialized snapshots with
-/// SSE (`/events`) and fallback `/snapshot`.
-pub fn live_routes(
+/// SSE (`/events`), fallback `/snapshot`, and optional safe CAS artifact downloads
+/// (`/artifacts/{sha256}/{filename}`).
+pub fn live_routes_with_artifacts(
     updates: watch::Receiver<PublishedSnapshot>,
     bundle: Arc<Bundle>,
     shutdown: ShutdownSignal,
+    artifact_store: Option<Arc<LocalCasStore>>,
 ) -> Router {
     Router::new()
         .route("/", get(live_panel_page))
         .route("/snapshot", get(live_snapshot))
         .route("/events", get(live_sse))
+        .route(
+            "/artifacts/{sha256}/{filename}",
+            get(live_artifact_download),
+        )
         .with_state(LiveState {
             updates,
             bundle,
             shutdown,
             clients: ClientPool::default(),
+            artifact_store,
         })
+}
+
+/// Serves an in-memory live run without an attached artifact store.
+#[cfg(test)]
+pub fn live_routes(
+    updates: watch::Receiver<PublishedSnapshot>,
+    bundle: Arc<Bundle>,
+    shutdown: ShutdownSignal,
+) -> Router {
+    live_routes_with_artifacts(updates, bundle, shutdown, None)
 }
 
 #[derive(Clone)]
@@ -153,6 +172,7 @@ struct LiveState {
     bundle: Arc<Bundle>,
     shutdown: ShutdownSignal,
     clients: ClientPool,
+    artifact_store: Option<Arc<LocalCasStore>>,
 }
 
 async fn live_panel_page(State(state): State<LiveState>) -> impl IntoResponse {
@@ -176,6 +196,38 @@ async fn live_snapshot(State(state): State<LiveState>) -> impl IntoResponse {
 
 async fn live_sse(State(state): State<LiveState>) -> Response {
     watch_events(state.updates, state.shutdown, &state.clients)
+}
+
+async fn live_artifact_download(
+    State(state): State<LiveState>,
+    AxumPath((sha256, filename)): AxumPath<(String, String)>,
+) -> Response {
+    let Some(store) = state.artifact_store.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if validate_sha256_hex(&sha256).is_err() || validate_artifact_name(&filename).is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let bytes = match store.get_bytes(&sha256) {
+        Ok(bytes) => bytes,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    let Ok(disposition_header) = HeaderValue::from_str(&disposition) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (header::CONTENT_DISPOSITION, disposition_header),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 /// The client keeps the initial definition; a live publisher may change only the rows and clock.
@@ -266,7 +318,7 @@ async fn security_guard(
     }
 
     let path = request.uri().path();
-    if matches!(path, "/events" | "/snapshot")
+    if (matches!(path, "/events" | "/snapshot") || path.starts_with("/artifacts/"))
         && let Some(fetch_site) = request
             .headers()
             .get(&SEC_FETCH_SITE)
@@ -805,5 +857,66 @@ mod tests {
                 .contains("script-src 'none'")
         );
         strict.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn artifact_download_endpoint_enforces_attachment_disposition_nosniff_and_validation() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            LocalCasStore::open(
+                store_dir.path(),
+                kat0_pipeline_engine::ArtifactQuota::default(),
+            )
+            .unwrap(),
+        );
+        let desc = store
+            .put_bytes(
+                kat0_pipeline_engine::ArtifactPutRequest {
+                    run_id: "run-http",
+                    job_id: "build",
+                    name: "trace.zip",
+                    original_rel_path: "traces/trace.zip",
+                    created_at_ms: 1_000,
+                    ttl_secs: None,
+                },
+                b"PK\x03\x04payload",
+            )
+            .unwrap();
+
+        let (_tx, rx) = watch::channel(published(Status::Running, 50));
+        let bundle = Arc::new(Bundle::for_test());
+        let hash = bundle.loader_csp_hash().to_owned();
+        let server = LocalServer::start(Some(&hash), move |shutdown| {
+            live_routes_with_artifacts(rx, bundle, shutdown, Some(store))
+        })
+        .unwrap();
+
+        let ok_resp = request(&server, &format!("/artifacts/{}/trace.zip", desc.sha256)).await;
+        assert!(ok_resp.starts_with("HTTP/1.1 200"), "got: {ok_resp}");
+        let lower = ok_resp.to_ascii_lowercase();
+        assert!(lower.contains("content-type: application/octet-stream"));
+        assert!(lower.contains("content-disposition: attachment; filename=\"trace.zip\""));
+        assert!(lower.contains("x-content-type-options: nosniff"));
+        assert!(ok_resp.ends_with("PK\x03\x04payload"));
+
+        // Invalid digest or filename rejected with 400.
+        let bad_sha = request(&server, "/artifacts/not-a-sha/trace.zip").await;
+        assert!(bad_sha.starts_with("HTTP/1.1 400"), "got: {bad_sha}");
+        let bad_name = request(&server, &format!("/artifacts/{}/.hidden", desc.sha256)).await;
+        assert!(bad_name.starts_with("HTTP/1.1 400"), "got: {bad_name}");
+
+        // Cross-site fetch to /artifacts/ is rejected with 403.
+        let host = server.origin().strip_prefix("http://").unwrap();
+        let mut client = TcpStream::connect(host).await.unwrap();
+        let cross = format!(
+            "GET /artifacts/{}/trace.zip HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+            desc.sha256
+        );
+        client.write_all(cross.as_bytes()).await.unwrap();
+        let mut cross_resp = String::new();
+        client.read_to_string(&mut cross_resp).await.unwrap();
+        assert!(cross_resp.starts_with("HTTP/1.1 403"), "got: {cross_resp}");
+
+        server.close().await.unwrap();
     }
 }

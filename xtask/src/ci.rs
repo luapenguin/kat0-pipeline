@@ -19,35 +19,39 @@ const MSRV_CORE: &str = "1.88.0";
 const MSRV_PLAYWRIGHT: &str = "1.95.0";
 const MAX_CRATE_BYTES: u64 = 10 * 1024 * 1024;
 
-const PUBLISHABLE_CRATES: [&str; 5] = [
+const PUBLISHABLE_CRATES: [&str; 6] = [
     "kat0-pipeline-protocol",
     "kat0-pipeline-engine",
     "kat0-pipeline-reporter",
+    "kat0-pipeline-store",
     "kat0-pipeline-playwright",
     "kat0-pipeline",
 ];
 
-const HOST_CRATES: [&str; 7] = [
+const HOST_CRATES: [&str; 8] = [
     "kat0-pipeline-protocol",
     "kat0-pipeline-engine",
     "kat0-pipeline-reporter",
+    "kat0-pipeline-store",
     "kat0-pipeline-playwright",
     "kat0-pipeline",
     "xtask",
     "kat0-pipeline-e2e",
 ];
 
-const DOC_CRATES: [&str; 4] = [
+const DOC_CRATES: [&str; 5] = [
     "kat0-pipeline-protocol",
     "kat0-pipeline-engine",
     "kat0-pipeline-reporter",
+    "kat0-pipeline-store",
     "kat0-pipeline-playwright",
 ];
 
-const CORE_MSRV_CRATES: [&str; 4] = [
+const CORE_MSRV_CRATES: [&str; 5] = [
     "kat0-pipeline-protocol",
     "kat0-pipeline-engine",
     "kat0-pipeline-reporter",
+    "kat0-pipeline-store",
     "kat0-pipeline",
 ];
 
@@ -90,7 +94,7 @@ impl Check {
                 "cargo fmt, clippy (host + WASM), rustdoc, unit/doc tests, and asset manifest"
             }
             Self::MsrvCore => {
-                "MSRV Rust 1.88 on core publishable crates (protocol, engine, reporter, server)"
+                "MSRV Rust 1.88 on core publishable crates (protocol, engine, reporter, store, server)"
             }
             Self::MsrvPlaywright => "MSRV Rust 1.95 on kat0-pipeline-playwright",
             Self::PackageAndInstall => {

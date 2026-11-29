@@ -67,3 +67,21 @@ pub const MAX_MATRIX_VALUE_BYTES: usize = 128;
 pub const MAX_SHARDS: u16 = 256;
 /// Maximum number of shard snapshot files accepted by a single `merge` operation.
 pub const MAX_MERGE_SNAPSHOTS: usize = 256;
+/// Maximum nested inclusion depth allowed when resolving reusable workflows (`uses`).
+pub const MAX_WORKFLOW_INCLUDE_DEPTH: usize = 8;
+/// Maximum number of declared inputs on a single reusable workflow.
+pub const MAX_WORKFLOW_INPUTS: usize = 64;
+/// Maximum number of declared secret names on a single workflow or job.
+pub const MAX_WORKFLOW_SECRETS: usize = 64;
+/// Maximum number of capabilities declared by a single adapter manifest.
+pub const MAX_ADAPTER_CAPABILITIES: usize = 16;
+/// Maximum number of artifacts uploaded or downloaded by a single job.
+pub const MAX_ARTIFACTS_PER_JOB: usize = 16;
+/// Maximum total number of artifacts stored for a single pipeline run.
+pub const MAX_ARTIFACTS_PER_RUN: usize = 128;
+/// Maximum UTF-8 byte length for a pipeline artifact name.
+pub const MAX_ARTIFACT_NAME_BYTES: usize = 128;
+/// Default maximum byte size allowed for a single pipeline artifact (64 MiB).
+pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+/// Default maximum combined artifact bytes allowed for a single pipeline run (256 MiB).
+pub const MAX_RUN_ARTIFACTS_BYTES: u64 = 256 * 1024 * 1024;
