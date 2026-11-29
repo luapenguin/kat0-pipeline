@@ -822,7 +822,6 @@ mod tests {
     fn rejects_path_traversal_and_symlink_escape() {
         let store_dir = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
         let store = LocalCasStore::open(store_dir.path(), ArtifactQuota::default()).unwrap();
 
         assert!(
@@ -837,6 +836,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
             let secret = outside.path().join("secret.txt");
             fs::write(&secret, b"top-secret").unwrap();
             symlink(&secret, workspace.path().join("link.txt")).unwrap();

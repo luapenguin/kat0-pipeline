@@ -1317,8 +1317,7 @@ steps = [{{ id = "clean", title = "Clean", run = "echo clean" }}]
         #[cfg(not(windows))]
         let write_cmd = "mkdir -p dist && printf 'artifact-%s' '${{ inputs.tag }}' > dist/out.txt";
         #[cfg(windows)]
-        let write_cmd =
-            "if not exist dist mkdir dist && <nul set /p=artifact-${{ inputs.tag }}> dist\\out.txt";
+        let write_cmd = "mkdir dist && >dist\\out.txt echo artifact-${{ inputs.tag }}";
 
         let reusable_body = format!(
             r#"
@@ -1396,7 +1395,9 @@ download = [{{ from_job = "prep__produce", name = "bundle", into = "in/out.txt" 
         assert_eq!(snap.job_status("prep__produce"), Some(Status::Passed));
         assert_eq!(snap.job_status("verify"), Some(Status::Passed));
         assert_eq!(
-            std_fs::read_to_string(dir.path().join("in/out.txt")).unwrap(),
+            std_fs::read_to_string(dir.path().join("in/out.txt"))
+                .unwrap()
+                .trim_end_matches(['\r', '\n']),
             "artifact-v5"
         );
 

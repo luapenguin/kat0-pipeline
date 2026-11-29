@@ -289,7 +289,7 @@ async fn run_builtin_http(
             .write_all(request.as_bytes())
             .await
             .map_err(|_| ProtocolFailureKind::Execution)?;
-        let _ = stream.shutdown().await;
+        // Let the HTTP server close the connection after sending its response (`Connection: close`).
 
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -539,7 +539,32 @@ fn verify_pinned_adapter_binary(
             config.path, config.sha256
         ));
     }
-    Ok(canonical_bin)
+    Ok(strip_windows_verbatim_prefix(canonical_bin))
+}
+
+/// Strips the Windows `\\?\` verbatim prefix from local drive paths (`\\?\C:\...` -> `C:\...`)
+/// so `Command::new` can execute `.cmd`/`.bat` scripts and binaries that reject verbatim paths.
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str()
+            && let Some(stripped) = strip_verbatim_drive_str(raw)
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+#[cfg(any(windows, test))]
+fn strip_verbatim_drive_str(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
 async fn append_sanitized_outputs(
@@ -633,5 +658,18 @@ mod tests {
         assert!(parse_http_url("http://127.0.0.1:8080/a\r\nX-Inject: 1").is_err());
         assert!(parse_http_url("http://user@127.0.0.1:8080/").is_err());
         assert!(parse_http_url("http://127.0.0.1:0/").is_err());
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefix_only_for_local_drive_paths() {
+        assert_eq!(
+            strip_verbatim_drive_str(r"\\?\C:\Users\runner\tools\adapter.cmd"),
+            Some(r"C:\Users\runner\tools\adapter.cmd")
+        );
+        assert_eq!(
+            strip_verbatim_drive_str(r"\\?\UNC\server\share\a.cmd"),
+            None
+        );
+        assert_eq!(strip_verbatim_drive_str("/tmp/tools/adapter.sh"), None);
     }
 }
