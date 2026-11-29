@@ -40,8 +40,10 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
+expect_used = "deny"
 todo = "deny"
 unimplemented = "deny"
+unwrap_used = "deny"
 
 [[workspace.metadata.leptos]]
 name = "kat0-pipeline"

@@ -16,6 +16,7 @@ use crate::{EngineError, sha256};
 
 /// 1-based shard selector (`index/total`, e.g., `2/4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShardSpec {
     /// 1-based shard index (`1..=total`).
     pub index: u16,

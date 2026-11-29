@@ -189,16 +189,22 @@ impl DagPlan {
             )));
         }
 
-        let mut column_jobs: Vec<Vec<Job>> = vec![Vec::new(); column_count];
-        let mut column_titles: Vec<Option<String>> = vec![None; column_count];
+        #[derive(Default)]
+        struct StageBucket {
+            title: Option<String>,
+            jobs: Vec<Job>,
+        }
+
+        let mut buckets: Vec<StageBucket> =
+            (0..column_count).map(|_| StageBucket::default()).collect();
         for (idx, job) in jobs.iter().enumerate() {
-            let col = layer[idx];
-            if column_titles[col].is_none()
+            let bucket = &mut buckets[layer[idx]];
+            if bucket.title.is_none()
                 && let Some(stage) = &job.stage
             {
-                column_titles[col] = Some(stage.clone());
+                bucket.title = Some(stage.clone());
             }
-            column_jobs[col].push(Job {
+            bucket.jobs.push(Job {
                 id: job.id.clone(),
                 title: job.title.clone(),
                 is_test: job.is_test,
@@ -210,14 +216,12 @@ impl DagPlan {
             });
         }
 
-        let columns = column_jobs
+        let columns = buckets
             .into_iter()
             .enumerate()
-            .map(|(idx, col_jobs)| Column {
-                title: column_titles[idx]
-                    .clone()
-                    .unwrap_or_else(|| format!("Stage {}", idx + 1)),
-                jobs: col_jobs,
+            .map(|(idx, bucket)| Column {
+                title: bucket.title.unwrap_or_else(|| format!("Stage {}", idx + 1)),
+                jobs: bucket.jobs,
             })
             .collect();
 

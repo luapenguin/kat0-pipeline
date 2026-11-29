@@ -422,7 +422,7 @@ impl FixtureScopeGuard {
                     // Roll back every fixture already initialized in this scope in strict LIFO order.
                     drop(ctx);
                     let rollback = guard.teardown().await;
-                    return Err(execute::combine(Err(setup_err), rollback).unwrap_err());
+                    return execute::combine_value(Err(setup_err), rollback);
                 }
             }
         }

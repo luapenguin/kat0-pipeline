@@ -371,9 +371,12 @@ fn resolve_recursive(
 
         // Map callee local job IDs -> deterministic unique prefixed IDs.
         let mut id_map: BTreeMap<String, String> = BTreeMap::new();
-        for local_id in callee_resolved.jobs.keys() {
+        let mut mapped_jobs: Vec<(String, &WorkflowJob)> =
+            Vec::with_capacity(callee_resolved.jobs.len());
+        for (local_id, callee_job) in &callee_resolved.jobs {
             let prefixed = build_prefixed_job_id(caller_job_id, local_id, &mut used_ids);
-            id_map.insert(local_id.clone(), prefixed);
+            id_map.insert(local_id.clone(), prefixed.clone());
+            mapped_jobs.push((prefixed, callee_job));
         }
 
         // Determine callee terminal leaf jobs (jobs not depended on by another callee job).
@@ -397,12 +400,7 @@ fn resolve_recursive(
         expanded_leaves.insert(caller_job_id.clone(), leaves);
 
         // Materialize each callee job into the parent workflow.
-        for (local_id, callee_job) in &callee_resolved.jobs {
-            let mapped_id = id_map.get(local_id).cloned().ok_or_else(|| {
-                EngineError::new(format!(
-                    "Internal error: missing prefixed mapping for reusable job {local_id:?}"
-                ))
-            })?;
+        for (mapped_id, callee_job) in mapped_jobs {
             let mut materialized =
                 interpolate_job_inputs(callee_job, &resolved_inputs, &callee_resolved.env);
 
