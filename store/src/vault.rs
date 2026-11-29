@@ -364,6 +364,31 @@ impl ChainedSecretProvider {
     }
 }
 
+impl SecretProvider for ChainedSecretProvider {
+    fn provider_name(&self) -> &'static str {
+        "chained"
+    }
+
+    fn get_secret(&self, name: &str) -> Result<Option<SecretString>, EngineError> {
+        for provider in &self.providers {
+            if let Some(secret) = provider.get_secret(name)? {
+                return Ok(Some(secret));
+            }
+        }
+        Ok(None)
+    }
+
+    fn list_names(&self) -> Result<Vec<String>, EngineError> {
+        let mut names = BTreeSet::new();
+        for provider in &self.providers {
+            for name in provider.list_names()? {
+                names.insert(name);
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+}
+
 /// Decrypts and authenticates a JSON-encoded [`VaultEnvelope`] with `master_key`.
 pub fn decrypt_envelope_json(
     raw_json: &str,

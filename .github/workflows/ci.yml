@@ -67,6 +67,8 @@ jobs:
           -p kat0-pipeline-playwright
           -p kat0-pipeline
           -p kat0-pipeline-daemon
+          -p kat0-pipeline-hub
+          -p kat0-pipeline-agent
           -p xtask
           -p kat0-pipeline-e2e
           --all-targets -- -D warnings
@@ -88,6 +90,8 @@ jobs:
           -p kat0-pipeline-store
           -p kat0-pipeline-playwright
           -p kat0-pipeline-daemon
+          -p kat0-pipeline-hub
+          -p kat0-pipeline-agent
           --no-deps
 
       - name: Tests
@@ -100,6 +104,8 @@ jobs:
           -p kat0-pipeline-playwright
           -p kat0-pipeline
           -p kat0-pipeline-daemon
+          -p kat0-pipeline-hub
+          -p kat0-pipeline-agent
           -p xtask
           -p kat0-pipeline-e2e
 
@@ -147,6 +153,8 @@ jobs:
           -p kat0-pipeline-playwright
           -p kat0-pipeline
           -p kat0-pipeline-daemon
+          -p kat0-pipeline-hub
+          -p kat0-pipeline-agent
           -p xtask
 
   package-and-install:
@@ -167,7 +175,7 @@ jobs:
         run: |
           set -euo pipefail
           max_bytes=$((10 * 1024 * 1024))
-          for pkg in kat0-pipeline-protocol kat0-pipeline-engine kat0-pipeline-reporter kat0-pipeline-store kat0-pipeline-playwright kat0-pipeline kat0-pipeline-daemon; do
+          for pkg in kat0-pipeline-protocol kat0-pipeline-engine kat0-pipeline-reporter kat0-pipeline-store kat0-pipeline-playwright kat0-pipeline kat0-pipeline-daemon kat0-pipeline-hub kat0-pipeline-agent; do
             files="$(cargo package --list --locked -p "${pkg}")"
             grep -qx 'LICENSE' <<< "${files}" || { echo "${pkg} is missing LICENSE"; exit 1; }
             grep -qx 'README.md' <<< "${files}" || { echo "${pkg} is missing README.md"; exit 1; }
@@ -180,7 +188,9 @@ jobs:
             -p kat0-pipeline-store \
             -p kat0-pipeline-playwright \
             -p kat0-pipeline \
-            -p kat0-pipeline-daemon
+            -p kat0-pipeline-daemon \
+            -p kat0-pipeline-hub \
+            -p kat0-pipeline-agent
           for crate in target/package/*.crate; do
             size="$(stat -c%s "${crate}")"
             echo "${crate}: ${size} bytes"
@@ -229,6 +239,8 @@ jobs:
           -p kat0-pipeline-store
           -p kat0-pipeline
           -p kat0-pipeline-daemon
+          -p kat0-pipeline-hub
+          -p kat0-pipeline-agent
 
   msrv-playwright:
     name: MSRV playwright (Rust 1.95)

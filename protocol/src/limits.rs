@@ -119,3 +119,21 @@ pub const MAX_QUEUED_RUNS: usize = 64;
 pub const MAX_WATCH_PATHS: usize = 64;
 /// Maximum number of directory entries scanned per poll cycle in `kat0-pipeline watch`.
 pub const MAX_WATCH_ENTRIES: usize = 50_000;
+/// Maximum number of `runs_on` capability labels declared on a single workflow job.
+pub const MAX_JOB_LABELS: usize = 16;
+/// Maximum number of capability labels advertised by a single distributed runner agent.
+pub const MAX_AGENT_LABELS: usize = 32;
+/// Maximum UTF-8 byte length for any runner or job capability label.
+pub const MAX_LABEL_BYTES: usize = 64;
+/// Maximum number of agents registered concurrently on a single `kat0-pipeline-hub`.
+pub const MAX_REGISTERED_AGENTS: usize = 256;
+/// Maximum number of active distributed runs tracked concurrently on a hub.
+pub const MAX_ACTIVE_DISTRIBUTED_RUNS: usize = 64;
+/// Maximum JSON control-plane request body accepted by `kat0-pipeline-hub` (512 KiB).
+pub const MAX_HUB_BODY_BYTES: usize = 512 * 1024;
+/// Maximum number of NDJSON v3 events accepted in a single agent event batch.
+pub const MAX_LEASE_EVENT_BATCH: usize = 128;
+/// Default job lease TTL in milliseconds before automatic expiration and re-dispatch.
+pub const DEFAULT_LEASE_TTL_MS: u64 = 30_000;
+/// Default agent heartbeat interval in milliseconds.
+pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 5_000;

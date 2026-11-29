@@ -15,6 +15,7 @@ use crate::{
     adapter::{ExternalAdapterConfig, builtin_adapter_manifest},
     artifact::JobArtifactsSpec,
     dag::{DagJobSpec, DagPlan},
+    distributed::validate_job_labels,
     expr::Condition,
     matrix::{MatrixSpec, interpolate_matrix},
     retry::{BackoffStrategy, RetryBudget, RetryPolicy},
@@ -164,6 +165,9 @@ pub struct WorkflowJob {
     /// Explicit secret names declared for or passed to this job (no implicit inheritance).
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// Optional runner capability labels required for distributed dispatch (e.g. `["linux", "x86_64"]`).
+    #[serde(default)]
+    pub runs_on: Vec<String>,
     /// Declarative artifact upload/download handoffs scoped to this job.
     #[serde(default)]
     pub artifacts: JobArtifactsSpec,
@@ -273,6 +277,8 @@ pub struct CompiledJob {
     pub working_dir: Option<String>,
     /// Explicit secret names allowed for this job.
     pub allowed_secrets: BTreeSet<String>,
+    /// Validated runner capability labels required when scheduled on distributed agents.
+    pub runs_on: Vec<String>,
     /// Validated artifact upload/download specifications for this job.
     pub artifacts: JobArtifactsSpec,
     /// Ordered compiled steps.
@@ -488,6 +494,12 @@ impl WorkflowDoc {
                     .collect(),
             };
             artifacts.validate(job_id)?;
+            let resolved_runs_on: Vec<String> = job
+                .runs_on
+                .iter()
+                .map(|label| interpolate_matrix(label, matrix_vals))
+                .collect();
+            validate_job_labels(&resolved_runs_on)?;
             for dl in &artifacts.download {
                 if !needs_set.contains(dl.from_job.as_str()) {
                     return Err(EngineError::new(format!(
@@ -584,6 +596,7 @@ impl WorkflowDoc {
                     id: concrete.id,
                     working_dir,
                     allowed_secrets: job.secrets.iter().cloned().collect(),
+                    runs_on: resolved_runs_on,
                     artifacts,
                     steps: compiled_steps,
                 },

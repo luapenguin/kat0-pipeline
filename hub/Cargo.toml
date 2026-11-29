@@ -1,0 +1,55 @@
+[package]
+name = "kat0-pipeline-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Opt-in distributed control plane, artifact/secret broker, and NDJSON v3 aggregator for kat0-pipeline"
+keywords = ["pipeline", "distributed", "runner", "mtls", "ci"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+include = ["Cargo.toml", "LICENSE", "README.md", "src/**"]
+
+[lib]
+name = "kat0_pipeline_hub"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kat0-pipeline-hub"
+path = "src/main.rs"
+
+[dependencies]
+kat0-pipeline-engine.workspace = true
+kat0-pipeline-protocol.workspace = true
+kat0-pipeline-store.workspace = true
+axum = { version = "0.8", default-features = false, features = [
+  "http1",
+  "json",
+  "tokio",
+] }
+futures-util = { version = "0.3", default-features = false }
+getrandom.workspace = true
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "service", "tokio"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt",
+  "signal",
+  "sync",
+  "time",
+] }
+tokio-rustls.workspace = true
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[lints]
+workspace = true

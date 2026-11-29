@@ -349,3 +349,18 @@ Step `result.status` accepts `"passed"`, `"failed"` (with `"kind": "startup" | "
 - **Daemon Webhook Endpoints (`kat0-pipeline-daemon`):**
   - `GET /healthz` (`200 OK`), `POST /webhooks/github` (`X-Hub-Signature-256`, `X-GitHub-Event`, `X-GitHub-Delivery`), `POST /webhooks/gitlab` (`X-Gitlab-Token`, `X-Gitlab-Event`, `X-Gitlab-Event-UUID`/`X-Request-Id`), `POST /webhooks/generic` (`X-Kat0-Timestamp`, `X-Kat0-Signature-256`, `X-Kat0-Delivery`, `X-Kat0-Event`).
   - Status codes: `202 Accepted`, `400 Bad Request`, `401 Unauthorized`, `403 Forbidden` (unconfigured secret), `409 Conflict` (replay), `413 Payload Too Large` (`> 256 KiB`), `429 Too Many Requests`, `503 Service Unavailable` (bounded queue full).
+
+---
+
+## 10. Distributed Runner Protocol (`kat0-pipeline-hub` & `kat0-pipeline-agent`, `v0.8` extensions)
+
+- **Workflow `runs_on` labels (`WorkflowJob.runs_on`):**
+  - Optional array of ASCII capability labels (`MAX_JOB_LABELS = 16`, `MAX_LABEL_BYTES = 64`); supports matrix interpolation. A job is leased only to an agent whose advertised labels (`MAX_AGENT_LABELS = 32`) are a superset of `runs_on`.
+- **Control Plane HTTP/TLS/mTLS API (`/v1/...`, `#[serde(deny_unknown_fields)]`, `MAX_HUB_BODY_BYTES = 512 KiB`):**
+  - `POST /v1/agents/register`: authenticates via `registration_token` (constant-time) and/or mTLS client cert; issues `agent_id` and 256-bit rotatable `agent_token` (stored hashed via SHA-256 on the hub).
+  - `POST /v1/agents/{agent_id}/heartbeat`: extends active lease TTLs (`DEFAULT_LEASE_TTL_MS = 30_000`) and returns `cancelled_lease_ids` for distributed cancellation.
+  - `POST /v1/agents/{agent_id}/poll`: issues an ephemeral `JobAssignment` (`lease_id`, 256-bit `lease_token`, `steps`, pre-resolved `needs` `required_downloads`, `declared_uploads`, and least-privilege `secrets`).
+  - `POST /v1/leases/{lease_id}/events`: ingests up to `MAX_LEASE_EVENT_BATCH = 128` NDJSON v3 step/case events scoped strictly to `lease.job_id` and fans them out via `GET /v1/runs/{run_id}/events` (SSE).
+  - `POST /v1/leases/{lease_id}/artifacts` & `GET /v1/leases/{lease_id}/artifacts/{sha256}`: CAS artifact broker enforcing `MAX_ARTIFACT_BYTES`, SHA-256 integrity, and upstream `needs`-only read authorization.
+  - `POST /v1/leases/{lease_id}/complete`: finalizes a job attempt, advances `DagScheduler`, and persists finished runs into `HistoryStore` when configured.
+  - Admin endpoints (`Authorization: Bearer <admin_token>`, fail closed `403` if unconfigured): `POST /v1/runs`, `GET /v1/runs/{run_id}`, `GET /v1/runs/{run_id}/snapshot`, `GET /v1/runs/{run_id}/events`, `POST /v1/runs/{run_id}/cancel`, `GET /v1/agents`.
