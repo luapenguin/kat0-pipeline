@@ -103,6 +103,9 @@ jobs:
       - name: Verify shared fixtures parity
         run: cmp -s protocol/fixtures/web_regression_v3.ndjson server/fixtures/web_regression_v3.ndjson
 
+      - name: Verify workspace policy (SPDX headers & crate layer boundaries)
+        run: cargo run --locked -p xtask -- check-policy
+
       - name: Verify embedded panel manifest
         run: cargo run --locked -p xtask -- verify-panel --manifest-only
 
