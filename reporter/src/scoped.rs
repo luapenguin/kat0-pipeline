@@ -4,6 +4,9 @@
 
 use std::{future::Future, time::Duration};
 
+use kat0_pipeline_engine::RetryPolicy;
+use kat0_pipeline_protocol::model::SkipReason;
+
 use crate::{
     error::{BoxError, RunResult},
     execute,
@@ -81,6 +84,34 @@ impl<'a> JobReporter<'a> {
             .await
     }
 
+    /// Executes a direct step inside this job with automatic retries according to `policy`.
+    pub async fn step_with_retry<'t, T, E, F, Fut>(
+        &self,
+        step_id: &str,
+        title: impl Into<Option<&'t str>>,
+        policy: &RetryPolicy,
+        mut work: F,
+    ) -> RunResult<T>
+    where
+        E: Into<BoxError>,
+        F: FnMut(u16) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let title = title.into();
+        let default_timeout = self.default_timeout;
+        self.reporter
+            .step_with_retry(self.job_id, None, step_id, title, policy, |attempt| {
+                let fut = work(attempt);
+                async move {
+                    match default_timeout {
+                        Some(limit) => execute::within(limit, fut).await,
+                        None => fut.await.map_err(Into::into),
+                    }
+                }
+            })
+            .await
+    }
+
     /// Executes a nested case inside this job, passing a scoped [`CaseReporter`] to `action`.
     pub async fn with_case<'t, T, E: Into<BoxError>>(
         &self,
@@ -95,9 +126,46 @@ impl<'a> JobReporter<'a> {
             .await
     }
 
+    /// Executes a nested case inside this job, automatically retrying failed attempts according to `policy`.
+    pub async fn with_case_retry<'c, 't, T, E, F, Fut>(
+        &'c self,
+        case_id: &'c str,
+        title: impl Into<Option<&'t str>>,
+        policy: &RetryPolicy,
+        mut work: F,
+    ) -> RunResult<T>
+    where
+        E: Into<BoxError>,
+        F: FnMut(u16, CaseReporter<'c>) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let title = title.into();
+        let case_reporter =
+            CaseReporter::new(self.reporter, self.job_id, case_id, self.default_timeout);
+        self.reporter
+            .case_with_retry(self.job_id, case_id, title, policy, |attempt| {
+                work(attempt, case_reporter)
+            })
+            .await
+    }
+
     /// Marks a nested case inside this job as skipped.
     pub async fn skip_case(&self, case_id: &str) -> RunResult {
         self.reporter.skip_case(self.job_id, case_id).await
+    }
+
+    /// Marks a nested case inside this job as skipped with a structured [`SkipReason`].
+    pub async fn skip_case_with_reason(&self, case_id: &str, reason: SkipReason) -> RunResult {
+        self.reporter
+            .skip_case_with_reason(self.job_id, case_id, reason)
+            .await
+    }
+
+    /// Marks a direct step inside this job as skipped with a structured [`SkipReason`].
+    pub async fn skip_step_with_reason(&self, step_id: &str, reason: SkipReason) -> RunResult {
+        self.reporter
+            .skip_step_with_reason(self.job_id, None, step_id, reason)
+            .await
     }
 
     /// Attaches validated relative evidence metadata to this job.
@@ -190,6 +258,48 @@ impl<'a> CaseReporter<'a> {
             .await
     }
 
+    /// Executes a step inside this case with automatic retries according to `policy`.
+    pub async fn step_with_retry<'t, T, E, F, Fut>(
+        &self,
+        step_id: &str,
+        title: impl Into<Option<&'t str>>,
+        policy: &RetryPolicy,
+        mut work: F,
+    ) -> RunResult<T>
+    where
+        E: Into<BoxError>,
+        F: FnMut(u16) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let title = title.into();
+        let default_timeout = self.default_timeout;
+        self.reporter
+            .step_with_retry(
+                self.job_id,
+                Some(self.case_id),
+                step_id,
+                title,
+                policy,
+                |attempt| {
+                    let fut = work(attempt);
+                    async move {
+                        match default_timeout {
+                            Some(limit) => execute::within(limit, fut).await,
+                            None => fut.await.map_err(Into::into),
+                        }
+                    }
+                },
+            )
+            .await
+    }
+
+    /// Marks a step inside this case as skipped with a structured [`SkipReason`].
+    pub async fn skip_step_with_reason(&self, step_id: &str, reason: SkipReason) -> RunResult {
+        self.reporter
+            .skip_step_with_reason(self.job_id, Some(self.case_id), step_id, reason)
+            .await
+    }
+
     /// Attaches validated relative evidence metadata to this case.
     pub async fn attach(&self, label: &str, mime_type: &str, path: &str) -> RunResult {
         self.reporter
@@ -235,6 +345,19 @@ impl Reporter {
     ) -> RunResult<T> {
         let scoped = JobReporter::new(self, job_id);
         self.job(job_id, action(scoped)).await
+    }
+
+    /// Executes a single explicit 1-based attempt of `job_id` with a scoped [`JobReporter`].
+    pub async fn with_job_attempt<T, E: Into<BoxError>>(
+        &self,
+        job_id: &str,
+        attempt: u16,
+        mark_failed_on_err: bool,
+        action: impl AsyncFnOnce(JobReporter<'_>) -> Result<T, E>,
+    ) -> RunResult<T> {
+        let scoped = JobReporter::new(self, job_id);
+        self.job_attempt(job_id, attempt, mark_failed_on_err, action(scoped))
+            .await
     }
 
     /// Executes `action` within a `case_started` / `case_finished` envelope, passing a scoped

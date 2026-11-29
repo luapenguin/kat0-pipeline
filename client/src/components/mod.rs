@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use kat0_pipeline_protocol::model::{Snapshot, Status};
+use kat0_pipeline_protocol::model::{SkipReason, Snapshot, Status};
 use leptos::prelude::*;
 
 mod buttons;
@@ -9,6 +9,15 @@ mod tabbar;
 
 pub(crate) use buttons::{JobButton, button_id};
 pub(crate) use tabbar::{Tab, TabBar, focus};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowMetrics {
+    status: Status,
+    duration: Option<u64>,
+    flaky: bool,
+    attempt: u16,
+    skip_reason: Option<SkipReason>,
+}
 
 #[component]
 pub(crate) fn Metrics(
@@ -24,15 +33,33 @@ pub(crate) fn Metrics(
                     Some(case_id) => run.case_row(id, case_id, step.as_deref()),
                     None => run.row(id, step.as_deref()),
                 };
-                row.map(|row| (row.status, row.duration_at(run.elapsed_ms)))
+                row.map(|row| RowMetrics {
+                    status: row.status,
+                    duration: row.duration_at(run.elapsed_ms),
+                    flaky: row.is_flaky(),
+                    attempt: row.current_attempt(),
+                    skip_reason: row.skip_reason,
+                })
             })
         })
     });
-    let status = Memo::new(move |_| metrics.get().map(|(status, _)| status));
+    let status = Memo::new(move |_| metrics.get().map(|m| m.status));
     view! {
         <span class=move || status.get().map(status_class)>{move || status.get().map(status_label)}</span>
+        {move || metrics.get().and_then(|m| {
+            if m.flaky {
+                Some(view! { <span class="badge flaky">{format!("Flaky (attempt {})", m.attempt)}</span> })
+            } else if m.attempt > 1 {
+                Some(view! { <span class="badge retry">{format!("Attempt {}", m.attempt)}</span> })
+            } else {
+                None
+            }
+        })}
+        {move || metrics.get().and_then(|m| {
+            m.skip_reason.map(|reason| view! { <span class="skip-reason">{reason.label()}</span> })
+        })}
         " "
-        <span class="duration">{move || duration_text(metrics.get().and_then(|(_, duration)| duration))}</span>
+        <span class="duration">{move || duration_text(metrics.get().and_then(|m| m.duration))}</span>
     }
 }
 

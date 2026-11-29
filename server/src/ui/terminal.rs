@@ -13,7 +13,7 @@ use std::{
 };
 
 use kat0_pipeline_protocol::{
-    model::{Job, Snapshot, Status},
+    model::{Job, Row, Snapshot, Status},
     v3::{Event, RunState, TerminalStatus},
 };
 
@@ -183,15 +183,11 @@ impl<W: Write> TerminalPresenter<W> {
             } if self.verbose => {
                 if let Some(step_title) = step_title(snapshot, job_id, case_id.as_deref(), step_id)
                 {
-                    let duration = match case_id.as_deref() {
-                        Some(case_id) => snapshot
-                            .case_row(job_id, case_id, Some(step_id))
-                            .and_then(|row| row.duration_ms),
-                        None => snapshot
-                            .row(job_id, Some(step_id))
-                            .and_then(|row| row.duration_ms),
+                    let row = match case_id.as_deref() {
+                        Some(case_id) => snapshot.case_row(job_id, case_id, Some(step_id)),
+                        None => snapshot.row(job_id, Some(step_id)),
                     };
-                    self.print_step_completed(step_title, *status, duration);
+                    self.print_step_completed(step_title, *status, row);
                 }
             }
             Event::CaseFinished {
@@ -202,31 +198,23 @@ impl<W: Write> TerminalPresenter<W> {
             } => {
                 if let Some((job_title, case_title)) = case_parts(snapshot, job_id, case_id) {
                     let number = self.number_for(job_id, Some(case_id));
-                    let duration = snapshot
-                        .case_row(job_id, case_id, None)
-                        .and_then(|row| row.duration_ms);
+                    let row = snapshot.case_row(job_id, case_id, None);
                     self.ensure_stage(job_id);
-                    self.print_completed(
-                        Some(number),
-                        job_title,
-                        Some(case_title),
-                        *status,
-                        duration,
-                    );
+                    self.print_completed(Some(number), job_title, Some(case_title), *status, row);
                 }
             }
             Event::JobFinished { job_id, status, .. } => {
                 if let Some(job) = find_job(snapshot, job_id) {
-                    let duration = snapshot.row(job_id, None).and_then(|row| row.duration_ms);
+                    let row = snapshot.row(job_id, None);
                     if job.is_test && job.cases.is_empty() {
                         let is_empty_skipped =
                             job.steps.is_empty() && *status == TerminalStatus::Skipped;
                         let number = (!is_empty_skipped).then(|| self.number_for(job_id, None));
                         self.ensure_stage(job_id);
-                        self.print_completed(number, &job.title, None, *status, duration);
+                        self.print_completed(number, &job.title, None, *status, row);
                     } else if !job.is_test {
                         self.ensure_stage(job_id);
-                        self.print_completed(None, &job.title, None, *status, duration);
+                        self.print_completed(None, &job.title, None, *status, row);
                     }
                 }
             }
@@ -239,12 +227,22 @@ impl<W: Write> TerminalPresenter<W> {
         let snapshot = state.snapshot();
         let summary = snapshot.summary();
         let passed = summary.cases_passed;
+        let flaky = summary.cases_flaky;
         let failed = summary.cases_failed;
         let skipped = summary.cases_skipped;
         let jobs_skipped = summary.jobs_skipped;
         let case_word = if passed == 1 { "case" } else { "cases" };
         let job_word = if jobs_skipped == 1 { "job" } else { "jobs" };
         let elapsed = format_duration(summary.duration_ms);
+        let flaky_part = if flaky > 0 {
+            if self.is_tty {
+                format!(", {YELLOW}{flaky} flaky{RESET}")
+            } else {
+                format!(", {flaky} flaky")
+            }
+        } else {
+            String::new()
+        };
         let skipped_cases_part = if skipped > 0 {
             if self.is_tty {
                 format!(", {DIM}{skipped} skipped{RESET}")
@@ -276,12 +274,12 @@ impl<W: Write> TerminalPresenter<W> {
         if self.is_tty {
             let _ = writeln!(
                 self.writer,
-                "  {GREEN}{passed} {case_word} passed{RESET}, {RED}{failed} failed{RESET}{skipped_cases_part}{skipped_jobs_part}{cancelled_part} ({elapsed})"
+                "  {GREEN}{passed} {case_word} passed{RESET}{flaky_part}, {RED}{failed} failed{RESET}{skipped_cases_part}{skipped_jobs_part}{cancelled_part} ({elapsed})"
             );
         } else {
             let _ = writeln!(
                 self.writer,
-                "  {passed} {case_word} passed, {failed} failed{skipped_cases_part}{skipped_jobs_part}{cancelled_part} ({elapsed})"
+                "  {passed} {case_word} passed{flaky_part}, {failed} failed{skipped_cases_part}{skipped_jobs_part}{cancelled_part} ({elapsed})"
             );
         }
         if let Some(path) = report_path {
@@ -372,11 +370,11 @@ impl<W: Write> TerminalPresenter<W> {
         &mut self,
         step_title: &str,
         status: TerminalStatus,
-        duration_ms: Option<u64>,
+        row: Option<&Row>,
     ) {
         self.clear_active_if_needed();
         let (symbol, color) = status_symbol_and_color(status);
-        let meta = format_meta(status, duration_ms);
+        let meta = format_meta(status, row);
         if self.is_tty {
             let _ = writeln!(
                 self.writer,
@@ -394,11 +392,11 @@ impl<W: Write> TerminalPresenter<W> {
         job_title: &str,
         case_title: Option<&str>,
         status: TerminalStatus,
-        duration_ms: Option<u64>,
+        row: Option<&Row>,
     ) {
         self.clear_active_if_needed();
         let (symbol, color) = status_symbol_and_color(status);
-        let meta = format_meta(status, duration_ms);
+        let meta = format_meta(status, row);
         let line = self.format_row(RowSpec {
             symbol,
             symbol_color: color,
@@ -611,11 +609,24 @@ fn status_symbol_and_color(status: TerminalStatus) -> (&'static str, &'static st
     }
 }
 
-fn format_meta(status: TerminalStatus, duration_ms: Option<u64>) -> String {
+fn format_meta(status: TerminalStatus, row: Option<&Row>) -> String {
+    let duration_ms = row.and_then(|r| r.duration_ms);
+    let skip_reason = row.and_then(|r| r.skip_reason);
+    let flaky = row.is_some_and(Row::is_flaky);
+    let attempt = row.map_or(1, Row::current_attempt);
     match (status, duration_ms) {
-        (TerminalStatus::Skipped, _) => "skipped".to_owned(),
+        (TerminalStatus::Skipped, _) => match skip_reason {
+            Some(reason) => format!("skipped ({})", reason.label()),
+            None => "skipped".to_owned(),
+        },
         (TerminalStatus::Cancelled, Some(ms)) => format!("cancelled ({})", format_duration(ms)),
         (TerminalStatus::Cancelled, None) => "cancelled".to_owned(),
+        (TerminalStatus::Passed, Some(ms)) if flaky => {
+            format!("{} (flaky, attempt {attempt})", format_duration(ms))
+        }
+        (TerminalStatus::Failed, Some(ms)) if attempt > 1 => {
+            format!("{} (attempt {attempt})", format_duration(ms))
+        }
         (_, Some(ms)) => format_duration(ms),
         (_, None) => "—".to_owned(),
     }

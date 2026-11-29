@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     limits::{
         MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_PATH_BYTES, MAX_ATTACHMENTS_PER_ITEM,
-        MAX_DESCRIPTION_BYTES, MAX_ID_BYTES, MAX_SNAPSHOT_BYTES, MAX_TITLE_BYTES,
-        MAX_TOTAL_ATTACHMENTS,
+        MAX_DESCRIPTION_BYTES, MAX_ID_BYTES, MAX_RETRIES_PER_ITEM, MAX_SNAPSHOT_BYTES,
+        MAX_TITLE_BYTES, MAX_TOTAL_ATTACHMENTS,
     },
     model::{Attachment, DefinitionError, Row, RunSummary, Snapshot, Status, Step},
 };
@@ -165,7 +165,7 @@ pub fn validate_snapshot(snapshot: &Snapshot) -> Result<(), WireError> {
                     "Job status is incompatible with overall run status",
                 ));
             }
-            let job_span = span(&state.row, snapshot.elapsed_ms)?;
+            let job_span = validate_row(&state.row, None, snapshot.elapsed_ms)?;
             validate_steps(
                 &job.steps,
                 &state.steps,
@@ -188,7 +188,7 @@ pub fn validate_snapshot(snapshot: &Snapshot) -> Result<(), WireError> {
                         "Case status is incompatible with its parent job",
                     ));
                 }
-                let case_span = span(&case_state.row, snapshot.elapsed_ms)?;
+                let case_span = validate_row(&case_state.row, job_span, snapshot.elapsed_ms)?;
                 if let Some((start, end)) = case_span
                     && !job_span.is_some_and(|(from, to)| from <= start && end <= to)
                 {
@@ -305,9 +305,13 @@ fn validate_steps(
                 "Step status is incompatible with its container",
             ));
         }
-        if let Some((start, end)) = span(row, elapsed_ms)? {
-            if !parent_span.is_some_and(|(from, to)| from <= start && end <= to)
-                || start < previous_end
+        if let Some((start, end)) = validate_row(row, parent_span, elapsed_ms)? {
+            let earliest_start = row
+                .attempts
+                .first()
+                .map_or(start, |attempt| attempt.started_ms);
+            if !parent_span.is_some_and(|(from, to)| from <= earliest_start && end <= to)
+                || earliest_start < previous_end
             {
                 return Err(WireError::new(
                     "Step timings overlap or fall outside their container",
@@ -327,6 +331,95 @@ fn incompatible_child_status(parent: Status, child: Status) -> bool {
 
 fn active(status: Status) -> bool {
     matches!(status, Status::Pending | Status::Running)
+}
+
+fn validate_row(
+    row: &Row,
+    parent_span: Option<(u64, u64)>,
+    elapsed: u64,
+) -> Result<Option<(u64, u64)>, WireError> {
+    if row.skip_reason.is_some() && row.status != Status::Skipped {
+        return Err(WireError::new(
+            "skip_reason is only allowed when status is skipped",
+        ));
+    }
+    if row.attempts.len() > MAX_RETRIES_PER_ITEM {
+        return Err(WireError::new(format!(
+            "Row exceeds maximum of {MAX_RETRIES_PER_ITEM} retries"
+        )));
+    }
+    let current_span = span(row, elapsed)?;
+    if row.attempts.is_empty() {
+        match (row.status, row.attempt) {
+            (Status::Pending | Status::Skipped, Some(_)) => {
+                return Err(WireError::new(
+                    "Pending or skipped rows cannot carry an attempt number",
+                ));
+            }
+            (_, Some(0)) => {
+                return Err(WireError::new("Attempt numbers must be at least 1"));
+            }
+            (_, Some(attempt)) if attempt > 1 => {
+                return Err(WireError::new(
+                    "Attempt number exceeds recorded prior attempts",
+                ));
+            }
+            _ => {}
+        }
+        return Ok(current_span);
+    }
+
+    let Some((current_start, _)) = current_span else {
+        return Err(WireError::new(
+            "Rows with prior attempts must have an active or terminal timing span",
+        ));
+    };
+    let expected_attempt = u16::try_from(row.attempts.len() + 1)
+        .map_err(|_| WireError::new("Attempt counter overflow"))?;
+    if row.attempt != Some(expected_attempt) {
+        return Err(WireError::new(
+            "Row attempt number does not match archived attempts count",
+        ));
+    }
+    let mut prev_end = 0u64;
+    for (idx, record) in row.attempts.iter().enumerate() {
+        let expected_idx =
+            u16::try_from(idx + 1).map_err(|_| WireError::new("Attempt index overflow"))?;
+        if record.attempt != expected_idx {
+            return Err(WireError::new(
+                "Archived attempts must be strictly sequential starting at 1",
+            ));
+        }
+        if record.status != Status::Failed {
+            return Err(WireError::new(
+                "Archived retry attempts must have status failed",
+            ));
+        }
+        let end = record
+            .started_ms
+            .checked_add(record.duration_ms)
+            .filter(|&end| end <= elapsed)
+            .ok_or_else(|| WireError::new("Archived attempt timing exceeds total run duration"))?;
+        if record.started_ms < prev_end {
+            return Err(WireError::new(
+                "Archived retry attempts must be monotonically ordered",
+            ));
+        }
+        if let Some((from, to)) = parent_span
+            && (record.started_ms < from || end > to)
+        {
+            return Err(WireError::new(
+                "Archived attempt timing falls outside its parent container",
+            ));
+        }
+        prev_end = end;
+    }
+    if current_start < prev_end {
+        return Err(WireError::new(
+            "Current attempt starts before the previous attempt ended",
+        ));
+    }
+    Ok(current_span)
 }
 
 fn span(row: &Row, elapsed: u64) -> Result<Option<(u64, u64)>, WireError> {
@@ -459,25 +552,11 @@ mod tests {
         snapshot.elapsed_ms = 2_000;
         snapshot.status = Status::Failed;
         let job = snapshot.jobs_mut().get_mut("errors-recovery").unwrap();
-        job.row = Row {
-            status: Status::Failed,
-            started_ms: Some(100),
-            duration_ms: Some(1_500),
-        };
+        job.row = Row::completed(Status::Failed, 100, 1_500);
         let case = job.cases.get_mut("dns-races").unwrap();
-        case.row = Row {
-            status: Status::Failed,
-            started_ms: Some(150),
-            duration_ms: Some(1_200),
-        };
-        case.steps.insert(
-            "retry".into(),
-            Row {
-                status: Status::Failed,
-                started_ms: Some(200),
-                duration_ms: Some(900),
-            },
-        );
+        case.row = Row::completed(Status::Failed, 150, 1_200);
+        case.steps
+            .insert("retry".into(), Row::completed(Status::Failed, 200, 900));
 
         let encoded = encode(&snapshot).unwrap();
         assert_eq!(schema_version(&encoded).unwrap(), SCHEMA_VERSION);

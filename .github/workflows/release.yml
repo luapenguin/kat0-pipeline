@@ -68,6 +68,7 @@ jobs:
         run: >
           cargo clippy --locked
           -p kat0-pipeline-protocol
+          -p kat0-pipeline-engine
           -p kat0-pipeline-reporter
           -p kat0-pipeline
           -p xtask
@@ -85,6 +86,7 @@ jobs:
         run: >
           cargo doc --locked
           -p kat0-pipeline-protocol
+          -p kat0-pipeline-engine
           -p kat0-pipeline-reporter
           --no-deps
 
@@ -92,6 +94,7 @@ jobs:
         run: >
           cargo test --locked
           -p kat0-pipeline-protocol
+          -p kat0-pipeline-engine
           -p kat0-pipeline-reporter
           -p kat0-pipeline
           -p xtask
@@ -113,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           max_bytes=$((10 * 1024 * 1024))
-          for pkg in kat0-pipeline-protocol kat0-pipeline-reporter kat0-pipeline; do
+          for pkg in kat0-pipeline-protocol kat0-pipeline-engine kat0-pipeline-reporter kat0-pipeline; do
             files="$(cargo package --list --locked -p "${pkg}")"
             grep -qx 'LICENSE' <<< "${files}" || { echo "${pkg} is missing LICENSE"; exit 1; }
             grep -qx 'README.md' <<< "${files}" || { echo "${pkg} is missing README.md"; exit 1; }
@@ -121,6 +124,7 @@ jobs:
           cargo package --locked -p kat0-pipeline-protocol
           cargo package --locked --no-verify \
             -p kat0-pipeline-protocol \
+            -p kat0-pipeline-engine \
             -p kat0-pipeline-reporter \
             -p kat0-pipeline
           for crate in target/package/*.crate; do

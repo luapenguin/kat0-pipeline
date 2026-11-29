@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 mod bundle;
 mod cli;
+mod exec;
 mod http;
 mod import;
 mod ipc;

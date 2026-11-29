@@ -54,6 +54,12 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_TOTAL_ATTACHMENTS` | `256` | Total attachments across an entire run |
 | `MAX_ATTACHMENT_PATH_BYTES` | `256` | Relative POSIX attachment path |
 | `MAX_ATTACHMENT_MIME_BYTES` | `64` | Allowlisted attachment MIME type (`image/png`, `image/webp`, `image/jpeg`, `text/plain`, `application/json`) |
+| `MAX_RETRIES_PER_ITEM` | `10` | Maximum retry attempts after attempt 1 (`attempt` in `1..=11`) |
+| `MAX_EXPR_BYTES` | `1,024` | Conditional expression source length (`if` / `when`) |
+| `MAX_EXPR_AST_DEPTH` | `16` | Maximum AST nesting depth for conditional expressions |
+| `MAX_JOB_OUTPUTS` | `64` | Maximum `KEY=VALUE` output entries recorded per job |
+| `MAX_OUTPUT_VALUE_BYTES` | `4,096` | Maximum UTF-8 byte length of a single job output value |
+| `MAX_WORKFLOW_BYTES` | `256 KiB` | Maximum declarative TOML/JSON workflow document size |
 
 ---
 
@@ -158,18 +164,25 @@ Every line is a JSON object tagged by `"type"` (snake_case):
 {"type":"job_finished","job_id":"setup","status":"passed","at_ms":120}
 ```
 
+- `attempt` is optional on `job_started` (`1` for initial attempt; `2..=MAX_RETRIES_PER_ITEM + 1` to retry a `failed` job).
 - `status` in `job_finished`: `"passed" | "failed" | "skipped" | "cancelled"`.
+- `kind` is optional and only valid when `status` is `"failed"`.
+- `reason` (`SkipReason`: `"condition_false" | "dependency_failed" | "fail_fast" | "filtered"`) is optional and only valid when `status` is `"skipped"`.
 
 ### 4.3 `case_started` / `case_finished`
 
 ```json
 {"type":"case_started","job_id":"smoke","case_id":"login","title":"User login","at_ms":120}
 {"type":"case_finished","job_id":"smoke","case_id":"login","status":"failed","at_ms":450,"kind":"assertion"}
+{"type":"case_started","job_id":"smoke","case_id":"login","at_ms":480,"attempt":2}
+{"type":"case_finished","job_id":"smoke","case_id":"login","status":"passed","at_ms":520}
 ```
 
 - `title` is optional: if `case_id` was not predeclared in `definition`, providing `title` registers the case dynamically under `job_id`.
+- `attempt` is optional (`1` for initial run; `current_attempt + 1` to retry a `failed` case, archiving the prior failed attempt into `row.attempts`).
 - `status` in `case_finished`: `"passed" | "failed" | "skipped" | "cancelled"`.
 - `kind` is optional and only valid when `status` is `"failed"`.
+- `reason` is optional and only valid when `status` is `"skipped"`.
 
 ### 4.4 `step_started` / `step_finished`
 
@@ -180,8 +193,10 @@ Every line is a JSON object tagged by `"type"` (snake_case):
 
 - Omit `case_id` for direct job steps; include `case_id` for steps belonging to a nested case.
 - Providing `title` dynamically registers an undeclared step.
+- `attempt` is optional (`current_attempt + 1` retries the most recently executed `failed` step in that container).
 - `status` in `step_finished`: `"passed" | "failed" | "skipped" | "cancelled"`.
 - `kind` is optional in `step_finished` and only valid when `status` is `"failed"`.
+- `reason` is optional in `step_finished` and only valid when `status` is `"skipped"`.
 
 ### 4.5 `tick`
 

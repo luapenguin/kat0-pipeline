@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-28
+
+### Added
+
+- `kat0-pipeline-protocol`:
+  - Bounded retry metadata (`AttemptRecord`, `Row::{attempt, attempts, current_attempt, retry_count, is_flaky, running, completed, skipped}`), structured skip reasons (`SkipReason::{ConditionFalse, DependencyFailed, FailFast, Filtered}`), and flaky/retry counters (`RunSummary::{cases_flaky, retries_total}`) with full wire backward compatibility for v2 snapshots and NDJSON v3 streams.
+  - `RunState` retry transitions (`Failed -> Running` with strictly sequential `attempt` up to `MAX_RETRIES_PER_ITEM`), pruning superseded failures when retries pass while preserving archived failed attempts in `Row.attempts` and enforcing monotonic spans in `v2::validate_snapshot`.
+  - Protocol bounds in `limits.rs`: `MAX_RETRIES_PER_ITEM`, `MAX_EXPR_BYTES`, `MAX_EXPR_AST_DEPTH`, `MAX_JOB_OUTPUTS`, `MAX_OUTPUT_VALUE_BYTES`, and `MAX_WORKFLOW_BYTES`.
+  - Derived `PartialOrd`, `Ord`, and `Hash` on `FailureKind` and `SkipReason`.
+- `kat0-pipeline-engine` *(new Layer 1 pure-domain crate)*:
+  - Deterministic, I/O-free DAG planner and scheduler state machine (`DagPlan::compile`, Kahn's cycle detection, automatic longest-path topological column layout, `DagScheduler` with worker concurrency, fail-fast, job outputs, and `always()` cleanup semantics).
+  - Safe, total, bounded conditional expression parser and evaluator (`Condition`, `EvalContext`) supporting `success()`, `failure()`, `always()`, `cancelled()`, `needs.<id>.result`, `needs.<id>.outputs.<key>`, `env.<KEY>`, `vars.<KEY>`, `&&`, `||`, `!`, `==`, and `!=`.
+  - Deterministic retry policies (`RetryPolicy`, `BackoffStrategy::{Fixed, Exponential}`, deterministic jitter, `FailureKind` filtering, and run-wide `RetryBudget`).
+  - Declarative workflow compiler (`WorkflowDoc::parse_toml` as primary format + `WorkflowDoc::parse_json` as secondary format, strict `deny_unknown_fields`, safe relative `working_dir` validation, and `run` / direct `command` argv steps).
+- `kat0-pipeline-reporter`:
+  - Automatic retry helpers (`execute::retry`, `Reporter::{job_attempt, job_with_retry, case_with_retry, step_with_retry}`, `JobReporter::{step_with_retry, with_case_retry}`, `CaseReporter::step_with_retry`) and structured skip methods (`skip_job_with_reason`, `skip_case_with_reason`, `skip_step_with_reason`).
+  - Upgraded `PipelineHarness` backed by `kat0-pipeline-engine` supporting inter-job DAG dependencies (`needs`/`needs_all`), stage hints, declarative (`when`) and Rust closure (`when_fn`) conditions, job/case retry policies (`retries`, `case_retries`, `case_with_retry`, `default_case_retries`, `retry_budget`), workflow `var`, and CLI `--retries <N>`.
+- `kat0-pipeline` CLI (`server`):
+  - New `kat0-pipeline exec [OPTIONS] <WORKFLOW_FILE>` subcommand executing declarative TOML or JSON workflow DAGs with dependencies, conditional expressions, `KAT0_PIPELINE_OUTPUT` inter-job outputs, job/step retries, process-group isolation, live terminal/browser SSE presentation, standalone offline HTML, and JUnit XML export.
+  - Live terminal rendering of retry attempts, `(flaky, attempt N)` indicators, structured `skipped (<reason>)` labels, and flaky counts in run summaries.
+  - JUnit XML 1.0 `<flakyFailure>` elements for passed-after-retry items, `<rerunFailure>` elements for failed-after-retry items, and `<skipped message="..."/>` for structured skip reasons.
+- `kat0-pipeline-client`:
+  - Accessible WCAG 2.2 AA `Flaky` badges, retry attempt history lists in job/case/step details, run-level flaky summary pill, and structured skip reason labels in live and offline reports.
+- `fuzz/`:
+  - Added `expr_and_workflow` libFuzzer target covering `Condition::parse`, `WorkflowDoc::parse_toml`, `WorkflowDoc::parse_json`, and `compile()`.
+
+### Changed
+
+- `kat0-pipeline-protocol`: `Event::{JobStarted, CaseStarted, StepStarted}` gained optional `attempt` and `Event::{JobFinished, CaseFinished, StepFinished}` gained optional `reason` (and `kind` on `JobFinished`); all new wire fields default cleanly on decode for backward compatibility with existing v2/v3 producers.
+- `xtask` and GitHub Actions (`ci.yml`, `release.yml`) now lint, rustdoc, test (including MSRV `1.88`), and package `kat0-pipeline-engine` alongside the existing publishable crates.
+
 ## [0.2.1] - 2026-11-28
 
 ### Added

@@ -62,13 +62,16 @@ pub mod reporter;
 pub mod scoped;
 pub mod snapshot;
 
+pub use kat0_pipeline_engine as engine;
 pub use kat0_pipeline_protocol as protocol;
 
+pub use engine::{BackoffStrategy, Condition, EvalContext, RetryBudget, RetryPolicy};
 pub use error::{BoxError, CombinedError, RunResult, TaskFailure, TypedFailure};
 pub use harness::{
     BoxFuture, CaseDescriptor, HarnessArgs, HarnessJobBuilder, HarnessOutcome, PipelineHarness,
     box_case, box_case_with, box_value, box_value_with,
 };
+pub use protocol::model::SkipReason;
 pub use redact::{REDACTED, Redactor, redact_common_credentials};
 pub use reporter::{EVENTS_SOCK_ENV, FAIL_FAST_ENV, Reporter, ReporterBuilder, TickGuard};
 pub use scoped::{CaseReporter, JobReporter};

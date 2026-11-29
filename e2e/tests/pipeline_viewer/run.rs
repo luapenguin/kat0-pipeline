@@ -149,7 +149,97 @@ pub(super) async fn check(browser: &Browser, renderer: &Renderer) -> TestResult 
     if !junit_xml.contains(r#"<testcase classname="access" name="Login flow""#) {
         return Err("Exported JUnit XML did not contain expected testcase".into());
     }
-    Ok(())
+
+    check_declarative_exec_workflow(browser, renderer).await
+}
+
+async fn check_declarative_exec_workflow(browser: &Browser, renderer: &Renderer) -> TestResult {
+    let workflow_path = renderer.root().join("dag-workflow.toml");
+    let marker = renderer.root().join("e2e-flaky.marker");
+    let output_dir = renderer.root().join("exec-report");
+    let junit_path = renderer.root().join("exec-junit.xml");
+    let marker_str = marker
+        .to_str()
+        .ok_or("Marker path is not valid UTF-8")?
+        .replace('\\', "/");
+
+    let workflow = format!(
+        r#"
+schema_version = 1
+title = "Declarative DAG E2E"
+description = "Verifies DAG dependencies, conditions, retries, and flaky UI badges"
+workers = 2
+
+[jobs.build]
+title = "Build"
+stage = "Build"
+is_test = false
+steps = [
+  {{ id = "emit", title = "Emit target output", run = "echo target=staging >> \"$KAT0_PIPELINE_OUTPUT\"" }},
+]
+
+[jobs.flaky]
+title = "Flaky job"
+stage = "Verify"
+needs = ["build"]
+if = "needs.build.outputs.target == 'staging'"
+retries = {{ max = 2, backoff_ms = 10 }}
+steps = [
+  {{ id = "check", title = "Pass on retry", run = "if [ -f '{marker_str}' ]; then exit 0; else touch '{marker_str}'; exit 1; fi" }},
+]
+
+[jobs.prod]
+title = "Prod deploy"
+stage = "Verify"
+needs = ["build"]
+if = "needs.build.outputs.target == 'prod'"
+steps = [
+  {{ id = "deploy", title = "Skipped in staging", run = "exit 1" }},
+]
+"#
+    );
+    fs::write(&workflow_path, workflow).await?;
+
+    let html = renderer
+        .exec_workflow(&workflow_path, &output_dir, &junit_path)
+        .await?;
+
+    let junit_xml = fs::read_to_string(&junit_path).await?;
+    if !junit_xml.contains("<flakyFailure")
+        || !junit_xml.contains(r#"<skipped message="condition false"/>"#)
+    {
+        return Err("exec JUnit XML is missing flakyFailure or skipped reason".into());
+    }
+
+    check_panel(browser, ReportLocation::Saved(&html), async |page| {
+        check_heading(
+            page,
+            "Declarative DAG E2E",
+            "Verifies DAG dependencies, conditions, retries, and flaky UI badges",
+        )
+        .await?;
+        expect(page.locator("#status:visible"))
+            .to_have_text("Passed")
+            .await?;
+        expect(page.locator("#flaky-summary:visible"))
+            .to_have_text("1 flaky")
+            .await?;
+        expect(page.locator("#panel-pipeline-job-prod .skip-reason:visible"))
+            .to_have_text("condition false")
+            .await?;
+
+        page.locator("#panel-pipeline-job-flaky")
+            .click(None)
+            .await?;
+        expect(page.locator("#timeline .badge.flaky:visible"))
+            .to_have_text("Flaky (attempt 2)")
+            .await?;
+        expect(page.locator("#timeline .attempt-entry:visible"))
+            .to_contain_text("Attempt 1 failed")
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
 async fn check_live_sse(page: &Page, gate: &Path) -> TestResult {

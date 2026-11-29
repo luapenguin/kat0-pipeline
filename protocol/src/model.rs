@@ -37,7 +37,7 @@ pub enum Status {
 }
 
 /// Typed classification for a recorded failure without leaking raw diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FailureKind {
@@ -283,6 +283,50 @@ impl fmt::Display for DefinitionError {
 
 impl std::error::Error for DefinitionError {}
 
+/// Structured reason explaining why a job, case, or step was skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SkipReason {
+    /// Skipped because an `if` / `when` condition evaluated to `false`.
+    ConditionFalse,
+    /// Skipped because one or more upstream `dependencies` (`needs`) did not succeed.
+    DependencyFailed,
+    /// Skipped because `--fail-fast` stopped dispatching after an earlier failure.
+    FailFast,
+    /// Skipped because it did not match `--filter` or rerun selection.
+    Filtered,
+}
+
+impl SkipReason {
+    /// Returns a concise human-readable label for terminal and UI rendering.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ConditionFalse => "condition false",
+            Self::DependencyFailed => "dependency failed",
+            Self::FailFast => "fail-fast",
+            Self::Filtered => "filtered",
+        }
+    }
+}
+
+/// Archived outcome of a prior failed attempt before a retry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptRecord {
+    /// 1-based attempt number (`1..=MAX_RETRIES_PER_ITEM`).
+    pub attempt: u16,
+    /// Terminal status of the prior attempt (always [`Status::Failed`]).
+    pub status: Status,
+    /// Start timestamp in milliseconds since run start.
+    pub started_ms: u64,
+    /// Execution duration of this attempt in milliseconds.
+    pub duration_ms: u64,
+    /// Optional typed failure classification recorded for this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FailureKind>,
+}
+
 /// Status and monotonic timing record for a single job, case, or step.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,6 +337,15 @@ pub struct Row {
     pub started_ms: Option<u64>,
     /// Final duration in milliseconds, when finished.
     pub duration_ms: Option<u64>,
+    /// 1-based current attempt number when retried (`None` or `Some(1)` for single-attempt rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u16>,
+    /// Chronological archive of prior failed attempts before retries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<AttemptRecord>,
+    /// Optional structured reason when [`Self::status`] is [`Status::Skipped`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<SkipReason>,
 }
 
 impl Row {
@@ -302,7 +355,61 @@ impl Row {
             status: Status::Pending,
             started_ms: None,
             duration_ms: None,
+            attempt: None,
+            attempts: Vec::new(),
+            skip_reason: None,
         }
+    }
+
+    /// Constructs a running row starting at `started_ms`.
+    pub fn running(started_ms: u64) -> Self {
+        Self {
+            status: Status::Running,
+            started_ms: Some(started_ms),
+            duration_ms: None,
+            attempt: None,
+            attempts: Vec::new(),
+            skip_reason: None,
+        }
+    }
+
+    /// Constructs a completed row with explicit terminal status and timing.
+    pub fn completed(status: Status, started_ms: u64, duration_ms: u64) -> Self {
+        Self {
+            status,
+            started_ms: Some(started_ms),
+            duration_ms: Some(duration_ms),
+            attempt: None,
+            attempts: Vec::new(),
+            skip_reason: None,
+        }
+    }
+
+    /// Constructs a skipped row with an optional structured [`SkipReason`].
+    pub fn skipped(reason: Option<SkipReason>) -> Self {
+        Self {
+            status: Status::Skipped,
+            started_ms: None,
+            duration_ms: None,
+            attempt: None,
+            attempts: Vec::new(),
+            skip_reason: reason,
+        }
+    }
+
+    /// Returns the 1-based current attempt number (`1` when not retried).
+    pub fn current_attempt(&self) -> u16 {
+        self.attempt.unwrap_or(1)
+    }
+
+    /// Returns the number of retry attempts executed after the initial attempt.
+    pub fn retry_count(&self) -> usize {
+        self.attempts.len()
+    }
+
+    /// Returns `true` when the item failed at least once and eventually passed on a retry.
+    pub fn is_flaky(&self) -> bool {
+        self.status == Status::Passed && !self.attempts.is_empty()
     }
 
     /// Computes the live duration at `elapsed_ms` while running, or returns `duration_ms` once completed.
@@ -348,7 +455,7 @@ pub struct JobState {
 pub struct RunSummary {
     /// Total number of test cases (including executed case-less test jobs).
     pub cases_total: usize,
-    /// Number of test cases that passed.
+    /// Number of test cases that passed (including flaky cases that passed on retry).
     pub cases_passed: usize,
     /// Number of test cases that failed.
     pub cases_failed: usize,
@@ -357,6 +464,12 @@ pub struct RunSummary {
     /// Number of test cases that were cancelled.
     #[serde(default)]
     pub cases_cancelled: usize,
+    /// Number of test cases that failed at least once before passing on a retry.
+    #[serde(default)]
+    pub cases_flaky: usize,
+    /// Total retry attempts recorded across all jobs, cases, and steps.
+    #[serde(default)]
+    pub retries_total: usize,
     /// Number of empty test jobs (without cases or steps) that were skipped.
     pub jobs_skipped: usize,
     /// Elapsed run duration in milliseconds.
@@ -546,12 +659,27 @@ impl Snapshot {
             .definition
             .jobs()
             .any(|job| job.is_test && !job.cases.is_empty());
+        let mut retries_total = 0usize;
+        for job_state in self.jobs.values() {
+            retries_total = retries_total.saturating_add(job_state.row.retry_count());
+            for step_row in job_state.steps.values() {
+                retries_total = retries_total.saturating_add(step_row.retry_count());
+            }
+            for case_state in job_state.cases.values() {
+                retries_total = retries_total.saturating_add(case_state.row.retry_count());
+                for step_row in case_state.steps.values() {
+                    retries_total = retries_total.saturating_add(step_row.retry_count());
+                }
+            }
+        }
         let mut summary = RunSummary {
             cases_total: 0,
             cases_passed: 0,
             cases_failed: 0,
             cases_skipped: 0,
             cases_cancelled: 0,
+            cases_flaky: 0,
+            retries_total,
             jobs_skipped: 0,
             duration_ms: self.elapsed_ms,
         };
@@ -559,17 +687,25 @@ impl Snapshot {
             if !job.cases.is_empty() {
                 for case in &job.cases {
                     summary.cases_total += 1;
-                    match self.case_row(&job.id, &case.id, None).map(|row| row.status) {
-                        Some(Status::Passed) => summary.cases_passed += 1,
-                        Some(Status::Failed) => summary.cases_failed += 1,
-                        Some(Status::Skipped) => summary.cases_skipped += 1,
-                        Some(Status::Cancelled) => summary.cases_cancelled += 1,
-                        _ => {}
+                    if let Some(row) = self.case_row(&job.id, &case.id, None) {
+                        match row.status {
+                            Status::Passed => {
+                                summary.cases_passed += 1;
+                                if row.is_flaky() || self.case_has_retried_step(&job.id, &case.id) {
+                                    summary.cases_flaky += 1;
+                                }
+                            }
+                            Status::Failed => summary.cases_failed += 1,
+                            Status::Skipped => summary.cases_skipped += 1,
+                            Status::Cancelled => summary.cases_cancelled += 1,
+                            _ => {}
+                        }
                     }
                 }
                 continue;
             }
-            let status = self.job_status(&job.id);
+            let job_row = self.row(&job.id, None);
+            let status = job_row.map(|row| row.status);
             if job.steps.is_empty() {
                 if status == Some(Status::Skipped) {
                     summary.jobs_skipped += 1;
@@ -581,7 +717,12 @@ impl Snapshot {
             }
             summary.cases_total += 1;
             match status {
-                Some(Status::Passed) => summary.cases_passed += 1,
+                Some(Status::Passed) => {
+                    summary.cases_passed += 1;
+                    if job_row.is_some_and(Row::is_flaky) || self.job_has_retried_step(&job.id) {
+                        summary.cases_flaky += 1;
+                    }
+                }
                 Some(Status::Failed) => summary.cases_failed += 1,
                 Some(Status::Skipped) => summary.cases_skipped += 1,
                 Some(Status::Cancelled) => summary.cases_cancelled += 1,
@@ -589,6 +730,19 @@ impl Snapshot {
             }
         }
         summary
+    }
+
+    fn case_has_retried_step(&self, job_id: &str, case_id: &str) -> bool {
+        self.jobs
+            .get(job_id)
+            .and_then(|job| job.cases.get(case_id))
+            .is_some_and(|case| case.steps.values().any(Row::is_flaky))
+    }
+
+    fn job_has_retried_step(&self, job_id: &str) -> bool {
+        self.jobs
+            .get(job_id)
+            .is_some_and(|job| job.steps.values().any(Row::is_flaky))
     }
 
     /// Returns the most specific running job/case/step label for live status summaries.
@@ -732,11 +886,7 @@ mod tests {
         assert_eq!(snapshot.active_label(), None);
 
         let job = snapshot.jobs_mut().get_mut("errors-recovery").unwrap();
-        job.row = Row {
-            status: Status::Running,
-            started_ms: Some(0),
-            duration_ms: None,
-        };
+        job.row = Row::running(0);
         assert_eq!(
             snapshot.active_label().as_deref(),
             Some("Errors & recovery")
@@ -749,11 +899,7 @@ mod tests {
             .cases
             .get_mut("menu-races")
             .unwrap()
-            .row = Row {
-            status: Status::Running,
-            started_ms: Some(10),
-            duration_ms: None,
-        };
+            .row = Row::running(10);
         assert_eq!(
             snapshot.active_label().as_deref(),
             Some("Controlled Menu Builder writes")
@@ -767,14 +913,7 @@ mod tests {
             .get_mut("menu-races")
             .unwrap()
             .steps
-            .insert(
-                "retry-create".into(),
-                Row {
-                    status: Status::Running,
-                    started_ms: Some(20),
-                    duration_ms: None,
-                },
-            );
+            .insert("retry-create".into(), Row::running(20));
         assert_eq!(
             snapshot.active_label().as_deref(),
             Some("Controlled Menu Builder writes › Menu Create retry")
@@ -828,26 +967,11 @@ mod tests {
         snap.elapsed_ms = 500;
         snap.status = Status::Passed;
         let auth = snap.jobs_mut().get_mut("auth").unwrap();
-        auth.row = Row {
-            status: Status::Passed,
-            started_ms: Some(0),
-            duration_ms: Some(500),
-        };
-        auth.cases.get_mut("login").unwrap().row = Row {
-            status: Status::Passed,
-            started_ms: Some(0),
-            duration_ms: Some(250),
-        };
-        auth.cases.get_mut("logout").unwrap().row = Row {
-            status: Status::Skipped,
-            started_ms: None,
-            duration_ms: None,
-        };
-        snap.jobs_mut().get_mut("performance").unwrap().row = Row {
-            status: Status::Skipped,
-            started_ms: None,
-            duration_ms: None,
-        };
+        auth.row = Row::completed(Status::Passed, 0, 500);
+        auth.cases.get_mut("login").unwrap().row = Row::completed(Status::Passed, 0, 250);
+        auth.cases.get_mut("logout").unwrap().row = Row::skipped(Some(SkipReason::ConditionFalse));
+        snap.jobs_mut().get_mut("performance").unwrap().row =
+            Row::skipped(Some(SkipReason::Filtered));
         assert_eq!(
             snap.summary(),
             RunSummary {
@@ -856,6 +980,8 @@ mod tests {
                 cases_failed: 0,
                 cases_skipped: 1,
                 cases_cancelled: 0,
+                cases_flaky: 0,
+                retries_total: 0,
                 jobs_skipped: 1,
                 duration_ms: 500,
             }
@@ -866,11 +992,8 @@ mod tests {
         cancelled_snap.status = Status::Cancelled;
         let cancelled_auth = cancelled_snap.jobs_mut().get_mut("auth").unwrap();
         cancelled_auth.row.status = Status::Cancelled;
-        cancelled_auth.cases.get_mut("logout").unwrap().row = Row {
-            status: Status::Cancelled,
-            started_ms: Some(250),
-            duration_ms: Some(150),
-        };
+        cancelled_auth.cases.get_mut("logout").unwrap().row =
+            Row::completed(Status::Cancelled, 250, 150);
         assert_eq!(
             cancelled_snap.summary(),
             RunSummary {
@@ -879,6 +1002,8 @@ mod tests {
                 cases_failed: 0,
                 cases_skipped: 0,
                 cases_cancelled: 1,
+                cases_flaky: 0,
+                retries_total: 0,
                 jobs_skipped: 1,
                 duration_ms: 500,
             }
@@ -1094,18 +1219,10 @@ mod tests {
                 (
                     "compile".into(),
                     JobState {
-                        row: Row {
-                            status: Status::Passed,
-                            started_ms: Some(0),
-                            duration_ms: Some(40),
-                        },
+                        row: Row::completed(Status::Passed, 0, 40),
                         steps: BTreeMap::from([(
                             "check".into(),
-                            Row {
-                                status: Status::Passed,
-                                started_ms: Some(0),
-                                duration_ms: Some(40),
-                            },
+                            Row::completed(Status::Passed, 0, 40),
                         )]),
                         cases: BTreeMap::new(),
                     },
@@ -1113,18 +1230,10 @@ mod tests {
                 (
                     "unit-tests".into(),
                     JobState {
-                        row: Row {
-                            status: Status::Passed,
-                            started_ms: Some(40),
-                            duration_ms: Some(60),
-                        },
+                        row: Row::completed(Status::Passed, 40, 60),
                         steps: BTreeMap::from([(
                             "check".into(),
-                            Row {
-                                status: Status::Passed,
-                                started_ms: Some(40),
-                                duration_ms: Some(60),
-                            },
+                            Row::completed(Status::Passed, 40, 60),
                         )]),
                         cases: BTreeMap::new(),
                     },

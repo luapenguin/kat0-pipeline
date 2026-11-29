@@ -10,7 +10,7 @@ use std::{
 };
 
 use kat0_pipeline_protocol::{
-    model::{FailureKind, Snapshot, Status},
+    model::{AttemptRecord, FailureKind, Row, SkipReason, Snapshot, Status},
     v3::RecordedFailure,
 };
 
@@ -47,6 +47,7 @@ pub fn render(snapshot: &Snapshot, failures: &[RecordedFailure]) -> String {
             .unwrap_or(0);
 
         if job.cases.is_empty() {
+            let job_row = snapshot.row(&job.id, None);
             if job.steps.is_empty() && job_status == Some(Status::Skipped) {
                 continue;
             }
@@ -68,8 +69,7 @@ pub fn render(snapshot: &Snapshot, failures: &[RecordedFailure]) -> String {
                 &mut xml,
                 &job.id,
                 &job.title,
-                job_status,
-                job_duration,
+                job_row,
                 failure_kinds.get(&(job.id.as_str(), None)).copied(),
             );
             xml.push_str("  </testsuite>\n");
@@ -97,12 +97,10 @@ pub fn render(snapshot: &Snapshot, failures: &[RecordedFailure]) -> String {
         );
         for case in &job.cases {
             let row = snapshot.case_row(&job.id, &case.id, None);
-            let status = row.map(|row| row.status);
-            let duration = row.and_then(|row| row.duration_ms).unwrap_or(0);
             let kind = failure_kinds
                 .get(&(job.id.as_str(), Some(case.id.as_str())))
                 .copied();
-            write_testcase(&mut xml, &job.id, &case.title, status, duration, kind);
+            write_testcase(&mut xml, &job.id, &case.title, row, kind);
         }
         xml.push_str("  </testsuite>\n");
     }
@@ -115,19 +113,37 @@ fn write_testcase(
     xml: &mut String,
     classname: &str,
     name: &str,
-    status: Option<Status>,
-    duration_ms: u64,
+    row: Option<&Row>,
     kind: Option<FailureKind>,
 ) {
     let class_attr = escape_xml(classname);
     let name_attr = escape_xml(name);
+    let status = row.map(|row| row.status);
+    let duration_ms = row.and_then(|row| row.duration_ms).unwrap_or(0);
+    let attempts: &[AttemptRecord] = row.map_or(&[], |row| row.attempts.as_slice());
+    let skip_reason: Option<SkipReason> = row.and_then(|row| row.skip_reason);
     let time = ms_to_secs(duration_ms);
     match status {
-        Some(Status::Passed) => {
+        Some(Status::Passed) if attempts.is_empty() => {
             let _ = writeln!(
                 xml,
                 "    <testcase classname=\"{class_attr}\" name=\"{name_attr}\" time=\"{time:.3}\"/>"
             );
+        }
+        Some(Status::Passed) => {
+            let _ = writeln!(
+                xml,
+                "    <testcase classname=\"{class_attr}\" name=\"{name_attr}\" time=\"{time:.3}\">"
+            );
+            for attempt in attempts {
+                let (kind_label, default_msg) = failure_kind_details(attempt.kind);
+                let _ = writeln!(
+                    xml,
+                    "      <flakyFailure type=\"{kind_label}\" message=\"{default_msg} (attempt {}, {}ms)\"/>",
+                    attempt.attempt, attempt.duration_ms
+                );
+            }
+            xml.push_str("    </testcase>\n");
         }
         Some(Status::Failed) => {
             let (kind_label, message) = failure_kind_details(kind);
@@ -139,6 +155,14 @@ fn write_testcase(
                 xml,
                 "      <failure type=\"{kind_label}\" message=\"{message}\"/>"
             );
+            for attempt in attempts {
+                let (attempt_kind, attempt_msg) = failure_kind_details(attempt.kind);
+                let _ = writeln!(
+                    xml,
+                    "      <rerunFailure type=\"{attempt_kind}\" message=\"{attempt_msg} (attempt {}, {}ms)\"/>",
+                    attempt.attempt, attempt.duration_ms
+                );
+            }
             xml.push_str("    </testcase>\n");
         }
         Some(Status::Cancelled) => {
@@ -156,7 +180,15 @@ fn write_testcase(
                 xml,
                 "    <testcase classname=\"{class_attr}\" name=\"{name_attr}\" time=\"{time:.3}\">"
             );
-            xml.push_str("      <skipped/>\n");
+            if let Some(reason) = skip_reason {
+                let _ = writeln!(
+                    xml,
+                    "      <skipped message=\"{}\"/>",
+                    escape_xml(reason.label())
+                );
+            } else {
+                xml.push_str("      <skipped/>\n");
+            }
             xml.push_str("    </testcase>\n");
         }
     }
@@ -299,6 +331,7 @@ mod tests {
             .apply(Event::JobStarted {
                 job_id: "auth".into(),
                 at_ms: 0,
+                attempt: None,
             })
             .unwrap();
         state
@@ -307,6 +340,7 @@ mod tests {
                 case_id: "login".into(),
                 title: None,
                 at_ms: 0,
+                attempt: None,
             })
             .unwrap();
         state
@@ -316,6 +350,7 @@ mod tests {
                 status: TerminalStatus::Passed,
                 at_ms: 125,
                 kind: None,
+                reason: None,
             })
             .unwrap();
         state
@@ -324,6 +359,7 @@ mod tests {
                 case_id: "fail".into(),
                 title: None,
                 at_ms: 125,
+                attempt: None,
             })
             .unwrap();
         state
@@ -333,6 +369,7 @@ mod tests {
                 status: TerminalStatus::Failed,
                 at_ms: 375,
                 kind: Some(FailureKind::Assertion),
+                reason: None,
             })
             .unwrap();
         state
@@ -342,6 +379,7 @@ mod tests {
                 status: TerminalStatus::Skipped,
                 at_ms: 375,
                 kind: None,
+                reason: None,
             })
             .unwrap();
         state
@@ -349,6 +387,8 @@ mod tests {
                 job_id: "auth".into(),
                 status: TerminalStatus::Failed,
                 at_ms: 400,
+                kind: None,
+                reason: None,
             })
             .unwrap();
         state
@@ -356,6 +396,8 @@ mod tests {
                 job_id: "perf".into(),
                 status: TerminalStatus::Skipped,
                 at_ms: 400,
+                kind: None,
+                reason: None,
             })
             .unwrap();
         state
@@ -400,6 +442,7 @@ mod tests {
             .apply(Event::JobStarted {
                 job_id: "auth".into(),
                 at_ms: 0,
+                attempt: None,
             })
             .unwrap();
         state
@@ -408,6 +451,7 @@ mod tests {
                 case_id: "login".into(),
                 title: None,
                 at_ms: 0,
+                attempt: None,
             })
             .unwrap();
         state
@@ -417,6 +461,7 @@ mod tests {
                 status: TerminalStatus::Passed,
                 at_ms: 100,
                 kind: None,
+                reason: None,
             })
             .unwrap();
         state
@@ -425,6 +470,7 @@ mod tests {
                 case_id: "aborted".into(),
                 title: None,
                 at_ms: 100,
+                attempt: None,
             })
             .unwrap();
         state.finalize_cancelled(250);

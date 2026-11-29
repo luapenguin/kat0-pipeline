@@ -38,3 +38,18 @@ pub const MAX_TOTAL_ATTACHMENTS: usize = 256;
 pub const MAX_ATTACHMENT_PATH_BYTES: usize = 256;
 /// Maximum UTF-8 byte length for an attachment MIME type.
 pub const MAX_ATTACHMENT_MIME_BYTES: usize = 64;
+/// Maximum number of retry attempts allowed for a single job, case, or step.
+///
+/// With up to `MAX_RETRIES_PER_ITEM` retries, an item may execute at most `MAX_RETRIES_PER_ITEM + 1`
+/// total attempts (`1..=11`).
+pub const MAX_RETRIES_PER_ITEM: usize = 10;
+/// Maximum UTF-8 byte length for a conditional expression (`if` / `when`).
+pub const MAX_EXPR_BYTES: usize = 1_024;
+/// Maximum AST nesting depth allowed when parsing or evaluating a conditional expression.
+pub const MAX_EXPR_AST_DEPTH: usize = 16;
+/// Maximum number of output key/value pairs recorded for a single job.
+pub const MAX_JOB_OUTPUTS: usize = 64;
+/// Maximum UTF-8 byte length for a single job output value.
+pub const MAX_OUTPUT_VALUE_BYTES: usize = 4_096;
+/// Maximum byte size accepted for a declarative workflow document (TOML or JSON).
+pub const MAX_WORKFLOW_BYTES: usize = 256 * 1024;

@@ -16,8 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use kat0_pipeline_engine::RetryPolicy;
 use kat0_pipeline_protocol::{
-    model::{Definition, FailureKind, Snapshot},
+    model::{Definition, FailureKind, SkipReason, Snapshot},
     v3::{Event, RunOutcome, RunState, SCHEMA_VERSION, TerminalStatus, encode_line},
 };
 use tokio::{
@@ -313,6 +314,8 @@ impl Drop for ScopeGuard<'_> {
                 job_id: job_id.to_owned(),
                 status: TerminalStatus::Failed,
                 at_ms,
+                kind: Some(FailureKind::Execution),
+                reason: None,
             },
             ActiveScope::Case { job_id, case_id } => Event::CaseFinished {
                 job_id: job_id.to_owned(),
@@ -320,6 +323,7 @@ impl Drop for ScopeGuard<'_> {
                 status: TerminalStatus::Failed,
                 at_ms,
                 kind: Some(FailureKind::Execution),
+                reason: None,
             },
             ActiveScope::Step {
                 job_id,
@@ -332,6 +336,7 @@ impl Drop for ScopeGuard<'_> {
                 status: TerminalStatus::Failed,
                 at_ms,
                 kind: Some(FailureKind::Execution),
+                reason: None,
             },
         };
         let _ = inner.emit(event);
@@ -517,22 +522,87 @@ impl Reporter {
         job_id: &str,
         action: impl Future<Output = Result<T, E>>,
     ) -> RunResult<T> {
+        self.job_attempt_inner(job_id, 1, true, action).await
+    }
+
+    /// Executes a single explicit 1-based attempt of `job_id` (`attempt = 1` initial, `>= 2` retry).
+    ///
+    /// When `mark_failed_on_err` is `false`, a failed attempt still emits `job_finished(failed)`
+    /// without tripping [`Self::has_failed`], allowing a subsequent retry to pass cleanly.
+    pub async fn job_attempt<T, E: Into<BoxError>>(
+        &self,
+        job_id: &str,
+        attempt: u16,
+        mark_failed_on_err: bool,
+        action: impl Future<Output = Result<T, E>>,
+    ) -> RunResult<T> {
+        self.job_attempt_inner(job_id, attempt, mark_failed_on_err, action)
+            .await
+    }
+
+    /// Executes `work` inside `job_id`, automatically retrying failed attempts according to `policy`.
+    pub async fn job_with_retry<T, E, F, Fut>(
+        &self,
+        job_id: &str,
+        policy: &RetryPolicy,
+        mut work: F,
+    ) -> RunResult<T>
+    where
+        E: Into<BoxError>,
+        F: FnMut(u16) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        policy.validate()?;
+        let mut attempt = 1u16;
+        loop {
+            match self
+                .job_attempt_inner(job_id, attempt, false, work(attempt))
+                .await
+            {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let kind = classify_error(error.as_ref());
+                    if !policy.should_retry(attempt, kind) {
+                        self.mark_failed();
+                        return Err(error);
+                    }
+                    let delay = policy.delay_ms(attempt);
+                    if delay > 0 {
+                        time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    async fn job_attempt_inner<T, E: Into<BoxError>>(
+        &self,
+        job_id: &str,
+        attempt: u16,
+        mark_failed_on_err: bool,
+        action: impl Future<Output = Result<T, E>>,
+    ) -> RunResult<T> {
         {
             let mut inner = self.lock_inner();
             let at_ms = inner.now_ms();
             inner.emit(Event::JobStarted {
                 job_id: job_id.to_owned(),
                 at_ms,
+                attempt: (attempt > 1).then_some(attempt),
             })?;
         }
         let mut guard = ScopeGuard::new(self, ActiveScope::Job { job_id });
         let outcome = action.await.map_err(Into::into);
         guard.disarm();
-        let status = if outcome.is_ok() {
-            TerminalStatus::Passed
-        } else {
-            self.mark_failed();
-            TerminalStatus::Failed
+        let (status, kind) = match &outcome {
+            Ok(_) => (TerminalStatus::Passed, None),
+            Err(error) => {
+                if mark_failed_on_err {
+                    self.mark_failed();
+                }
+                (TerminalStatus::Failed, Some(classify_error(error.as_ref())))
+            }
         };
         {
             let mut inner = self.lock_inner();
@@ -541,6 +611,8 @@ impl Reporter {
                 job_id: job_id.to_owned(),
                 status,
                 at_ms,
+                kind,
+                reason: None,
             })?;
         }
         outcome.map_err(|source| wrap_failure(job_id, None, None, source, &self.shared.redactor))
@@ -554,6 +626,57 @@ impl Reporter {
         title: Option<&str>,
         action: impl Future<Output = Result<T, E>>,
     ) -> RunResult<T> {
+        self.case_attempt_inner(job_id, case_id, title, 1, true, action)
+            .await
+    }
+
+    /// Executes `work` inside `case_id`, automatically retrying failed attempts according to `policy`.
+    pub async fn case_with_retry<T, E, F, Fut>(
+        &self,
+        job_id: &str,
+        case_id: &str,
+        title: Option<&str>,
+        policy: &RetryPolicy,
+        mut work: F,
+    ) -> RunResult<T>
+    where
+        E: Into<BoxError>,
+        F: FnMut(u16) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        policy.validate()?;
+        let mut attempt = 1u16;
+        loop {
+            match self
+                .case_attempt_inner(job_id, case_id, title, attempt, false, work(attempt))
+                .await
+            {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let kind = classify_error(error.as_ref());
+                    if !policy.should_retry(attempt, kind) {
+                        self.mark_failed();
+                        return Err(error);
+                    }
+                    let delay = policy.delay_ms(attempt);
+                    if delay > 0 {
+                        time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    async fn case_attempt_inner<T, E: Into<BoxError>>(
+        &self,
+        job_id: &str,
+        case_id: &str,
+        title: Option<&str>,
+        attempt: u16,
+        mark_failed_on_err: bool,
+        action: impl Future<Output = Result<T, E>>,
+    ) -> RunResult<T> {
         let sanitized_title = title.map(|raw| self.redact(raw));
         {
             let mut inner = self.lock_inner();
@@ -563,6 +686,7 @@ impl Reporter {
                 case_id: case_id.to_owned(),
                 title: sanitized_title,
                 at_ms,
+                attempt: (attempt > 1).then_some(attempt),
             })?;
         }
         let mut guard = ScopeGuard::new(self, ActiveScope::Case { job_id, case_id });
@@ -571,7 +695,9 @@ impl Reporter {
         let (status, kind) = match &outcome {
             Ok(_) => (TerminalStatus::Passed, None),
             Err(error) => {
-                self.mark_failed();
+                if mark_failed_on_err {
+                    self.mark_failed();
+                }
                 (TerminalStatus::Failed, Some(classify_error(error.as_ref())))
             }
         };
@@ -584,6 +710,7 @@ impl Reporter {
                 status,
                 at_ms,
                 kind,
+                reason: None,
             })?;
         }
         outcome.map_err(|source| {
@@ -600,6 +727,68 @@ impl Reporter {
         title: Option<&str>,
         action: impl Future<Output = Result<T, E>>,
     ) -> RunResult<T> {
+        self.step_attempt_inner(job_id, case_id, step_id, title, 1, true, action)
+            .await
+    }
+
+    /// Executes `work` inside `step_id`, automatically retrying failed attempts according to `policy`.
+    pub async fn step_with_retry<T, E, F, Fut>(
+        &self,
+        job_id: &str,
+        case_id: Option<&str>,
+        step_id: &str,
+        title: Option<&str>,
+        policy: &RetryPolicy,
+        mut work: F,
+    ) -> RunResult<T>
+    where
+        E: Into<BoxError>,
+        F: FnMut(u16) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        policy.validate()?;
+        let mut attempt = 1u16;
+        loop {
+            match self
+                .step_attempt_inner(
+                    job_id,
+                    case_id,
+                    step_id,
+                    title,
+                    attempt,
+                    false,
+                    work(attempt),
+                )
+                .await
+            {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let kind = classify_error(error.as_ref());
+                    if !policy.should_retry(attempt, kind) {
+                        self.mark_failed();
+                        return Err(error);
+                    }
+                    let delay = policy.delay_ms(attempt);
+                    if delay > 0 {
+                        time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn step_attempt_inner<T, E: Into<BoxError>>(
+        &self,
+        job_id: &str,
+        case_id: Option<&str>,
+        step_id: &str,
+        title: Option<&str>,
+        attempt: u16,
+        mark_failed_on_err: bool,
+        action: impl Future<Output = Result<T, E>>,
+    ) -> RunResult<T> {
         let sanitized_title = title.map(|raw| self.redact(raw));
         {
             let mut inner = self.lock_inner();
@@ -610,6 +799,7 @@ impl Reporter {
                 step_id: step_id.to_owned(),
                 title: sanitized_title,
                 at_ms,
+                attempt: (attempt > 1).then_some(attempt),
             })?;
         }
         let mut guard = ScopeGuard::new(
@@ -625,7 +815,9 @@ impl Reporter {
         let (status, kind) = match &outcome {
             Ok(_) => (TerminalStatus::Passed, None),
             Err(error) => {
-                self.mark_failed();
+                if mark_failed_on_err {
+                    self.mark_failed();
+                }
                 (TerminalStatus::Failed, Some(classify_error(error.as_ref())))
             }
         };
@@ -639,6 +831,7 @@ impl Reporter {
                 status,
                 at_ms,
                 kind,
+                reason: None,
             })?;
         }
         outcome.map_err(|source| {
@@ -654,17 +847,47 @@ impl Reporter {
 
     /// Marks `job_id` as skipped.
     pub async fn skip_job(&self, job_id: &str) -> RunResult {
+        self.skip_job_inner(job_id, None).await
+    }
+
+    /// Marks `job_id` as skipped with a structured [`SkipReason`].
+    pub async fn skip_job_with_reason(&self, job_id: &str, reason: SkipReason) -> RunResult {
+        self.skip_job_inner(job_id, Some(reason)).await
+    }
+
+    async fn skip_job_inner(&self, job_id: &str, reason: Option<SkipReason>) -> RunResult {
         let mut inner = self.lock_inner();
         let at_ms = inner.now_ms();
         inner.emit(Event::JobFinished {
             job_id: job_id.to_owned(),
             status: TerminalStatus::Skipped,
             at_ms,
+            kind: None,
+            reason,
         })
     }
 
     /// Marks `case_id` inside `job_id` as skipped.
     pub async fn skip_case(&self, job_id: &str, case_id: &str) -> RunResult {
+        self.skip_case_inner(job_id, case_id, None).await
+    }
+
+    /// Marks `case_id` inside `job_id` as skipped with a structured [`SkipReason`].
+    pub async fn skip_case_with_reason(
+        &self,
+        job_id: &str,
+        case_id: &str,
+        reason: SkipReason,
+    ) -> RunResult {
+        self.skip_case_inner(job_id, case_id, Some(reason)).await
+    }
+
+    async fn skip_case_inner(
+        &self,
+        job_id: &str,
+        case_id: &str,
+        reason: Option<SkipReason>,
+    ) -> RunResult {
         let mut inner = self.lock_inner();
         let at_ms = inner.now_ms();
         inner.emit(Event::CaseFinished {
@@ -673,6 +896,28 @@ impl Reporter {
             status: TerminalStatus::Skipped,
             at_ms,
             kind: None,
+            reason,
+        })
+    }
+
+    /// Marks `step_id` as skipped with an optional structured [`SkipReason`].
+    pub async fn skip_step_with_reason(
+        &self,
+        job_id: &str,
+        case_id: Option<&str>,
+        step_id: &str,
+        reason: SkipReason,
+    ) -> RunResult {
+        let mut inner = self.lock_inner();
+        let at_ms = inner.now_ms();
+        inner.emit(Event::StepFinished {
+            job_id: job_id.to_owned(),
+            case_id: case_id.map(str::to_owned),
+            step_id: step_id.to_owned(),
+            status: TerminalStatus::Skipped,
+            at_ms,
+            kind: None,
+            reason: Some(reason),
         })
     }
 

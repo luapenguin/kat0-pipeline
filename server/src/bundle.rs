@@ -269,11 +269,7 @@ mod tests {
             BTreeMap::from([(
                 "check".into(),
                 JobState {
-                    row: Row {
-                        status: Status::Failed,
-                        started_ms: Some(0),
-                        duration_ms: Some(0),
-                    },
+                    row: Row::completed(Status::Failed, 0, 0),
                     steps: BTreeMap::new(),
                     cases: BTreeMap::new(),
                 },
