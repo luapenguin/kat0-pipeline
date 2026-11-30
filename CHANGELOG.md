@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.9.0] - 2026-11-29
+
+### Added
+
+- `kat0-pipeline init` generates starter workflows from built-in templates for Rust, Playwright E2E, monorepo sharding, ephemeral sandboxes, and distributed mTLS runners.
+- `kat0-pipeline export-ci` generates deterministic GitHub Actions and GitLab CI wrappers with optional sharding, release checksum verification, and a `--check` mode to detect drift.
+- `kat0-pipeline ingest` converts nextest, libtest, JUnit XML, pytest, Vitest, and Jest reports into NDJSON v3 or offline reports.
+- `kat0-pipeline exec --changed-since` selects jobs affected by changed paths and includes their dependencies; `exec --json` emits a compact run summary.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added
