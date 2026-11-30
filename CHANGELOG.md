@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Updated `README.md`, `SECURITY.md`, and `docs/PROTOCOL.md` with the complete `1.0.0` hardening invariants, CLI commands (`init`, `check`, `output`, `export-ci`, `ingest`), SQLite `v3` schema, and frozen SemVer wire/schema compatibility contract.
+- Updated `README.md`, `SECURITY.md`, and `docs/PROTOCOL.md` to document the CLI commands (`init`, `check`, `output`, `export-ci`, `ingest`), security controls, and current wire and storage schema versions, including SQLite `v3`.
 
 ## [0.12.0] - 2026-11-30
 
