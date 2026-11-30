@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-30
+
+### Added
+
+- Actionable pipeline failure diagnostics use run history and execution metadata to distinguish regressions, flaky tests, persistent failures, and environment issues.
+- Terminal output, snapshots, and live and offline reports show redacted causes, suggested fixes, and rerun commands.
+
 ## [0.11.0] - 2026-11-30
 
 ### Added
