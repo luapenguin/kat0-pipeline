@@ -157,3 +157,15 @@ pub const MAX_DYNAMIC_EXPANSIONS_PER_RUN: usize = 16;
 pub const MAX_DYNAMIC_EXPANSION_DEPTH: usize = 1;
 /// Maximum byte size accepted for a `graph_expanded` NDJSON v3 event line (128 KiB).
 pub const MAX_GRAPH_EXPANDED_LINE_BYTES: usize = 128 * 1024;
+/// Maximum number of actionable [`crate::model::DiagnosticHint`] entries attached to a single run.
+pub const MAX_DIAGNOSTICS_PER_RUN: usize = 64;
+/// Maximum UTF-8 byte length for a diagnostic summary line.
+pub const MAX_DIAGNOSTIC_SUMMARY_BYTES: usize = 512;
+/// Maximum UTF-8 byte length for a diagnostic probable-cause explanation.
+pub const MAX_DIAGNOSTIC_CAUSE_BYTES: usize = 1_024;
+/// Maximum UTF-8 byte length for a single suggested fix entry.
+pub const MAX_DIAGNOSTIC_FIX_BYTES: usize = 512;
+/// Maximum UTF-8 byte length for a diagnostic rerun command string.
+pub const MAX_DIAGNOSTIC_RERUN_BYTES: usize = 512;
+/// Maximum number of suggested fix steps included in a single [`crate::model::DiagnosticHint`].
+pub const MAX_SUGGESTED_FIXES: usize = 5;

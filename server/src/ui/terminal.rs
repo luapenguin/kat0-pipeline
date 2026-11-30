@@ -320,6 +320,41 @@ impl<W: Write> TerminalPresenter<W> {
         if let Some(path) = report_path {
             let _ = writeln!(self.writer, "  Report: {}", path.display());
         }
+        let diagnostics = snapshot.diagnostics();
+        if !diagnostics.is_empty() {
+            let _ = writeln!(self.writer);
+            if self.is_tty {
+                let _ = writeln!(self.writer, "  {BOLD}Diagnostics:{RESET}");
+            } else {
+                let _ = writeln!(self.writer, "  Diagnostics:");
+            }
+            for hint in diagnostics {
+                let origin_label = hint.origin.label();
+                if self.is_tty {
+                    let _ = writeln!(
+                        self.writer,
+                        "    {YELLOW}[{origin_label}]{RESET} {} {DIM}({}){RESET}",
+                        hint.summary, hint.code
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.writer,
+                        "    [{origin_label}] {} ({})",
+                        hint.summary, hint.code
+                    );
+                }
+                let _ = writeln!(self.writer, "      Cause: {}", hint.probable_cause);
+                if !hint.suggested_fixes.is_empty() {
+                    let _ = writeln!(self.writer, "      Fix:");
+                    for (idx, fix) in hint.suggested_fixes.iter().enumerate() {
+                        let _ = writeln!(self.writer, "        {}. {fix}", idx + 1);
+                    }
+                }
+                if let Some(rerun) = &hint.rerun_command {
+                    let _ = writeln!(self.writer, "      Rerun: {rerun}");
+                }
+            }
+        }
         let _ = self.writer.flush();
     }
 

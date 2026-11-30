@@ -17,12 +17,14 @@ use std::{
 };
 
 use kat0_pipeline_engine::{
-    ArtifactDescriptor, ArtifactPutRequest, ArtifactQuota, CompiledJob, CompiledStep, EngineError,
-    EvalContext, ExternalAdapterConfig, JobOutcome, SandboxInvocationPlan, SandboxMountRequest,
-    SandboxSpec, ScheduleAction, SchedulerOptions, SecretAuditRecord, SecretRedactor, SecretString,
-    ShardItem, ShardSpec, ShardStrategy, StepCommand, WorkflowDoc, WorkflowLockfile,
-    WorkflowSource, assign_shard, compute_impact_selection, compute_rerun_plan_for_dag,
-    durations_from_snapshot, expand_transitive_needs, normalize_workflow_ref, resolve_workflow,
+    ArtifactDescriptor, ArtifactPutRequest, ArtifactQuota, CompiledJob, CompiledStep,
+    DiagnosticContext, EngineError, EvalContext, ExternalAdapterConfig, JobOutcome,
+    SandboxInvocationPlan, SandboxMountRequest, SandboxSpec, ScheduleAction, SchedulerOptions,
+    SecretAuditRecord, SecretRedactor, SecretString, ShardItem, ShardSpec, ShardStrategy,
+    StepCommand, StepFailureMetadata, WorkflowDoc, WorkflowLockfile, WorkflowSource, assign_shard,
+    compute_impact_selection, compute_rerun_plan_for_dag, diagnose_failures,
+    durations_from_snapshot, expand_transitive_needs, normalize_workflow_ref, redact_diagnostics,
+    resolve_workflow,
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_CHANGED_PATHS, MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_WORKFLOW_BYTES},
@@ -65,6 +67,8 @@ use crate::{
 
 /// Environment variable pointing to a per-job temporary `KEY=VALUE` output file.
 pub const JOB_OUTPUT_ENV: &str = "KAT0_PIPELINE_OUTPUT";
+
+type StepErrorNotes = BTreeMap<(String, Option<String>), String>;
 
 pub struct ExecOptions {
     pub workflow_path: PathBuf,
@@ -246,6 +250,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     let redactor = Arc::new(Mutex::new(SecretRedactor::new()));
     let secret_audits = Arc::new(Mutex::new(Vec::<SecretAuditRecord>::new()));
     let recorded_artifacts = Arc::new(Mutex::new(Vec::<ArtifactDescriptor>::new()));
+    let step_error_notes = Arc::new(Mutex::new(StepErrorNotes::new()));
 
     let run_started_unix_ms = current_unix_ms();
     let run_id = format!("run-{run_started_unix_ms}");
@@ -392,6 +397,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         redactor: Arc::clone(&redactor),
         secret_audits: Arc::clone(&secret_audits),
         recorded_artifacts: Arc::clone(&recorded_artifacts),
+        step_error_notes: Arc::clone(&step_error_notes),
     });
 
     let (msg_tx, mut msg_rx) = mpsc::channel::<WorkerMsg>(512);
@@ -599,6 +605,25 @@ pub async fn execute(options: ExecOptions) -> RunResult {
             _ => RunOutcome::Failed,
         }
     };
+    if final_outcome != RunOutcome::Passed {
+        let diag_ctx = build_exec_diagnostic_context(
+            &workflow,
+            history_store.as_ref(),
+            options.history_db.as_deref(),
+            &options.workflow_path,
+            &step_error_notes,
+        );
+        let raw_hints = diagnose_failures(
+            emitter.state.snapshot(),
+            emitter.state.failures(),
+            &diag_ctx,
+        );
+        let redacted_hints = match redactor.lock() {
+            Ok(guard) => redact_diagnostics(&raw_hints, &guard),
+            Err(_) => redact_diagnostics(&raw_hints, &SecretRedactor::new()),
+        };
+        let _ = emitter.state.attach_diagnostics(redacted_hints);
+    }
     if !emitter.state.is_finished() {
         emitter.apply(Event::RunFinished {
             status: final_outcome,
@@ -762,6 +787,7 @@ struct JobRuntimeContext {
     redactor: Arc<Mutex<SecretRedactor>>,
     secret_audits: Arc<Mutex<Vec<SecretAuditRecord>>>,
     recorded_artifacts: Arc<Mutex<Vec<ArtifactDescriptor>>>,
+    step_error_notes: Arc<Mutex<StepErrorNotes>>,
 }
 
 fn spawn_job_attempt(
@@ -1166,7 +1192,16 @@ async fn run_single_step(
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(_) => return StepRunOutcome::Failed(ProtocolFailureKind::Startup),
+        Err(err) => {
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                job_id,
+                Some(&step.id),
+                &format!("failed to spawn step command: {err}"),
+            );
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
     };
 
     let route_stdout_to_stderr = runtime.json_output;
@@ -1741,6 +1776,98 @@ fn redact_preflight_summary(summary: &mut PreflightSummary, redactor: &Arc<Mutex
         if let Some(title) = failure.step_title.as_mut() {
             *title = scrub_with_redactor(redactor, title);
         }
+    }
+    if !summary.diagnostics.is_empty() {
+        summary.diagnostics = match redactor.lock() {
+            Ok(guard) => redact_diagnostics(&summary.diagnostics, &guard),
+            Err(_) => redact_diagnostics(&summary.diagnostics, &SecretRedactor::new()),
+        };
+    }
+}
+
+fn record_step_error_note(
+    notes: &Mutex<StepErrorNotes>,
+    redactor: &Mutex<SecretRedactor>,
+    job_id: &str,
+    step_id: Option<&str>,
+    raw: &str,
+) {
+    let scrubbed = scrub_with_redactor(redactor, raw);
+    let truncated: String = scrubbed.chars().take(512).collect();
+    if let Ok(mut guard) = notes.lock() {
+        guard.insert((job_id.to_owned(), step_id.map(str::to_owned)), truncated);
+    }
+}
+
+fn build_exec_diagnostic_context(
+    workflow: &kat0_pipeline_engine::CompiledWorkflow,
+    history_store: Option<&HistoryStore>,
+    history_db_path: Option<&Path>,
+    workflow_path: &Path,
+    step_error_notes: &Mutex<StepErrorNotes>,
+) -> DiagnosticContext {
+    let history = history_store
+        .and_then(|store| store.recent_diagnostic_context(20).ok())
+        .unwrap_or_default();
+    let portability_by_step: BTreeMap<(String, String), kat0_pipeline_engine::PortabilityIssue> =
+        workflow
+            .check_portability()
+            .into_iter()
+            .map(|issue| ((issue.job_id.clone(), issue.step_id.clone()), issue))
+            .collect();
+    let captured_notes = step_error_notes
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+
+    let mut step_meta = BTreeMap::new();
+    for job in workflow.jobs.values() {
+        step_meta.insert(
+            (job.id.clone(), None),
+            StepFailureMetadata {
+                command_label: None,
+                error_excerpt: captured_notes.get(&(job.id.clone(), None)).cloned(),
+                sandbox_backend: Some(job.sandbox.backend),
+                timeout_ms: None,
+                portability_issue: None,
+            },
+        );
+        for step in &job.steps {
+            let command_label = match &step.command {
+                StepCommand::Argv { program, .. } => Some(program.clone()),
+                StepCommand::Adapter { name, .. } => Some(format!("adapter:{name}")),
+                StepCommand::Shell(_) => None,
+            };
+            step_meta.insert(
+                (job.id.clone(), Some(step.id.clone())),
+                StepFailureMetadata {
+                    command_label,
+                    error_excerpt: captured_notes
+                        .get(&(job.id.clone(), Some(step.id.clone())))
+                        .cloned(),
+                    sandbox_backend: Some(job.sandbox.backend),
+                    timeout_ms: step.timeout_ms,
+                    portability_issue: portability_by_step
+                        .get(&(job.id.clone(), step.id.clone()))
+                        .cloned(),
+                },
+            );
+        }
+    }
+
+    let rerun_command = Some(match history_db_path {
+        Some(db_path) => format!(
+            "kat0-pipeline exec --history-db {} --rerun-failed latest {}",
+            db_path.display(),
+            workflow_path.display()
+        ),
+        None => format!("kat0-pipeline exec --verbose {}", workflow_path.display()),
+    });
+
+    DiagnosticContext {
+        history,
+        step_meta,
+        rerun_command,
     }
 }
 
@@ -2789,5 +2916,102 @@ from_output = "needs.plan.outputs.matrix"
         );
         bad_opts.write_html = false;
         assert!(execute(bad_opts).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn exec_generates_redacted_diagnostics_with_history_regression_correlation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std_fs::create_dir_all(&ws).unwrap();
+        let history_db = dir.path().join("history.db");
+        let vault_path = dir.path().join("secrets.vault");
+        let vault_key = SecretString::new("stage10-vault-master-key-0123456789");
+        let secret_val = "diag-secret-never-leak-777";
+        {
+            let mut vault = EncryptedVaultProvider::open_with_iterations(
+                &vault_path,
+                vault_key.clone(),
+                10_000,
+            )
+            .unwrap();
+            vault
+                .set_secret("DIAG_TOKEN", SecretString::new(secret_val))
+                .unwrap();
+        }
+
+        // 1. Passing baseline run recorded in HistoryStore.
+        let wf_path = ws.join("ci.toml");
+        std_fs::write(
+            &wf_path,
+            format!(
+                r#"
+schema_version = 1
+title = "Diag Regression"
+
+[jobs.api]
+title = "API ({secret_val})"
+secrets = ["DIAG_TOKEN"]
+steps = [{{ id = "run", title = "Check API", run = "exit 0" }}]
+"#
+            ),
+        )
+        .unwrap();
+        let mut ok_opts = ExecOptions::with_output(
+            wf_path.clone(),
+            OutputTarget::FlatDir(dir.path().join("run-1")),
+        );
+        ok_opts.history_db = Some(history_db.clone());
+        ok_opts.vault_path = Some(vault_path.clone());
+        ok_opts.vault_key = Some(vault_key.clone());
+        ok_opts.write_html = false;
+        execute(ok_opts).await.unwrap();
+
+        // 2. Failing run on the same job -> correlated as NewRegression & secret scrubbed everywhere!
+        std_fs::write(
+            &wf_path,
+            format!(
+                r#"
+schema_version = 1
+title = "Diag Regression"
+
+[jobs.api]
+title = "API ({secret_val})"
+secrets = ["DIAG_TOKEN"]
+steps = [{{ id = "run", title = "Check API", run = "exit 1" }}]
+"#
+            ),
+        )
+        .unwrap();
+        let report_dir = dir.path().join("run-2");
+        let mut fail_opts =
+            ExecOptions::with_output(wf_path, OutputTarget::FlatDir(report_dir.clone()));
+        fail_opts.history_db = Some(history_db.clone());
+        fail_opts.vault_path = Some(vault_path);
+        fail_opts.vault_key = Some(vault_key);
+        fail_opts.write_html = true;
+        fail_opts.bundle = Some(Arc::new(Bundle::embedded().unwrap()));
+        assert!(execute(fail_opts).await.is_err());
+
+        let snap = v2::decode(&std_fs::read(report_dir.join("snapshot.json")).unwrap()).unwrap();
+        assert_eq!(snap.status, Status::Failed);
+        assert_eq!(snap.diagnostics().len(), 1);
+        let hint = &snap.diagnostics()[0];
+        assert_eq!(hint.job_id, "api");
+        assert_eq!(hint.step_id.as_deref(), Some("run"));
+        assert_eq!(
+            hint.origin,
+            kat0_pipeline_protocol::model::FailureOrigin::NewRegression
+        );
+        let diag_json = serde_json::to_string(hint).unwrap();
+        assert!(
+            !diag_json.contains(secret_val),
+            "secret leaked into diagnostic hint: {diag_json}"
+        );
+        assert!(diag_json.contains("[REDACTED]"));
+
+        // Offline HTML embeds the diagnostic hint too.
+        let html = std_fs::read_to_string(report_dir.join("index.html")).unwrap();
+        assert!(html.contains("\"new_regression\""));
+        assert!(html.contains("\"execution_failed\""));
     }
 }

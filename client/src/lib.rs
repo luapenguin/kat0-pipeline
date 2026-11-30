@@ -13,7 +13,8 @@ mod graph;
 mod stream;
 
 use components::{
-    JobButton, Metrics, Tab, TabBar, button_id, duration_text, focus, status_class, status_label,
+    JobButton, Metrics, Tab, TabBar, button_id, duration_text, focus, render_diagnostics,
+    status_class, status_label,
 };
 use graph::pipeline;
 
@@ -84,6 +85,7 @@ fn Report(initial: Snapshot, live: bool) -> impl IntoView {
                 .count()
         })
     });
+    let diagnostics_count = Memo::new(move |_| snapshot.with(|run| run.diagnostics().len()));
 
     view! {
         <main id="panel-ready" class="snapshot-view" on:keydown=move |event: web_sys::KeyboardEvent| {
@@ -127,6 +129,18 @@ fn Report(initial: Snapshot, live: bool) -> impl IntoView {
                 hidden=move || active.get() != Tab::Failed>
                 <JobList topology_key snapshot selected tab=Tab::Failed/>
                 <p class="empty-jobs" hidden=move || failed.get() != 0>"No failed jobs."</p>
+                {move || {
+                    let count = diagnostics_count.get();
+                    (count > 0).then(|| {
+                        let hints = snapshot.with_untracked(|run| run.diagnostics().to_vec());
+                        view! {
+                            <div class="failed-diagnostics">
+                                <h3>"Actionable diagnostics"</h3>
+                                {render_diagnostics(hints)}
+                            </div>
+                        }
+                    })
+                }}
             </section>
             <section class="list-panel" id=Tab::Tests.panel_id() role="tabpanel" aria-labelledby=Tab::Tests.id() tabindex="0"
                 hidden=move || active.get() != Tab::Tests>
@@ -229,12 +243,14 @@ fn job_details(
                                 })
                                 .sum::<usize>()
                     });
+                    let diagnostics = run.diagnostics_for(id).count();
                     (
                         job.steps.len(),
                         job.cases.len(),
                         case_steps,
                         attachments,
                         attempts,
+                        diagnostics,
                     )
                 })
             })
@@ -242,22 +258,24 @@ fn job_details(
     });
     move || {
         let _ = structure.get();
-        let (job, job_attachments, job_attempts) = snapshot.with_untracked(|run| {
-            job_id.with_value(|id| {
-                let job = lookup_job(run.definition(), location, id).cloned()?;
-                let attachments: Vec<_> = run
-                    .attachments()
-                    .iter()
-                    .filter(|record| record.job_id == *id)
-                    .cloned()
-                    .collect();
-                let attempts = run
-                    .row(id, None)
-                    .map(|row| row.attempts.clone())
-                    .unwrap_or_default();
-                Some((job, attachments, attempts))
-            })
-        })?;
+        let (job, job_attachments, job_attempts, job_diagnostics) =
+            snapshot.with_untracked(|run| {
+                job_id.with_value(|id| {
+                    let job = lookup_job(run.definition(), location, id).cloned()?;
+                    let attachments: Vec<_> = run
+                        .attachments()
+                        .iter()
+                        .filter(|record| record.job_id == *id)
+                        .cloned()
+                        .collect();
+                    let attempts = run
+                        .row(id, None)
+                        .map(|row| row.attempts.clone())
+                        .unwrap_or_default();
+                    let diagnostics: Vec<_> = run.diagnostics_for(id).cloned().collect();
+                    Some((job, attachments, attempts, diagnostics))
+                })
+            })?;
         let has_steps = !job.steps.is_empty();
         let has_cases = !job.cases.is_empty();
         let has_entries = has_steps || has_cases;
@@ -277,6 +295,7 @@ fn job_details(
             </div>
             {render_job_origin(job.origin)}
             {render_matrix_values(job.matrix_values)}
+            {render_diagnostics(job_diagnostics)}
             {render_attempts(job_attempts)}
             {render_attachments(direct_attachments)}
             <ol class="steps" role="list" hidden=!has_steps>

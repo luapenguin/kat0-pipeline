@@ -4,10 +4,12 @@ use kat0_pipeline_protocol::model::{SkipReason, Snapshot, Status};
 use leptos::prelude::*;
 
 mod buttons;
+mod diagnostics;
 pub(crate) mod icons;
 mod tabbar;
 
 pub(crate) use buttons::{JobButton, button_id};
+pub(crate) use diagnostics::render_diagnostics;
 pub(crate) use tabbar::{Tab, TabBar, focus};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

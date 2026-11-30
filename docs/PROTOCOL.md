@@ -51,6 +51,12 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_GRAPH_EXPANDED_LINE_BYTES` | `128 KiB` | Monotonic `graph_expanded` NDJSON v3 event line |
 | `MAX_DYNAMIC_EXPANSIONS_PER_RUN` | `16` | Maximum `graph_expanded` events accepted in a single run |
 | `MAX_DYNAMIC_EXPANSION_DEPTH` | `1` | Maximum dynamic expansion depth (only static jobs may expand dynamic children) |
+| `MAX_DIAGNOSTICS_PER_RUN` | `64` | Maximum actionable `DiagnosticHint` entries attached to a snapshot or `PreflightSummary` |
+| `MAX_DIAGNOSTIC_SUMMARY_BYTES` | `512` | Maximum UTF-8 byte length for `DiagnosticHint.summary` |
+| `MAX_DIAGNOSTIC_CAUSE_BYTES` | `1,024` | Maximum UTF-8 byte length for `DiagnosticHint.probable_cause` |
+| `MAX_DIAGNOSTIC_FIX_BYTES` | `512` | Maximum UTF-8 byte length per entry in `DiagnosticHint.suggested_fixes` |
+| `MAX_DIAGNOSTIC_RERUN_BYTES` | `512` | Maximum UTF-8 byte length for `DiagnosticHint.rerun_command` |
+| `MAX_SUGGESTED_FIXES` | `5` | Maximum suggested remediation entries per `DiagnosticHint` |
 | `MAX_COLUMNS` | `64` | Stage columns per pipeline definition |
 | `MAX_JOBS` | `256` | Total jobs across all columns |
 | `MAX_CASES_PER_JOB` | `512` | Nested cases per job (static + dynamic) |
@@ -325,6 +331,7 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
   - `pending` / `skipped`: `started_ms` and `duration_ms` must be omitted (`None`).
   - `running`: `started_ms <= elapsed_ms`, `duration_ms` omitted.
   - `passed` / `failed` / `cancelled`: `started_ms + duration_ms <= elapsed_ms`.
+- Optional `snapshot.diagnostics` (and `PreflightSummary.diagnostics`) carries bounded, secret-redacted `DiagnosticHint` entries (`job_id`, optional `case_id`/`step_id`, `code`, `origin: "new_regression" | "known_flaky" | "persistent_failure" | "environment_issue"`, `summary`, `probable_cause`, `suggested_fixes[]`, optional `rerun_command`), validated against `MAX_DIAGNOSTICS_PER_RUN` and `MAX_SUGGESTED_FIXES`.
 
 ---
 

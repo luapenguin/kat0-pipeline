@@ -247,6 +247,88 @@ button { color: inherit; font: inherit; cursor: pointer; }
   color: var(--text);
   font-family: ui-monospace, monospace;
 }
+.failed-diagnostics {
+  margin-block-start: 1rem;
+  display: grid;
+  gap: .5rem;
+}
+.diagnostics { margin: 0 .875rem .75rem; }
+.failed-diagnostics .diagnostics { margin: 0; }
+.diagnostic-list { display: grid; gap: .6rem; }
+.diagnostic-card {
+  display: grid;
+  gap: .4rem;
+  padding: .65rem .8rem;
+  border: 1px solid var(--line);
+  border-inline-start: 4px solid var(--fail);
+  border-radius: .45rem;
+  background: var(--background);
+  font-size: .85rem;
+}
+.diagnostic-card[data-diagnostic-origin="known-flaky"] { border-inline-start-color: var(--cancelled); }
+.diagnostic-card[data-diagnostic-origin="environment-issue"] { border-inline-start-color: var(--running); }
+.diagnostic-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem .5rem;
+}
+.badge.diagnostic-origin.new-regression,
+.badge.diagnostic-origin.persistent-failure {
+  border-color: var(--fail);
+  color: var(--fail);
+  background: var(--surface);
+}
+.badge.diagnostic-origin.known-flaky {
+  border-color: var(--cancelled);
+  color: var(--cancelled);
+  background: var(--surface);
+}
+.badge.diagnostic-origin.environment-issue {
+  border-color: var(--running);
+  color: var(--running);
+  background: var(--surface);
+}
+.diagnostic-code {
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+  font-size: .78rem;
+}
+.diagnostic-summary { margin: 0; font-weight: 600; color: var(--text); }
+.diagnostic-cause { margin: 0; color: var(--muted); }
+.diagnostic-cause strong { color: var(--text); }
+.diagnostic-label {
+  display: block;
+  font-size: .76rem;
+  font-weight: 650;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: .02em;
+}
+.diagnostic-fixes {
+  list-style: decimal;
+  margin: .2rem 0 0 1.25rem;
+  padding: 0;
+  color: var(--text);
+}
+.diagnostic-fixes li + li { margin-block-start: .2rem; }
+.diagnostic-rerun {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .25rem .5rem;
+  padding-block-start: .2rem;
+}
+.diagnostic-rerun code {
+  padding: .15rem .4rem;
+  border: 1px solid var(--line);
+  border-radius: .3rem;
+  background: var(--surface);
+  color: var(--text);
+  font-family: ui-monospace, monospace;
+  font-size: .8rem;
+  overflow-wrap: anywhere;
+}
 .skip-reason { color: var(--muted); font-style: italic; }
 .attempts { display: flex; flex-wrap: wrap; gap: .3rem .5rem; margin: 0 .875rem .5rem; }
 .attempt-entry {

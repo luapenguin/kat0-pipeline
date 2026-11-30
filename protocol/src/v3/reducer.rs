@@ -180,6 +180,17 @@ impl RunState {
         &self.snapshot
     }
 
+    /// Validates and attaches redacted actionable [`crate::model::DiagnosticHint`] entries to the
+    /// underlying [`Snapshot`] so live SSE, `snapshot.json`, `--json`, and offline HTML share them.
+    pub fn attach_diagnostics(
+        &mut self,
+        diagnostics: Vec<crate::model::DiagnosticHint>,
+    ) -> Result<(), ProtocolError> {
+        self.snapshot
+            .set_diagnostics(diagnostics)
+            .map_err(|err| ProtocolError::new(err.to_string()))
+    }
+
     /// Consumes this state machine and returns the final [`Snapshot`].
     pub fn into_snapshot(self) -> Snapshot {
         self.snapshot
@@ -305,6 +316,7 @@ impl RunState {
             cases_flaky: summary.cases_flaky,
             failures: all_failures,
             failures_truncated,
+            diagnostics: self.snapshot.diagnostics().to_vec(),
             rerun_command,
             snapshot_path,
             report_path,

@@ -12,8 +12,9 @@ use std::{
 };
 
 use kat0_pipeline_engine::{
-    ArtifactDescriptor, CaseRunObservation, CaseRunRecord, EngineError, HistoryDiff, HistoryFilter,
-    JobRunRecord, RunDetail, RunRecord, SecretAuditRecord, compute_history_diff,
+    ArtifactDescriptor, CaseRunObservation, CaseRunRecord, DiagnosticHistoryContext, EngineError,
+    HistoryDiff, HistoryFilter, JobRunRecord, RunDetail, RunRecord, SecretAuditRecord,
+    compute_history_diff,
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_FLAKY_WINDOW, MAX_HISTORY_QUERY_LIMIT},
@@ -569,6 +570,106 @@ impl HistoryStore {
             durations.insert(job_id, avg_ms.max(1));
         }
         Ok(durations)
+    }
+
+    /// Loads bounded recent pass/fail and flaky context across the most recent `window` runs
+    /// (ordered most-recent-first) to feed [`kat0_pipeline_engine::diagnose_failures`].
+    pub fn recent_diagnostic_context(
+        &self,
+        window: usize,
+    ) -> Result<DiagnosticHistoryContext, EngineError> {
+        let conn = self.connect()?;
+        let clamped = window.clamp(1, MAX_FLAKY_WINDOW);
+        let mut ctx = DiagnosticHistoryContext::default();
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT j.run_id, j.job_id, j.status, j.flaky
+                     FROM job_runs j
+                     JOIN (
+                         SELECT run_id, started_at_ms
+                         FROM runs
+                         ORDER BY started_at_ms DESC, run_id DESC
+                         LIMIT ?1
+                     ) r ON j.run_id = r.run_id
+                     ORDER BY r.started_at_ms DESC, j.run_id DESC",
+                )
+                .map_err(|err| {
+                    EngineError::new(format!("Failed to prepare job diagnostic query: {err}"))
+                })?;
+            let rows = stmt
+                .query_map(params![usize_to_i64(clamped)], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        str_to_status(&row.get::<_, String>(2)?),
+                        row.get::<_, i64>(3)? != 0,
+                    ))
+                })
+                .map_err(|err| {
+                    EngineError::new(format!("Failed to query job diagnostics: {err}"))
+                })?;
+            for row in rows {
+                let (run_id, job_id, status, flaky) = row.map_err(|err| {
+                    EngineError::new(format!("Decode job diagnostic row failed: {err}"))
+                })?;
+                let item = ctx.jobs.entry(job_id).or_default();
+                item.recent_statuses.push(status);
+                if flaky {
+                    item.flaky_passes += 1;
+                }
+                if status == Status::Passed && item.last_passed_run_id.is_none() {
+                    item.last_passed_run_id = Some(run_id);
+                }
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.run_id, c.job_id, c.case_id, c.status, c.flaky
+                     FROM case_runs c
+                     JOIN (
+                         SELECT run_id, started_at_ms
+                         FROM runs
+                         ORDER BY started_at_ms DESC, run_id DESC
+                         LIMIT ?1
+                     ) r ON c.run_id = r.run_id
+                     ORDER BY r.started_at_ms DESC, c.run_id DESC",
+                )
+                .map_err(|err| {
+                    EngineError::new(format!("Failed to prepare case diagnostic query: {err}"))
+                })?;
+            let rows = stmt
+                .query_map(params![usize_to_i64(clamped)], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        str_to_status(&row.get::<_, String>(3)?),
+                        row.get::<_, i64>(4)? != 0,
+                    ))
+                })
+                .map_err(|err| {
+                    EngineError::new(format!("Failed to query case diagnostics: {err}"))
+                })?;
+            for row in rows {
+                let (run_id, job_id, case_id, status, flaky) = row.map_err(|err| {
+                    EngineError::new(format!("Decode case diagnostic row failed: {err}"))
+                })?;
+                let item = ctx.cases.entry((job_id, case_id)).or_default();
+                item.recent_statuses.push(status);
+                if flaky {
+                    item.flaky_passes += 1;
+                }
+                if status == Status::Passed && item.last_passed_run_id.is_none() {
+                    item.last_passed_run_id = Some(run_id);
+                }
+            }
+        }
+
+        Ok(ctx)
     }
 
     /// Extracts recent per-case (and test-job fallback) observations across the last `window`
@@ -1238,6 +1339,16 @@ mod tests {
         let report = analyze_flaky_history(&obs, 20, 0.15, None).unwrap();
         assert_eq!(report.flaky_cases.len(), 1);
         assert!(report.flaky_cases[0].flake_score > 0.5);
+
+        let diag_ctx = store.recent_diagnostic_context(20).unwrap();
+        let api_job_hist = diag_ctx.jobs.get("api").unwrap();
+        assert_eq!(api_job_hist.recent_statuses.len(), 4);
+        assert_eq!(
+            api_job_hist.classify_history(),
+            kat0_pipeline_protocol::model::FailureOrigin::KnownFlaky
+        );
+        assert_eq!(api_job_hist.last_passed_run_id.as_deref(), Some("run-3"));
+        assert!(diag_ctx.cases.contains_key(&("api".into(), "login".into())));
 
         let pruned = store.prune(Some(2), None, 50_000).unwrap();
         assert_eq!(pruned.runs_deleted, 2);
