@@ -2629,7 +2629,7 @@ title = "Pkg Check"
 [jobs.verify]
 title = "Verify ${{ matrix.pkg }}"
 stage = "Dynamic Check"
-steps = [{ id = "v", title = "Check ${{ matrix.pkg }}", command = ["sh", "-c", "printf 'ok-%s' '${{ matrix.pkg }}'"] }]
+steps = [{ id = "v", title = "Check ${{ matrix.pkg }}", run = "echo ok-${{ matrix.pkg }}" }]
 "#;
         std_fs::write(ws.join("workflows/pkg.toml"), child_toml).unwrap();
         let child_sha = kat0_pipeline_engine::sha256::hex_prefix(child_toml.as_bytes(), 32);
@@ -2644,6 +2644,11 @@ steps = [{ id = "v", title = "Check ${{ matrix.pkg }}", command = ["sh", "-c", "
         let raw_payload = r#"{"include":[{"pkg":"alpha"},{"pkg":"beta"}]}"#;
         let expected_payload_sha =
             kat0_pipeline_engine::sha256::hex_prefix(raw_payload.as_bytes(), 32);
+        #[cfg(not(windows))]
+        let emit_cmd =
+            format!(r#"printf 'matrix=%s\n' '{raw_payload}' >> "$KAT0_PIPELINE_OUTPUT""#);
+        #[cfg(windows)]
+        let emit_cmd = format!(r#"echo matrix={raw_payload}>>"%KAT0_PIPELINE_OUTPUT%""#);
         let wf_path = ws.join("kat0-pipeline.toml");
         std_fs::write(
             &wf_path,
@@ -2658,7 +2663,7 @@ title = "Plan Targets"
 stage = "Plan"
 is_test = false
 steps = [
-  {{ id = "emit", title = "Emit matrix", run = '''printf 'matrix=%s\n' '{raw_payload}' >> "$KAT0_PIPELINE_OUTPUT"''' }}
+  {{ id = "emit", title = "Emit matrix", run = {emit_cmd:?} }}
 ]
 
 [jobs.test_pkg]
@@ -2739,10 +2744,18 @@ from_output = "needs.plan.outputs.matrix"
         assert!(html.contains("\"parent_job_id\":\"plan\""));
 
         // 4. Negative: hostile generator JSON attempting command injection fails closed.
+        let hostile_payload = r#"{"include":[{"pkg":"a"}],"run":"rm -rf /"}"#;
+        #[cfg(not(windows))]
+        let hostile_emit_cmd =
+            format!(r#"printf 'matrix=%s\n' '{hostile_payload}' >> "$KAT0_PIPELINE_OUTPUT""#);
+        #[cfg(windows)]
+        let hostile_emit_cmd =
+            format!(r#"echo matrix={hostile_payload}>>"%KAT0_PIPELINE_OUTPUT%""#);
         let hostile_wf = ws.join("hostile.toml");
         std_fs::write(
             &hostile_wf,
-            r#"
+            format!(
+                r#"
 schema_version = 1
 title = "Hostile Dynamic"
 
@@ -2750,17 +2763,18 @@ title = "Hostile Dynamic"
 title = "Plan"
 stage = "Plan"
 steps = [
-  { id = "emit", title = "Emit bad JSON", run = '''printf 'matrix=%s\n' '{"include":[{"pkg":"a"}],"run":"rm -rf /"}' >> "$KAT0_PIPELINE_OUTPUT"''' }
+  {{ id = "emit", title = "Emit bad JSON", run = {hostile_emit_cmd:?} }}
 ]
 
 [jobs.test_pkg]
-title = "Test ${{ matrix.pkg }}"
+title = "Test ${{{{ matrix.pkg }}}}"
 stage = "Dynamic"
 needs = ["plan"]
-steps = [{ id = "r", title = "Run", run = "echo ${{ matrix.pkg }}" }]
+steps = [{{ id = "r", title = "Run", run = "echo ${{{{ matrix.pkg }}}}" }}]
 [jobs.test_pkg.matrix]
 from_output = "needs.plan.outputs.matrix"
-"#,
+"#
+            ),
         )
         .unwrap();
         let mut bad_opts = ExecOptions::with_output(
