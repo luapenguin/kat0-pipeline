@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     limits::{
         MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_PATH_BYTES, MAX_ATTACHMENTS_PER_ITEM,
-        MAX_DESCRIPTION_BYTES, MAX_ID_BYTES, MAX_RETRIES_PER_ITEM, MAX_SNAPSHOT_BYTES,
-        MAX_TITLE_BYTES, MAX_TOTAL_ATTACHMENTS,
+        MAX_DESCRIPTION_BYTES, MAX_DIAGNOSTICS_PER_RUN, MAX_ID_BYTES, MAX_RETRIES_PER_ITEM,
+        MAX_SNAPSHOT_BYTES, MAX_TITLE_BYTES, MAX_TOTAL_ATTACHMENTS,
     },
     model::{Attachment, DefinitionError, Row, RunSummary, Snapshot, Status, Step},
 };
@@ -205,6 +205,25 @@ pub fn validate_snapshot(snapshot: &Snapshot) -> Result<(), WireError> {
         }
     }
     validate_attachments(snapshot)?;
+    validate_diagnostics(snapshot)?;
+    Ok(())
+}
+
+fn validate_diagnostics(snapshot: &Snapshot) -> Result<(), WireError> {
+    if snapshot.diagnostics().len() > MAX_DIAGNOSTICS_PER_RUN {
+        return Err(WireError::new(format!(
+            "Snapshot exceeds maximum of {MAX_DIAGNOSTICS_PER_RUN} diagnostics"
+        )));
+    }
+    for hint in snapshot.diagnostics() {
+        hint.validate()?;
+        if !snapshot.jobs().contains_key(&hint.job_id) {
+            return Err(WireError::new(format!(
+                "Diagnostic references unknown job {:?}",
+                hint.job_id
+            )));
+        }
+    }
     Ok(())
 }
 

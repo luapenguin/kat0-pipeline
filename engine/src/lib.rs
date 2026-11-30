@@ -48,6 +48,7 @@ pub mod artifact;
 pub mod ci_export;
 pub mod cron;
 pub mod dag;
+pub mod diagnostics;
 pub mod distributed;
 pub mod error;
 pub mod expr;
@@ -88,6 +89,10 @@ pub use cron::{
 pub use dag::{
     DagJobSpec, DagPlan, DagScheduler, DynamicExpansionOutcome, JobOutcome, ScheduleAction,
     SchedulerOptions,
+};
+pub use diagnostics::{
+    DiagnosticContext, DiagnosticHistoryContext, DiagnosticHistoryItem, StepFailureMetadata,
+    diagnose_failures, redact_diagnostic_hint, redact_diagnostics,
 };
 pub use distributed::{
     AgentHeartbeatRequest, AgentHeartbeatResponse, AgentInfo, AgentRegisterRequest,

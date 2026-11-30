@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     limits::{
-        MAX_CASES_PER_JOB, MAX_COLUMNS, MAX_ID_BYTES, MAX_JOBS, MAX_MATRIX_AXES,
-        MAX_MATRIX_KEY_BYTES, MAX_MATRIX_VALUE_BYTES, MAX_PREFLIGHT_SUMMARY_FAILURES,
-        MAX_STEPS_PER_CONTAINER, MAX_TOTAL_CASES, MAX_TOTAL_STEPS,
+        MAX_CASES_PER_JOB, MAX_COLUMNS, MAX_DIAGNOSTIC_CAUSE_BYTES, MAX_DIAGNOSTIC_FIX_BYTES,
+        MAX_DIAGNOSTIC_RERUN_BYTES, MAX_DIAGNOSTIC_SUMMARY_BYTES, MAX_DIAGNOSTICS_PER_RUN,
+        MAX_ID_BYTES, MAX_JOBS, MAX_MATRIX_AXES, MAX_MATRIX_KEY_BYTES, MAX_MATRIX_VALUE_BYTES,
+        MAX_PREFLIGHT_SUMMARY_FAILURES, MAX_STEPS_PER_CONTAINER, MAX_SUGGESTED_FIXES,
+        MAX_TOTAL_CASES, MAX_TOTAL_STEPS,
     },
     v2::{WireError, validate_snapshot},
 };
@@ -687,6 +689,130 @@ pub struct AttachmentRecord {
     pub attachment: Attachment,
 }
 
+/// Historical and root-cause provenance classification for a failure diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FailureOrigin {
+    /// Previously passing item that started failing in the current run.
+    NewRegression,
+    /// Item exhibiting intermittent pass/fail oscillations across recent runs or retries.
+    KnownFlaky,
+    /// Item failing consistently across consecutive recent runs (or deterministic failure).
+    PersistentFailure,
+    /// Failure attributed to host/CI environment, timeout, port collision, missing tool, digest, or sandbox.
+    EnvironmentIssue,
+}
+
+impl FailureOrigin {
+    /// Short human-readable label for terminal and UI badges.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NewRegression => "New regression",
+            Self::KnownFlaky => "Known flaky",
+            Self::PersistentFailure => "Persistent failure",
+            Self::EnvironmentIssue => "Environment issue",
+        }
+    }
+}
+
+/// Actionable, redacted diagnostic hint explaining a failure, its probable root cause, and fixes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticHint {
+    /// Failing job identifier this diagnostic belongs to.
+    pub job_id: String,
+    /// Optional failing nested case identifier within `job_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    /// Optional failing step identifier within `job_id` (or `case_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// Stable machine-readable diagnostic rule code (ASCII `[A-Za-z0-9_-]`, `1..=MAX_ID_BYTES`).
+    pub code: String,
+    /// Root-cause / historical classification of the failure.
+    pub origin: FailureOrigin,
+    /// Concise one-line summary of what failed (`1..=MAX_DIAGNOSTIC_SUMMARY_BYTES`).
+    pub summary: String,
+    /// Probable root-cause explanation (`1..=MAX_DIAGNOSTIC_CAUSE_BYTES`).
+    pub probable_cause: String,
+    /// Bounded ordered list of concrete remediation steps (`<= MAX_SUGGESTED_FIXES`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_fixes: Vec<String>,
+    /// Optional exact command to re-run the failing scope (`1..=MAX_DIAGNOSTIC_RERUN_BYTES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_command: Option<String>,
+}
+
+impl DiagnosticHint {
+    /// Validates identifiers, UTF-8 byte ceilings, control characters, and fix list bounds.
+    pub fn validate(&self) -> Result<(), WireError> {
+        if !valid_id(&self.job_id) {
+            return Err(WireError::new(format!(
+                "Invalid diagnostic job_id {:?}",
+                self.job_id
+            )));
+        }
+        if let Some(case_id) = &self.case_id
+            && !valid_id(case_id)
+        {
+            return Err(WireError::new(format!(
+                "Invalid diagnostic case_id {case_id:?}"
+            )));
+        }
+        if let Some(step_id) = &self.step_id
+            && !valid_id(step_id)
+        {
+            return Err(WireError::new(format!(
+                "Invalid diagnostic step_id {step_id:?}"
+            )));
+        }
+        if !valid_id(&self.code) {
+            return Err(WireError::new(format!(
+                "Invalid diagnostic code {:?}",
+                self.code
+            )));
+        }
+        validate_diagnostic_text("summary", &self.summary, MAX_DIAGNOSTIC_SUMMARY_BYTES)?;
+        validate_diagnostic_text(
+            "probable_cause",
+            &self.probable_cause,
+            MAX_DIAGNOSTIC_CAUSE_BYTES,
+        )?;
+        if self.suggested_fixes.len() > MAX_SUGGESTED_FIXES {
+            return Err(WireError::new(format!(
+                "Diagnostic exceeds maximum of {MAX_SUGGESTED_FIXES} suggested fixes"
+            )));
+        }
+        for fix in &self.suggested_fixes {
+            validate_diagnostic_text("suggested_fix", fix, MAX_DIAGNOSTIC_FIX_BYTES)?;
+        }
+        if let Some(cmd) = &self.rerun_command {
+            validate_diagnostic_text("rerun_command", cmd, MAX_DIAGNOSTIC_RERUN_BYTES)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_diagnostic_text(field: &str, text: &str, max_bytes: usize) -> Result<(), WireError> {
+    if text.trim().is_empty() {
+        return Err(WireError::new(format!(
+            "Diagnostic {field} must not be empty"
+        )));
+    }
+    if text.len() > max_bytes {
+        return Err(WireError::new(format!(
+            "Diagnostic {field} exceeds maximum of {max_bytes} bytes"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(WireError::new(format!(
+            "Diagnostic {field} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
 /// Complete point-in-time state of a pipeline execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -699,6 +825,8 @@ pub struct Snapshot {
     jobs: BTreeMap<String, JobState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<AttachmentRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<DiagnosticHint>,
 }
 
 impl Snapshot {
@@ -747,6 +875,7 @@ impl Snapshot {
             elapsed_ms: 0,
             jobs,
             attachments: Vec::new(),
+            diagnostics: Vec::new(),
         })
     }
 
@@ -774,6 +903,7 @@ impl Snapshot {
             elapsed_ms,
             jobs,
             attachments,
+            diagnostics: Vec::new(),
         };
         validate_snapshot(&snapshot)?;
         Ok(snapshot)
@@ -821,6 +951,41 @@ impl Snapshot {
 
     pub(crate) fn attachments_mut(&mut self) -> &mut Vec<AttachmentRecord> {
         &mut self.attachments
+    }
+
+    /// Returns all actionable failure diagnostics attached to this snapshot.
+    pub fn diagnostics(&self) -> &[DiagnosticHint] {
+        &self.diagnostics
+    }
+
+    /// Iterates over actionable diagnostics associated with `job_id`.
+    pub fn diagnostics_for<'a>(
+        &'a self,
+        job_id: &'a str,
+    ) -> impl Iterator<Item = &'a DiagnosticHint> {
+        self.diagnostics
+            .iter()
+            .filter(move |hint| hint.job_id == job_id)
+    }
+
+    /// Validates and replaces the diagnostic hints attached to this snapshot.
+    pub fn set_diagnostics(&mut self, diagnostics: Vec<DiagnosticHint>) -> Result<(), WireError> {
+        if diagnostics.len() > MAX_DIAGNOSTICS_PER_RUN {
+            return Err(WireError::new(format!(
+                "Snapshot exceeds maximum of {MAX_DIAGNOSTICS_PER_RUN} diagnostics"
+            )));
+        }
+        for hint in &diagnostics {
+            hint.validate()?;
+            if !self.jobs.contains_key(&hint.job_id) {
+                return Err(WireError::new(format!(
+                    "Diagnostic references unknown job {:?}",
+                    hint.job_id
+                )));
+            }
+        }
+        self.diagnostics = diagnostics;
+        Ok(())
     }
 
     /// Looks up a job row (`step = None`) or a direct step row (`step = Some(step_id)`).
@@ -1049,6 +1214,9 @@ pub struct PreflightSummary {
     /// Count of additional failures omitted due to [`MAX_PREFLIGHT_SUMMARY_FAILURES`].
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub failures_truncated: usize,
+    /// Bounded actionable diagnostics derived for failed items (`<= MAX_DIAGNOSTICS_PER_RUN`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<DiagnosticHint>,
     /// Exact command to re-run only failed/cancelled jobs when the run did not pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_command: Option<String>,
@@ -1099,6 +1267,14 @@ impl PreflightSummary {
                     "Invalid failing step_id {step_id:?} in preflight summary"
                 )));
             }
+        }
+        if self.diagnostics.len() > MAX_DIAGNOSTICS_PER_RUN {
+            return Err(WireError::new(format!(
+                "Preflight summary exceeds maximum of {MAX_DIAGNOSTICS_PER_RUN} diagnostics"
+            )));
+        }
+        for hint in &self.diagnostics {
+            hint.validate()?;
         }
         Ok(())
     }
@@ -1632,6 +1808,20 @@ mod tests {
                 duration_ms: Some(120),
             }],
             failures_truncated: 0,
+            diagnostics: vec![DiagnosticHint {
+                job_id: "unit-tests".into(),
+                case_id: None,
+                step_id: Some("check".into()),
+                code: "assertion_failed".into(),
+                origin: FailureOrigin::NewRegression,
+                summary: "Step 'Check' failed an assertion".into(),
+                probable_cause: "Previously passing test failed after recent code changes.".into(),
+                suggested_fixes: vec!["Inspect the assertion diff and re-run locally.".into()],
+                rerun_command: Some(
+                    "kat0-pipeline exec --history-db .kat0/history.db --rerun-failed latest kat0-pipeline.toml"
+                        .into(),
+                ),
+            }],
             rerun_command: Some(
                 "kat0-pipeline exec --history-db .kat0/history.db --rerun-failed latest kat0-pipeline.toml"
                     .into(),
@@ -1671,5 +1861,68 @@ mod tests {
             })
             .collect();
         assert!(too_many.validate().is_err());
+    }
+
+    #[test]
+    fn validates_diagnostic_hints_and_snapshot_bounds() {
+        let def = Definition {
+            title: "Diag Test".into(),
+            description: "Bounds".into(),
+            columns: vec![Column {
+                title: "Verify".into(),
+                jobs: vec![Job {
+                    id: "unit".into(),
+                    title: "Unit".into(),
+                    is_test: true,
+                    dependencies: vec![],
+                    steps: vec![Step {
+                        id: "run".into(),
+                        title: "Run".into(),
+                    }],
+                    cases: vec![],
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
+                    origin: JobOrigin::Static,
+                }],
+            }],
+        };
+        let mut snap = Snapshot::new(def).unwrap();
+        let valid_hint = DiagnosticHint {
+            job_id: "unit".into(),
+            case_id: None,
+            step_id: Some("run".into()),
+            code: "step_timeout".into(),
+            origin: FailureOrigin::EnvironmentIssue,
+            summary: "Step 'Run' timed out".into(),
+            probable_cause: "Step exceeded configured timeout.".into(),
+            suggested_fixes: vec!["Increase timeout_ms or inspect deadlock.".into()],
+            rerun_command: Some("kat0-pipeline exec kat0-pipeline.toml".into()),
+        };
+        snap.set_diagnostics(vec![valid_hint.clone()]).unwrap();
+        assert_eq!(snap.diagnostics().len(), 1);
+        assert_eq!(snap.diagnostics_for("unit").count(), 1);
+
+        // Unknown job rejected.
+        let mut unknown_job = valid_hint.clone();
+        unknown_job.job_id = "missing".into();
+        assert!(snap.set_diagnostics(vec![unknown_job]).is_err());
+
+        // Exceeding MAX_SUGGESTED_FIXES rejected.
+        let mut too_many_fixes = valid_hint.clone();
+        too_many_fixes.suggested_fixes = (0..=MAX_SUGGESTED_FIXES)
+            .map(|i| format!("Fix {i}"))
+            .collect();
+        assert!(too_many_fixes.validate().is_err());
+
+        // Control chars rejected.
+        let mut bad_ctrl = valid_hint.clone();
+        bad_ctrl.summary = "bad\nline".into();
+        assert!(bad_ctrl.validate().is_err());
+
+        // Exceeding MAX_DIAGNOSTICS_PER_RUN rejected.
+        let overflow: Vec<_> = (0..=MAX_DIAGNOSTICS_PER_RUN)
+            .map(|_| valid_hint.clone())
+            .collect();
+        assert!(snap.set_diagnostics(overflow).is_err());
     }
 }

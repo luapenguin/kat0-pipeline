@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use kat0_pipeline_engine::{ShardSpec, compute_rerun_plan};
+use kat0_pipeline_engine::{
+    DiagnosticContext, SecretRedactor, ShardSpec, compute_rerun_plan, diagnose_failures,
+    redact_diagnostics,
+};
 use kat0_pipeline_protocol::{
     model::{FailureKind as ProtocolFailureKind, Snapshot, Status},
     v2,
@@ -257,14 +260,27 @@ pub async fn execute(options: RunOptions) -> RunResult {
 
     let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     if !state.is_finished() {
-        let terminal_snapshot = if interrupted {
-            Arc::new(state.finalize_cancelled(elapsed_ms).clone())
+        if interrupted {
+            let _ = state.finalize_cancelled(elapsed_ms);
         } else {
-            Arc::new(state.finalize_aborted(elapsed_ms).clone())
-        };
-        if let Some(browser) = &browser {
-            browser.publish(terminal_snapshot);
+            let _ = state.finalize_aborted(elapsed_ms);
         }
+    }
+    if state.snapshot().status != Status::Passed && state.snapshot().diagnostics().is_empty() {
+        let history = history_store
+            .as_ref()
+            .and_then(|store| store.recent_diagnostic_context(20).ok())
+            .unwrap_or_default();
+        let diag_ctx = DiagnosticContext {
+            history,
+            ..DiagnosticContext::default()
+        };
+        let raw_hints = diagnose_failures(state.snapshot(), state.failures(), &diag_ctx);
+        let redacted_hints = redact_diagnostics(&raw_hints, &SecretRedactor::new());
+        let _ = state.attach_diagnostics(redacted_hints);
+    }
+    if let Some(browser) = &browser {
+        browser.publish(Arc::new(state.snapshot().clone()));
     }
 
     let mut failures = collect_failures(&state, child_status, interrupted);

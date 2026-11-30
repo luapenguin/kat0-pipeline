@@ -96,6 +96,21 @@ fn finish(document: &mut Value, elapsed_ms: u64) -> TestResult {
     *snapshot
         .pointer_mut("/jobs/browse-orgs/steps/check-history/status")
         .ok_or("Missing status for Check back navigation")? = json!("skipped");
+    snapshot["diagnostics"] = json!([
+        {
+            "job_id": "browse-orgs",
+            "step_id": "check-pagination",
+            "code": "assertion_failed",
+            "origin": "new_regression",
+            "summary": "Org pages › Verify pagination failed a test assertion",
+            "probable_cause": "Test expectation was not satisfied. Previously passed in run `run-41`.",
+            "suggested_fixes": [
+                "Inspect the recent commit diff affecting pagination controls.",
+                "Re-run only the failing scope locally."
+            ],
+            "rerun_command": "kat0-pipeline exec --history-db .kat0/history.db --rerun-failed latest kat0-pipeline.toml"
+        }
+    ]);
     Ok(())
 }
 
@@ -142,6 +157,14 @@ async fn check_updates(page: &Page, path: &Path, document: &mut Value) -> TestRe
     let names = page.locator("#panel-failed .job-name:visible");
     expect(names.clone()).to_have_count(1).await?;
     expect(names).to_have_text("Org pages").await?;
+    let failed_card = page.locator("#panel-failed .diagnostic-card:visible");
+    expect(failed_card.clone()).to_have_count(1).await?;
+    expect(failed_card.clone())
+        .to_have_attribute("data-diagnostic-code", "assertion_failed")
+        .await?;
+    expect(failed_card)
+        .to_have_attribute("data-diagnostic-origin", "new-regression")
+        .await?;
     Ok(())
 }
 
@@ -190,6 +213,23 @@ async fn check_topology(page: &Page) -> playwright_rs::Result<()> {
 async fn check_terminal_detail(page: &Page) -> playwright_rs::Result<()> {
     expect(page.locator("#timeline .detail-title:visible"))
         .to_have_text("Org pages")
+        .await?;
+    let card = page.locator("#timeline .diagnostic-card:visible");
+    expect(card.clone()).to_have_count(1).await?;
+    expect(card.clone())
+        .to_have_attribute("data-diagnostic-code", "assertion_failed")
+        .await?;
+    expect(card.clone())
+        .to_have_attribute("data-diagnostic-origin", "new-regression")
+        .await?;
+    expect(card.locator(".badge.diagnostic-origin"))
+        .to_have_text("New regression")
+        .await?;
+    expect(card.locator(".diagnostic-fixes li"))
+        .to_have_count(2)
+        .await?;
+    expect(card.locator(".diagnostic-rerun code"))
+        .to_contain_text("--rerun-failed latest")
         .await?;
     check_metrics(page.locator(BROWSE_DETAIL), "Failed", "10.0 s").await?;
     check_metrics(page.locator(PAGINATION), "Failed", "8.2 s").await?;
