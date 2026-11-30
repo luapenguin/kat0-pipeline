@@ -249,6 +249,7 @@ mod tests {
                     cases: vec![],
                     matrix_group: None,
                     matrix_values: Default::default(),
+                    origin: kat0_pipeline_protocol::model::JobOrigin::Static,
                 }],
             }],
         })

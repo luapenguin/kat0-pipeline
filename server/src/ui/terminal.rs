@@ -218,6 +218,41 @@ impl<W: Write> TerminalPresenter<W> {
                     }
                 }
             }
+            Event::GraphExpanded {
+                parent_job_id,
+                payload_sha256,
+                added_columns,
+                added_jobs,
+            } => {
+                let mut added_count = 0usize;
+                for column in added_columns {
+                    for job in &column.jobs {
+                        self.job_stages.insert(job.id.clone(), column.title.clone());
+                        added_count += 1;
+                    }
+                }
+                let last_col_title = snapshot
+                    .definition()
+                    .columns
+                    .last()
+                    .map(|col| col.title.clone())
+                    .unwrap_or_default();
+                for job in added_jobs {
+                    self.job_stages
+                        .insert(job.id.clone(), last_col_title.clone());
+                    added_count += 1;
+                }
+                let tests = snapshot.definition().test_case_count();
+                self.number_width = self.number_width.max(tests.max(1).to_string().len().max(2));
+                self.clear_active_if_needed();
+                let short_sha = payload_sha256.get(..12).unwrap_or(payload_sha256.as_str());
+                let job_word = if added_count == 1 { "job" } else { "jobs" };
+                let _ = writeln!(
+                    self.writer,
+                    "  ↳ expanded {added_count} dynamic {job_word} from {parent_job_id} (sha256:{short_sha})"
+                );
+                let _ = self.writer.flush();
+            }
             _ => {}
         }
     }

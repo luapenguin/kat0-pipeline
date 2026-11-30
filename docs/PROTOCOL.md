@@ -46,8 +46,11 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_DESCRIPTION_BYTES` | `512` bytes | Pipeline description (no control characters) |
 | `MAX_V1_BYTES` | `64 KiB` | v1 finished smoke JSON document |
 | `MAX_SNAPSHOT_BYTES` | `512 KiB` | Complete v2 snapshot JSON document |
-| `MAX_EVENT_LINE_BYTES` | `16 KiB` | Any NDJSON v3 event line except `run_started` |
+| `MAX_EVENT_LINE_BYTES` | `16 KiB` | Any NDJSON v3 event line except `run_started` and `graph_expanded` |
 | `MAX_RUN_STARTED_LINE_BYTES` | `128 KiB` | Initial `run_started` NDJSON v3 event line |
+| `MAX_GRAPH_EXPANDED_LINE_BYTES` | `128 KiB` | Monotonic `graph_expanded` NDJSON v3 event line |
+| `MAX_DYNAMIC_EXPANSIONS_PER_RUN` | `16` | Maximum `graph_expanded` events accepted in a single run |
+| `MAX_DYNAMIC_EXPANSION_DEPTH` | `1` | Maximum dynamic expansion depth (only static jobs may expand dynamic children) |
 | `MAX_COLUMNS` | `64` | Stage columns per pipeline definition |
 | `MAX_JOBS` | `256` | Total jobs across all columns |
 | `MAX_CASES_PER_JOB` | `512` | Nested cases per job (static + dynamic) |
@@ -91,6 +94,7 @@ Definition
 - Every `Job.id` is unique across the entire `Definition`.
 - Every `Job.dependencies` entry must reference a `Job.id` declared in a **strictly earlier** column (guaranteeing acyclicity).
 - Optional `Job.matrix_group` and `Job.matrix_values` tag jobs expanded from a matrix template so UI panels can group them collapsibly and display axis badges while remaining 100% backward compatible when omitted.
+- Optional `Job.origin` (`JobOrigin`) records static vs. governed dynamic provenance (`{"kind":"static"}` omitted by default when static, or `{"kind":"dynamic","parent_job_id":"<static-job-id>","payload_sha256":"<64-hex>"}`). Dynamic jobs must reference a static parent in a strictly earlier column (`MAX_DYNAMIC_EXPANSION_DEPTH = 1`), preserving full backward compatibility for static definitions.
 - Structured `SkipReason` values accepted on `skipped` transitions: `condition_false`, `dependency_failed`, `fail_fast`, `filtered`, and `shard_excluded`.
 - `is_test: true` includes the job in the **Jobs**, **Failed Jobs**, and **Tests** tabs.
 - Unknown JSON fields are rejected (`deny_unknown_fields`).
@@ -230,7 +234,44 @@ Advances the live elapsed clock without modifying task statuses (useful during l
 - `mime_type` must be in the allowlist (`image/png`, `image/webp`, `image/jpeg`, `text/plain`, `application/json`).
 - `path` must be a safe relative POSIX path with no leading `/`, `..`, `\`, or URL scheme.
 
-### 4.7 `run_finished` (must be last)
+### 4.7 `graph_expanded` (governed append-only dynamic expansion)
+
+```json
+{
+  "type": "graph_expanded",
+  "parent_job_id": "plan",
+  "payload_sha256": "81c44ff45c52b2a47f8697f9768e324bf571bc1f7378440e741f62f26269c0a1",
+  "added_columns": [
+    {
+      "title": "Dynamic Test",
+      "jobs": [
+        {
+          "id": "test_pkg__alpha",
+          "title": "Test alpha",
+          "is_test": true,
+          "dependencies": ["plan"],
+          "steps": [{ "id": "run", "title": "Cargo test alpha" }],
+          "matrix_group": "test_pkg",
+          "matrix_values": { "pkg": "alpha" },
+          "origin": {
+            "kind": "dynamic",
+            "parent_job_id": "plan",
+            "payload_sha256": "81c44ff45c52b2a47f8697f9768e324bf571bc1f7378440e741f62f26269c0a1"
+          }
+        }
+      ]
+    }
+  ],
+  "added_jobs": []
+}
+```
+
+- Monotonic append-only: existing columns and jobs are never modified or removed (`Definition::is_monotonic_extension`).
+- Bounded by `MAX_DYNAMIC_EXPANSIONS_PER_RUN` (`16`), `MAX_DYNAMIC_EXPANSION_DEPTH` (`1`), `MAX_GRAPH_EXPANDED_LINE_BYTES` (`128 KiB`), `MAX_COLUMNS`, `MAX_JOBS`, `MAX_TOTAL_CASES`, and `MAX_TOTAL_STEPS`.
+- `parent_job_id` must identify an existing static job; every appended job must declare matching `JobOrigin::Dynamic { parent_job_id, payload_sha256 }` and depend strictly on earlier columns (acyclicity preserved).
+- All appended jobs start in `pending` state. Invalid expansions are rejected transactionally without mutating `RunState`.
+
+### 4.8 `run_finished` (must be last)
 
 ```json
 {"type":"run_finished","status":"passed","elapsed_ms":450}

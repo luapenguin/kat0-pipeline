@@ -307,9 +307,11 @@ fn resolve_recursive(
                 "Job {caller_job_id:?} cannot specify both `uses` and inline `steps`"
             )));
         }
-        if job.matrix.is_some() {
+        if let Some(matrix) = &job.matrix
+            && (!matrix.is_dynamic() || !matrix.axes.is_empty() || !matrix.include.is_empty())
+        {
             return Err(EngineError::new(format!(
-                "Job {caller_job_id:?} cannot combine `uses` with `matrix` directly; declare matrix inside the reusable workflow"
+                "Job {caller_job_id:?} cannot combine `uses` with static `matrix`; use `matrix.from_output` or declare matrix inside the reusable workflow"
             )));
         }
         if job.secrets.len() > MAX_WORKFLOW_SECRETS {
@@ -462,6 +464,23 @@ fn resolve_recursive(
                     .sandbox
                     .clone()
                     .or_else(|| callee_resolved.sandbox.clone());
+            }
+
+            // Propagate dynamic `matrix.from_output` from caller `uses` job onto root callee jobs
+            // (enforcing depth = 1: callee cannot already declare its own matrix).
+            if let Some(caller_matrix) = &job.matrix {
+                if materialized.matrix.is_some() {
+                    return Err(EngineError::new(format!(
+                        "Dynamic child workflow job {mapped_id:?} cannot nest a second `matrix` (maximum expansion depth is 1)"
+                    )));
+                }
+                if callee_job.needs.is_empty() {
+                    materialized.matrix = Some(caller_matrix.clone());
+                } else {
+                    return Err(EngineError::new(format!(
+                        "Dynamic child workflow job {caller_job_id:?} with `matrix.from_output` supports single-stage root callee jobs only (found internal `needs` on {mapped_id:?})"
+                    )));
+                }
             }
 
             expanded_jobs.insert(mapped_id, materialized);
@@ -750,6 +769,10 @@ fn interpolate_job_inputs(
                     .collect()
             })
             .collect(),
+        from_output: m
+            .from_output
+            .as_ref()
+            .map(|raw| interpolate_inputs(raw, inputs)),
         max_parallel: m.max_parallel,
         fail_fast: m.fail_fast,
     });
@@ -977,5 +1000,103 @@ uses = "./a.toml"
         }
         let deep_root = WorkflowDoc::parse_toml(&deep_src.load("l0.toml").unwrap()).unwrap();
         assert!(resolve_workflow(&deep_root, "l0.toml", &deep_src, None).is_err());
+    }
+
+    #[test]
+    fn resolves_dynamic_reusable_child_workflow_with_sha256_lockfile_and_enforces_depth_1() {
+        let root_toml = r#"
+schema_version = 1
+title = "Dynamic Reusable Root"
+
+[jobs.plan]
+title = "Plan"
+stage = "Plan"
+steps = [{ id = "p", title = "Plan", run = "echo plan" }]
+
+[jobs.child_dyn]
+title = "Child ${{ matrix.pkg }}"
+stage = "Dynamic"
+needs = ["plan"]
+uses = "./workflows/pkg_check.toml"
+[jobs.child_dyn.matrix]
+from_output = "needs.plan.outputs.pkgs"
+[jobs.child_dyn.with]
+mode = "strict"
+"#;
+
+        let child_toml = r#"
+schema_version = 1
+title = "Package Check"
+
+[inputs.mode]
+type = "string"
+required = true
+
+[jobs.lint]
+title = "Lint ${{ matrix.pkg }} (${{ inputs.mode }})"
+stage = "Check"
+steps = [{ id = "l", title = "Lint", run = "echo lint-${{ matrix.pkg }}-${{ inputs.mode }}" }]
+"#;
+
+        let mut source = MemoryWorkflowSource::default();
+        source.insert("workflows/pkg_check.toml", child_toml);
+        let digest = sha256::hex_prefix(child_toml.as_bytes(), 32);
+        let mut lockfile = WorkflowLockfile::new();
+        lockfile.workflows.insert(
+            "workflows/pkg_check.toml".into(),
+            WorkflowLockEntry { sha256: digest },
+        );
+
+        let root = WorkflowDoc::parse_toml(root_toml).unwrap();
+        let resolved =
+            resolve_workflow(&root, "kat0-pipeline.toml", &source, Some(&lockfile)).unwrap();
+        let compiled = resolved.compile().unwrap();
+        assert_eq!(compiled.jobs.len(), 1);
+        let tpl = compiled.dynamic_templates.get("child_dyn__lint").unwrap();
+        assert_eq!(tpl.source_job_id, "plan");
+        assert_eq!(tpl.output_key, "pkgs");
+
+        let batch = tpl
+            .expand_payload(r#"[{"pkg":"core"},{"pkg":"cli"}]"#)
+            .unwrap();
+        assert_eq!(batch.compiled_jobs.len(), 2);
+        assert!(batch.compiled_jobs.values().any(
+            |j| j.steps[0].command == crate::StepCommand::Shell("echo lint-core-strict".into())
+        ));
+
+        // Tampered child workflow SHA-256 in lockfile must fail closed.
+        let mut bad_lock = lockfile.clone();
+        bad_lock
+            .workflows
+            .get_mut("workflows/pkg_check.toml")
+            .unwrap()
+            .sha256 = "f".repeat(64);
+        assert!(resolve_workflow(&root, "kat0-pipeline.toml", &source, Some(&bad_lock)).is_err());
+
+        // Nested matrix inside dynamic child workflow must be rejected (depth > 1).
+        let nested_matrix_child = r#"
+schema_version = 1
+title = "Nested Matrix"
+[inputs.mode]
+type = "string"
+required = true
+[jobs.lint]
+title = "Lint"
+[jobs.lint.matrix]
+os = ["linux"]
+steps = [{ id = "l", title = "L", run = "echo x" }]
+"#;
+        let mut bad_source = MemoryWorkflowSource::default();
+        bad_source.insert("workflows/pkg_check.toml", nested_matrix_child);
+        let mut nested_lock = WorkflowLockfile::new();
+        nested_lock.workflows.insert(
+            "workflows/pkg_check.toml".into(),
+            WorkflowLockEntry {
+                sha256: sha256::hex_prefix(nested_matrix_child.as_bytes(), 32),
+            },
+        );
+        assert!(
+            resolve_workflow(&root, "kat0-pipeline.toml", &bad_source, Some(&nested_lock)).is_err()
+        );
     }
 }

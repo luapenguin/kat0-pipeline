@@ -119,12 +119,19 @@ pub(crate) fn pipeline(
                                 let &node_index = node_ids.get(candidate.id.as_str())?;
                                 let node = *nodes.get(node_index)?;
                                 job_to_group.insert(node_index, group.to_owned());
-                                Some((candidate.id.clone(), candidate.title.clone(), node))
+                                Some((
+                                    candidate.id.clone(),
+                                    candidate.title.clone(),
+                                    candidate.origin.clone(),
+                                    node,
+                                ))
                             })
                             .collect();
                         let header_node = *group_headers.entry(group.to_owned()).or_default();
+                        let group_is_dynamic =
+                            members.iter().any(|(_, _, origin, _)| origin.is_dynamic());
                         let member_ids: Vec<String> =
-                            members.iter().map(|(id, _, _)| id.clone()).collect();
+                            members.iter().map(|(id, _, _, _)| id.clone()).collect();
                         let member_ids_store = StoredValue::new(member_ids);
                         let member_count = members.len();
                         let group_key = StoredValue::new(group.to_owned());
@@ -181,7 +188,12 @@ pub(crate) fn pipeline(
                                         }>
                                         <StatusIcon status=group_status/>
                                         <span class="matrix-group-text">
-                                            <span class="matrix-group-name">{group_label}</span>
+                                            <span class="matrix-group-name">
+                                                {group_label}
+                                                {group_is_dynamic.then(|| view! {
+                                                    " "<span class="badge dynamic">"Dynamic"</span>
+                                                })}
+                                            </span>
                                             <span class="matrix-group-summary">{move || group_summary.get()}</span>
                                         </span>
                                         <span class="job-expander" aria-hidden="true">
@@ -189,11 +201,11 @@ pub(crate) fn pipeline(
                                         </span>
                                     </button>
                                     <ul class="job-list matrix-group-jobs" id=list_id role="list" hidden=is_collapsed>
-                                        {members.into_iter().map(|(id, title, node)| {
+                                        {members.into_iter().map(|(id, title, origin, node)| {
                                             let job_id = StoredValue::new(id);
                                             view! {
                                                 <li>
-                                                    <JobButton snapshot selected tab=Tab::Pipeline job_id title node/>
+                                                    <JobButton snapshot selected tab=Tab::Pipeline job_id title origin node/>
                                                 </li>
                                             }
                                         }).collect_view()}
@@ -209,7 +221,7 @@ pub(crate) fn pipeline(
                     Some(
                         view! {
                             <li>
-                                <JobButton snapshot selected tab=Tab::Pipeline job_id title=job.title.clone() node/>
+                                <JobButton snapshot selected tab=Tab::Pipeline job_id title=job.title.clone() origin=job.origin.clone() node/>
                             </li>
                         }
                         .into_any(),

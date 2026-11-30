@@ -17,12 +17,12 @@ use kat0_pipeline_engine::{
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_FLAKY_WINDOW, MAX_HISTORY_QUERY_LIMIT},
-    model::{FailureKind, RunSummary, SkipReason, Snapshot, Status},
+    model::{FailureKind, JobOrigin, RunSummary, SkipReason, Snapshot, Status},
 };
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 /// Current SQLite schema migration version for `history.db`.
-pub const HISTORY_SCHEMA_VERSION: u32 = 2;
+pub const HISTORY_SCHEMA_VERSION: u32 = 3;
 
 /// Metadata supplied when recording a finished pipeline run in [`HistoryStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,11 +174,23 @@ impl HistoryStore {
                 };
                 let row = &job_state.row;
                 let failure_kind = last_failure_kind(row.attempts.as_slice());
+                let (origin_kind, parent_job_id, payload_sha256) = match &job.origin {
+                    JobOrigin::Dynamic {
+                        parent_job_id,
+                        payload_sha256,
+                    } => (
+                        "dynamic",
+                        Some(parent_job_id.as_str()),
+                        Some(payload_sha256.as_str()),
+                    ),
+                    _ => ("static", None, None),
+                };
                 tx.execute(
                     "INSERT INTO job_runs (
                         run_id, job_id, title, is_test, status, started_ms, duration_ms,
-                        attempt_count, flaky, failure_kind, skip_reason
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        attempt_count, flaky, failure_kind, skip_reason,
+                        origin_kind, parent_job_id, payload_sha256
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         meta.run_id,
                         job.id,
@@ -191,6 +203,9 @@ impl HistoryStore {
                         i64::from(row.is_flaky()),
                         failure_kind.map(failure_kind_to_str),
                         row.skip_reason.map(skip_reason_to_str),
+                        origin_kind,
+                        parent_job_id,
+                        payload_sha256,
                     ],
                 )
                 .map_err(|err| EngineError::new(format!("Failed to insert job_run row: {err}")))?;
@@ -356,7 +371,8 @@ impl HistoryStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT job_id, title, is_test, status, started_ms, duration_ms,
-                            attempt_count, flaky, failure_kind, skip_reason
+                            attempt_count, flaky, failure_kind, skip_reason,
+                            origin_kind, parent_job_id, payload_sha256
                      FROM job_runs WHERE run_id = ?1 ORDER BY job_id ASC",
                 )
                 .map_err(|err| {
@@ -364,6 +380,18 @@ impl HistoryStore {
                 })?;
             let rows = stmt
                 .query_map(params![run_id], |row| {
+                    let origin_kind: String = row.get(10)?;
+                    let parent_job_id: Option<String> = row.get(11)?;
+                    let payload_sha256: Option<String> = row.get(12)?;
+                    let origin = match (origin_kind.as_str(), parent_job_id, payload_sha256) {
+                        ("dynamic", Some(parent_job_id), Some(payload_sha256)) => {
+                            JobOrigin::Dynamic {
+                                parent_job_id,
+                                payload_sha256,
+                            }
+                        }
+                        _ => JobOrigin::Static,
+                    };
                     Ok(JobRunRecord {
                         job_id: row.get(0)?,
                         title: row.get(1)?,
@@ -381,6 +409,7 @@ impl HistoryStore {
                             .get::<_, Option<String>>(9)?
                             .as_deref()
                             .and_then(str_to_skip_reason),
+                        origin,
                     })
                 })
                 .map_err(|err| EngineError::new(format!("Failed to query job_runs: {err}")))?;
@@ -957,6 +986,17 @@ fn migrate(conn: &Connection) -> Result<(), EngineError> {
         )
         .map_err(|err| EngineError::new(format!("Failed to apply history migration v2: {err}")))?;
     }
+    if current < 3 {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE job_runs ADD COLUMN origin_kind TEXT NOT NULL DEFAULT 'static';
+             ALTER TABLE job_runs ADD COLUMN parent_job_id TEXT;
+             ALTER TABLE job_runs ADD COLUMN payload_sha256 TEXT;
+             INSERT INTO schema_migrations (version, applied_at_ms) VALUES (3, 0);
+             COMMIT;",
+        )
+        .map_err(|err| EngineError::new(format!("Failed to apply history migration v3: {err}")))?;
+    }
     Ok(())
 }
 
@@ -1104,6 +1144,7 @@ mod tests {
                     }],
                     matrix_group: None,
                     matrix_values: BTreeMap::new(),
+                    origin: JobOrigin::Static,
                 }],
             }],
         };
@@ -1284,6 +1325,100 @@ mod tests {
             reopened
                 .claim_webhook_delivery("github:deliv-42", "github", 1_301, 300)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn persists_dynamic_job_origin_parent_and_payload_sha256_in_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("dynamic.db")).unwrap();
+        let digest = "a".repeat(64);
+        let definition = Definition {
+            title: "Dynamic History".into(),
+            description: "Audit test".into(),
+            columns: vec![
+                Column {
+                    title: "Plan".into(),
+                    jobs: vec![Job {
+                        id: "plan".into(),
+                        title: "Plan".into(),
+                        is_test: false,
+                        dependencies: vec![],
+                        steps: vec![],
+                        cases: vec![],
+                        matrix_group: None,
+                        matrix_values: BTreeMap::new(),
+                        origin: JobOrigin::Static,
+                    }],
+                },
+                Column {
+                    title: "Dynamic".into(),
+                    jobs: vec![Job {
+                        id: "test__core".into(),
+                        title: "Test core".into(),
+                        is_test: true,
+                        dependencies: vec!["plan".into()],
+                        steps: vec![],
+                        cases: vec![],
+                        matrix_group: Some("test".into()),
+                        matrix_values: BTreeMap::from([("pkg".into(), "core".into())]),
+                        origin: JobOrigin::Dynamic {
+                            parent_job_id: "plan".into(),
+                            payload_sha256: digest.clone(),
+                        },
+                    }],
+                },
+            ],
+        };
+        let snap = Snapshot::from_parts(
+            definition,
+            Status::Passed,
+            200,
+            BTreeMap::from([
+                (
+                    "plan".into(),
+                    JobState {
+                        row: Row::completed(Status::Passed, 0, 50),
+                        steps: BTreeMap::new(),
+                        cases: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "test__core".into(),
+                    JobState {
+                        row: Row::completed(Status::Passed, 50, 150),
+                        steps: BTreeMap::new(),
+                        cases: BTreeMap::new(),
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+        let meta = RunMetadata {
+            run_id: "run-dyn-1".into(),
+            started_at_ms: 10_000,
+            git_sha: None,
+            git_branch: None,
+            trigger: "exec".into(),
+            snapshot_path: None,
+            parent_run_id: None,
+        };
+        store.record_run(&meta, &snap, &[], &[]).unwrap();
+
+        let detail = store.get_run("run-dyn-1").unwrap().unwrap();
+        let plan_rec = detail.jobs.iter().find(|j| j.job_id == "plan").unwrap();
+        assert_eq!(plan_rec.origin, JobOrigin::Static);
+        let dyn_rec = detail
+            .jobs
+            .iter()
+            .find(|j| j.job_id == "test__core")
+            .unwrap();
+        assert_eq!(
+            dyn_rec.origin,
+            JobOrigin::Dynamic {
+                parent_job_id: "plan".into(),
+                payload_sha256: digest,
+            }
         );
     }
 }

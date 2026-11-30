@@ -363,6 +363,7 @@ struct DistributedRun {
     state: RunState,
     artifacts_by_job: BTreeMap<String, Vec<ArtifactDescriptor>>,
     secret_audits: Vec<SecretAuditRecord>,
+    expanded_templates: BTreeSet<String>,
     finalized: bool,
 }
 
@@ -579,6 +580,7 @@ impl HubCoordinator {
                 state,
                 artifacts_by_job: BTreeMap::new(),
                 secret_audits: Vec::new(),
+                expanded_templates: BTreeSet::new(),
                 finalized: false,
             },
         );
@@ -898,6 +900,7 @@ impl HubCoordinator {
             emitted.push(finish_ev);
         }
 
+        let completed_outputs = req.outputs.clone();
         let outcome = JobOutcome {
             status: req.status,
             failure_kind: kind,
@@ -918,6 +921,41 @@ impl HubCoordinator {
                 attempt: next_attempt,
                 required_labels,
             });
+        } else if req.status == Status::Passed {
+            let matching_templates: Vec<_> = run
+                .workflow
+                .dynamic_templates
+                .values()
+                .filter(|tpl| {
+                    tpl.source_job_id == job_id
+                        && !run.expanded_templates.contains(&tpl.template_id)
+                })
+                .cloned()
+                .collect();
+            for tpl in matching_templates {
+                if let Some(raw_json) = completed_outputs.get(&tpl.output_key) {
+                    let expanded = run.scheduler.expand_from_output(&job_id, &tpl, raw_json)?;
+                    for (dyn_job_id, dyn_job) in &expanded.compiled_jobs {
+                        for step in &dyn_job.steps {
+                            if matches!(step.command, StepCommand::Adapter { .. }) {
+                                return Err(EngineError::new(format!(
+                                    "Dynamic job {dyn_job_id:?} step {:?} uses an adapter command not supported on remote agents",
+                                    step.id
+                                )));
+                            }
+                        }
+                    }
+                    run.state.apply(expanded.event.clone()).map_err(|err| {
+                        EngineError::new(format!(
+                            "Failed to apply GraphExpanded event for template {:?}: {err}",
+                            tpl.template_id
+                        ))
+                    })?;
+                    emitted.push(expanded.event);
+                    run.workflow.jobs.extend(expanded.compiled_jobs);
+                    run.expanded_templates.insert(tpl.template_id);
+                }
+            }
         }
 
         let (more_events, completed) = self.advance_run(&run_id, now_ms)?;
@@ -1474,5 +1512,119 @@ run = "echo test"
                 .iter()
                 .all(|a| a.secret_name == "BUILD_KEY")
         );
+    }
+
+    #[test]
+    fn coordinator_expands_dynamic_matrix_from_completed_lease_outputs_and_dispatches_jobs() {
+        let toml = r#"
+schema_version = 1
+title = "Distributed Dynamic DAG"
+[jobs.plan]
+title = "Plan"
+stage = "Plan"
+runs_on = ["linux"]
+steps = [{ id = "s", title = "Scan", run = "echo plan" }]
+
+[jobs.run_pkg]
+title = "Test ${{ matrix.pkg }}"
+stage = "Dynamic"
+needs = ["plan"]
+runs_on = ["linux"]
+steps = [{ id = "t", title = "Test", run = "echo ${{ matrix.pkg }}" }]
+[jobs.run_pkg.matrix]
+from_output = "needs.plan.outputs.targets"
+"#;
+        let wf = WorkflowDoc::parse_toml(toml).unwrap().compile().unwrap();
+        let mut coord = HubCoordinator::new(CoordinatorConfig::default());
+        coord
+            .register_agent(
+                &AgentRegisterRequest {
+                    name: "worker-1".into(),
+                    labels: vec!["linux".into()],
+                    max_concurrency: 4,
+                    registration_token: None,
+                },
+                "agent-1".into(),
+                "tok-1".into(),
+                10,
+            )
+            .unwrap();
+
+        let _ = coord
+            .submit_run("run-dyn".into(), wf, BTreeMap::new(), BTreeMap::new(), 20)
+            .unwrap();
+        let secrets = MemorySecretProvider::default();
+
+        let plan_lease = coord
+            .poll_assignment("agent-1", "l-plan".into(), "lt-plan".into(), 30, &secrets)
+            .unwrap()
+            .assignment
+            .unwrap();
+        assert_eq!(plan_lease.job_id, "plan");
+
+        let mut outputs = BTreeMap::new();
+        let raw_payload = r#"{"include":[{"pkg":"alpha"},{"pkg":"beta"}]}"#;
+        outputs.insert("targets".into(), raw_payload.into());
+        let (_, emitted, done_mid) = coord
+            .complete_lease(
+                "l-plan",
+                "lt-plan",
+                LeaseCompleteRequest {
+                    status: Status::Passed,
+                    failure_kind: None,
+                    outputs,
+                    uploaded_artifacts: vec![],
+                },
+                50,
+            )
+            .unwrap();
+        assert!(done_mid.is_none());
+        assert!(emitted.iter().any(|ev| matches!(
+            ev,
+            Event::GraphExpanded {
+                parent_job_id,
+                added_columns,
+                ..
+            } if parent_job_id == "plan"
+                && added_columns.len() == 1
+                && added_columns[0].jobs.len() == 2
+        )));
+
+        // Both dynamically appended jobs are immediately dispatchable.
+        let mut completed_run = None;
+        for idx in 0..2 {
+            let assign = coord
+                .poll_assignment(
+                    "agent-1",
+                    format!("l-dyn-{idx}"),
+                    format!("lt-dyn-{idx}"),
+                    60 + idx * 10,
+                    &secrets,
+                )
+                .unwrap()
+                .assignment
+                .unwrap();
+            assert!(assign.job_id.starts_with("run_pkg__"));
+            let (_, _, maybe_done) = coord
+                .complete_lease(
+                    &format!("l-dyn-{idx}"),
+                    &format!("lt-dyn-{idx}"),
+                    LeaseCompleteRequest {
+                        status: Status::Passed,
+                        failure_kind: None,
+                        outputs: BTreeMap::new(),
+                        uploaded_artifacts: vec![],
+                    },
+                    65 + idx * 10,
+                )
+                .unwrap();
+            if maybe_done.is_some() {
+                completed_run = maybe_done;
+            }
+        }
+
+        let done = completed_run.expect("run must finish after dynamic jobs pass");
+        assert_eq!(done.snapshot.status, Status::Passed);
+        assert_eq!(done.snapshot.definition().jobs().count(), 3);
     }
 }

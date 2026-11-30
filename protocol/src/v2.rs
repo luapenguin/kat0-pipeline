@@ -547,6 +547,7 @@ mod tests {
                     }],
                     matrix_group: None,
                     matrix_values: BTreeMap::new(),
+                    origin: crate::model::JobOrigin::Static,
                 }],
             }],
         };

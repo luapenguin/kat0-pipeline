@@ -129,7 +129,7 @@ pub(crate) fn spawn_file_poller(
                 () = shutdown.triggered() => break,
                 _ = ticker.tick() => {
                     if let Ok(next) = wire::read(&path).await
-                        && next.definition() == initial.definition()
+                        && initial.definition().is_monotonic_extension(next.definition())
                         && last != next
                     {
                         last = next.clone();

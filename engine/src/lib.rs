@@ -85,7 +85,10 @@ pub use ci_export::{
 pub use cron::{
     CronSchedule, CronTriggerSpec, MisfirePolicy, OverlapPolicy, parse_timezone_offset,
 };
-pub use dag::{DagJobSpec, DagPlan, DagScheduler, JobOutcome, ScheduleAction, SchedulerOptions};
+pub use dag::{
+    DagJobSpec, DagPlan, DagScheduler, DynamicExpansionOutcome, JobOutcome, ScheduleAction,
+    SchedulerOptions,
+};
 pub use distributed::{
     AgentHeartbeatRequest, AgentHeartbeatResponse, AgentInfo, AgentRegisterRequest,
     AgentRegisterResponse, ArtifactDownloadAssignment, CompletedDistributedRun, CoordinatorConfig,
@@ -110,7 +113,10 @@ pub use impact::{
 };
 pub use ingest::{IngestFormat, IngestOptions, ingest_report, ingest_report_ndjson};
 pub use kat0_pipeline_protocol as protocol;
-pub use matrix::{ExpandedMatrixEntry, MatrixSpec, interpolate_matrix};
+pub use matrix::{
+    DynamicMatrixPayload, ExpandedMatrixEntry, MatrixSpec, interpolate_matrix,
+    parse_from_output_ref,
+};
 pub use merge::merge_snapshots;
 pub use rerun::{
     RERUN_SELECTION_SCHEMA_VERSION, RerunSelection, compute_rerun_plan, compute_rerun_plan_for_dag,
@@ -137,6 +143,7 @@ pub use trigger::{
     verify_generic_signature, verify_github_signature, verify_gitlab_token,
 };
 pub use workflow::{
-    CompiledJob, CompiledStep, CompiledWorkflow, StepCommand, WORKFLOW_SCHEMA_VERSION, WorkflowDoc,
-    WorkflowFormat, WorkflowJob, WorkflowRetry, WorkflowStep,
+    CompiledJob, CompiledStep, CompiledWorkflow, DynamicJobTemplate, ExpandedDynamicBatch,
+    StepCommand, WORKFLOW_SCHEMA_VERSION, WorkflowDoc, WorkflowFormat, WorkflowJob, WorkflowRetry,
+    WorkflowStep,
 };

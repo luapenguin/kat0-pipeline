@@ -151,3 +151,9 @@ pub const MAX_SANDBOX_DIGEST_BYTES: usize = 128;
 pub const MAX_SANDBOX_ENV_KEYS: usize = 64;
 /// Maximum number of command arguments passed to a sandboxed step invocation.
 pub const MAX_SANDBOX_ARGS: usize = 64;
+/// Maximum number of dynamic `GraphExpanded` operations allowed within a single pipeline run.
+pub const MAX_DYNAMIC_EXPANSIONS_PER_RUN: usize = 16;
+/// Maximum dynamic graph expansion nesting depth (`1` means only static jobs may expand dynamic branches).
+pub const MAX_DYNAMIC_EXPANSION_DEPTH: usize = 1;
+/// Maximum byte size accepted for a `graph_expanded` NDJSON v3 event line (128 KiB).
+pub const MAX_GRAPH_EXPANDED_LINE_BYTES: usize = 128 * 1024;

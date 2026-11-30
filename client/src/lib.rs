@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use kat0_pipeline_protocol::model::{
-    AttemptRecord, Definition, FailureKind, Job, Snapshot, Status,
+    AttemptRecord, Definition, FailureKind, Job, JobOrigin, Snapshot, Status,
 };
 use leptos::{either::Either, mount::mount_to, prelude::*};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
@@ -45,7 +45,8 @@ pub fn mount_report() -> Result<(), JsValue> {
 
 #[component]
 fn Report(initial: Snapshot, live: bool) -> impl IntoView {
-    let definition = StoredValue::new(initial.definition().clone());
+    let title = initial.definition().title.clone();
+    let description = initial.definition().description.clone();
     let (snapshot, write_snapshot) = {
         let snapshot = RwSignal::new(initial);
         (snapshot.read_only(), snapshot)
@@ -66,15 +67,21 @@ fn Report(initial: Snapshot, live: bool) -> impl IntoView {
     let run_status = Memo::new(move |_| snapshot.with(|run| run.status));
     let flaky_count = Memo::new(move |_| snapshot.with(|run| run.summary().cases_flaky));
     let active_work = Memo::new(move |_| snapshot.with(Snapshot::active_label));
-    let job_count = definition.with_value(|definition| test_jobs(definition).count());
+    // Monotonic topology key (`Copy`, zero allocations): changes only when `GraphExpanded`
+    // appends columns or jobs so plain ticks and status updates never rebuild the DAG DOM.
+    let topology_key = Memo::new(move |_| {
+        snapshot.with(|run| {
+            let def = run.definition();
+            (def.columns.len(), def.jobs().count())
+        })
+    });
+    let job_count = Memo::new(move |_| snapshot.with(|run| test_jobs(run.definition()).count()));
     let test_count = Memo::new(move |_| snapshot.with(|run| run.definition().test_case_count()));
     let failed = Memo::new(move |_| {
         snapshot.with(|run| {
-            definition.with_value(|definition| {
-                test_jobs(definition)
-                    .filter(|job| run.job_status(&job.id) == Some(Status::Failed))
-                    .count()
-            })
+            test_jobs(run.definition())
+                .filter(|job| run.job_status(&job.id) == Some(Status::Failed))
+                .count()
         })
     });
 
@@ -85,10 +92,8 @@ fn Report(initial: Snapshot, live: bool) -> impl IntoView {
             }
         }>
             <header class="snapshot-heading">
-                <h1>{definition.with_value(|definition| definition.title.clone())}</h1>
-                <p id="pipeline-flow">
-                    {definition.with_value(|definition| definition.description.clone())}
-                </p>
+                <h1>{title}</h1>
+                <p id="pipeline-flow">{description}</p>
                 <p id="active-step" class="active-step" role="status" hidden=move || active_work.with(Option::is_none)>
                     {move || active_work.get().map(|label| format!("Now running: {label}"))}
                 </p>
@@ -110,24 +115,35 @@ fn Report(initial: Snapshot, live: bool) -> impl IntoView {
             </div>
             <section id=Tab::Pipeline.panel_id() role="tabpanel" aria-labelledby=Tab::Pipeline.id()
                 aria-describedby="pipeline-flow" hidden=move || active.get() != Tab::Pipeline>
-                {definition.with_value(|definition| pipeline(definition, snapshot, selected))}
+                <For each=move || [topology_key.get()] key=|key| *key let:_key>
+                    {snapshot.with_untracked(|run| pipeline(run.definition(), snapshot, selected))}
+                </For>
             </section>
             <section class="list-panel" id=Tab::Jobs.panel_id() role="tabpanel" aria-labelledby=Tab::Jobs.id()
                 hidden=move || active.get() != Tab::Jobs>
-                <JobList definition snapshot selected tab=Tab::Jobs/>
+                <JobList topology_key snapshot selected tab=Tab::Jobs/>
             </section>
             <section class="list-panel" id=Tab::Failed.panel_id() role="tabpanel" aria-labelledby=Tab::Failed.id() tabindex="0"
                 hidden=move || active.get() != Tab::Failed>
-                <JobList definition snapshot selected tab=Tab::Failed/>
+                <JobList topology_key snapshot selected tab=Tab::Failed/>
                 <p class="empty-jobs" hidden=move || failed.get() != 0>"No failed jobs."</p>
             </section>
             <section class="list-panel" id=Tab::Tests.panel_id() role="tabpanel" aria-labelledby=Tab::Tests.id() tabindex="0"
                 hidden=move || active.get() != Tab::Tests>
-                {definition.with_value(|definition| test_jobs(definition).map(|job| view! {
-                    <section class="progress" aria-label=job.title.clone()>
-                        {job_details(snapshot, job.id.clone(), HeadingLevel::H2)}
-                    </section>
-                }).collect_view())}
+                {move || {
+                    let _ = topology_key.get();
+                    snapshot.with_untracked(|run| {
+                        test_jobs(run.definition())
+                            .map(|job| {
+                                view! {
+                                    <section class="progress" aria-label=job.title.clone()>
+                                        {job_details(snapshot, job.id.clone(), HeadingLevel::H2)}
+                                    </section>
+                                }
+                            })
+                            .collect_view()
+                    })
+                }}
             </section>
             <section class="timeline" id="timeline" aria-labelledby="timeline-title" hidden=move || selected.with(Option::is_none)>
                 <div class="progress">
@@ -148,23 +164,30 @@ fn test_jobs(definition: &Definition) -> impl Iterator<Item = &Job> {
 
 #[component]
 fn JobList(
-    definition: StoredValue<Definition>,
+    topology_key: Memo<(usize, usize)>,
     snapshot: ReadSignal<Snapshot>,
     selected: RwSignal<Option<String>>,
     tab: Tab,
 ) -> impl IntoView {
     view! {
         <ul class="job-list" role="list">
-            {definition.with_value(|definition| test_jobs(definition).map(|job| {
-                let job_id = StoredValue::new(job.id.clone());
-                view! {
-                    <li hidden=move || tab == Tab::Failed && snapshot.with(|run| {
-                        job_id.with_value(|id| run.job_status(id) != Some(Status::Failed))
-                    })>
-                        <JobButton snapshot selected tab job_id title=job.title.clone()/>
-                    </li>
-                }
-            }).collect_view())}
+            {move || {
+                let _ = topology_key.get();
+                snapshot.with_untracked(|run| {
+                    test_jobs(run.definition())
+                        .map(|job| {
+                            let job_id = StoredValue::new(job.id.clone());
+                            view! {
+                                <li hidden=move || tab == Tab::Failed && snapshot.with(|run| {
+                                    job_id.with_value(|id| run.job_status(id) != Some(Status::Failed))
+                                })>
+                                    <JobButton snapshot selected tab job_id title=job.title.clone() origin=job.origin.clone()/>
+                                </li>
+                            }
+                        })
+                        .collect_view()
+                })
+            }}
         </ul>
     }
 }
@@ -218,7 +241,7 @@ fn job_details(
         })
     });
     move || {
-        structure.track();
+        let _ = structure.get();
         let (job, job_attachments, job_attempts) = snapshot.with_untracked(|run| {
             job_id.with_value(|id| {
                 let job = lookup_job(run.definition(), location, id).cloned()?;
@@ -252,6 +275,7 @@ fn job_details(
                 {title_heading}
                 <span class="metrics"><Metrics snapshot job_id/></span>
             </div>
+            {render_job_origin(job.origin)}
             {render_matrix_values(job.matrix_values)}
             {render_attempts(job_attempts)}
             {render_attachments(direct_attachments)}
@@ -347,6 +371,32 @@ fn job_details(
             </ol>
             <p class="empty-steps" hidden=has_entries>"No steps recorded."</p>
         })
+    }
+}
+
+fn render_job_origin(origin: JobOrigin) -> impl IntoView {
+    match origin {
+        JobOrigin::Dynamic {
+            parent_job_id,
+            payload_sha256,
+        } => {
+            let short_sha = payload_sha256
+                .get(..12)
+                .unwrap_or(payload_sha256.as_str())
+                .to_owned();
+            let parent_attr = parent_job_id.clone();
+            let sha_attr = payload_sha256.clone();
+            Some(view! {
+                <div class="dynamic-origin" data-origin-parent=parent_attr data-origin-sha256=sha_attr>
+                    <span class="badge dynamic">"Dynamic"</span>
+                    <span class="origin-meta">
+                        "from "<code>{parent_job_id}</code>
+                        " · sha256:"<code title=payload_sha256>{short_sha}</code>
+                    </span>
+                </div>
+            })
+        }
+        _ => None,
     }
 }
 

@@ -183,7 +183,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let workflow = load_and_compile_workflow(
+    let mut workflow = load_and_compile_workflow(
         &options.workflow_path,
         &workspace_root,
         options.lockfile_path.as_deref(),
@@ -193,12 +193,20 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         for job in workflow.jobs.values() {
             job.sandbox.validate(true)?;
         }
+        for tpl in workflow.dynamic_templates.values() {
+            if let Some(sb) = tpl.job.sandbox.as_ref().or(tpl.default_sandbox.as_ref()) {
+                sb.validate(true)?;
+            }
+        }
     }
     let needs_artifact_store = options.artifact_store.is_some()
         || workflow
             .jobs
             .values()
-            .any(|job| !job.artifacts.upload.is_empty() || !job.artifacts.download.is_empty());
+            .any(|job| !job.artifacts.upload.is_empty() || !job.artifacts.download.is_empty())
+        || workflow.dynamic_templates.values().any(|tpl| {
+            !tpl.job.artifacts.upload.is_empty() || !tpl.job.artifacts.download.is_empty()
+        });
     let (_ephemeral_store_guard, artifact_store) = if let Some(dir) = &options.artifact_store {
         let store = LocalCasStore::open(dir, ArtifactQuota::default())?;
         (None, Some(Arc::new(store)))
@@ -218,6 +226,12 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         .jobs
         .values()
         .flat_map(|job| job.allowed_secrets.iter().cloned())
+        .chain(
+            workflow
+                .dynamic_templates
+                .values()
+                .flat_map(|tpl| tpl.job.secrets.iter().cloned()),
+        )
         .collect();
     let mut secret_chain = ChainedSecretProvider::new();
     if let Some(vault_path) = &options.vault_path {
@@ -385,6 +399,8 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     let mut external_cancel = options.external_cancel;
     let mut in_flight: JoinSet<()> = JoinSet::new();
     let mut interrupted = false;
+    let mut expanded_templates: BTreeSet<String> = BTreeSet::new();
+    let mut expansion_error: Option<String> = None;
 
     loop {
         for action in scheduler.poll() {
@@ -467,6 +483,8 @@ pub async fn execute(options: ExecOptions) -> RunResult {
                             reason: None,
                         })?;
 
+                        let completed_status = outcome.status;
+                        let completed_outputs = outcome.outputs.clone();
                         if let Some(decision) = scheduler.record_outcome(&job_id, outcome)? {
                             if decision.delay_ms > 0 {
                                 let delay = Duration::from_millis(decision.delay_ms);
@@ -495,6 +513,66 @@ pub async fn execute(options: ExecOptions) -> RunResult {
                                     cancel_rx.clone(),
                                 );
                             }
+                        } else if completed_status == Status::Passed
+                            && !interrupted
+                            && expansion_error.is_none()
+                        {
+                            let matching_templates: Vec<_> = workflow
+                                .dynamic_templates
+                                .values()
+                                .filter(|tpl| {
+                                    tpl.source_job_id == job_id
+                                        && !expanded_templates.contains(&tpl.template_id)
+                                })
+                                .cloned()
+                                .collect();
+                            for tpl in matching_templates {
+                                let Some(raw_json) = completed_outputs.get(&tpl.output_key) else {
+                                    continue;
+                                };
+                                match scheduler.expand_from_output(&job_id, &tpl, raw_json) {
+                                    Ok(expanded) => {
+                                        if options.strict_digests {
+                                            for dyn_job in expanded.compiled_jobs.values() {
+                                                if let Err(err) = dyn_job.sandbox.validate(true) {
+                                                    let msg = scrub_with_redactor(
+                                                        &redactor,
+                                                        &format!(
+                                                            "Dynamic job {:?} failed strict-digests validation: {err}",
+                                                            dyn_job.id
+                                                        ),
+                                                    );
+                                                    eprintln!("[kat0-pipeline] {msg}");
+                                                    expansion_error = Some(msg);
+                                                    scheduler.mark_cancelled();
+                                                    let _ = cancel_tx.send(true);
+                                                    break;
+                                                }
+                                            }
+                                            if expansion_error.is_some() {
+                                                break;
+                                            }
+                                        }
+                                        emitter.apply(expanded.event)?;
+                                        workflow.jobs.extend(expanded.compiled_jobs);
+                                        expanded_templates.insert(tpl.template_id);
+                                    }
+                                    Err(err) => {
+                                        let msg = scrub_with_redactor(
+                                            &redactor,
+                                            &format!(
+                                                "Dynamic expansion for template {:?} from job {job_id:?} failed: {err}",
+                                                tpl.template_id
+                                            ),
+                                        );
+                                        eprintln!("[kat0-pipeline] {msg}");
+                                        expansion_error = Some(msg);
+                                        scheduler.mark_cancelled();
+                                        let _ = cancel_tx.send(true);
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -512,10 +590,14 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     }
 
     let elapsed_ms = emitter.now_ms();
-    let final_outcome = match scheduler.overall_status() {
-        Status::Passed => RunOutcome::Passed,
-        Status::Cancelled => RunOutcome::Cancelled,
-        _ => RunOutcome::Failed,
+    let final_outcome = if expansion_error.is_some() {
+        RunOutcome::Failed
+    } else {
+        match scheduler.overall_status() {
+            Status::Passed => RunOutcome::Passed,
+            Status::Cancelled => RunOutcome::Cancelled,
+            _ => RunOutcome::Failed,
+        }
     };
     if !emitter.state.is_finished() {
         emitter.apply(Event::RunFinished {
@@ -643,6 +725,9 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     }
 
     report_validation?;
+    if let Some(err) = expansion_error {
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -1501,7 +1586,7 @@ fn clamp_event_clock(mut event: Event, floor_ms: u64) -> Event {
         Event::Tick { elapsed_ms } | Event::RunFinished { elapsed_ms, .. } => {
             *elapsed_ms = (*elapsed_ms).max(floor_ms);
         }
-        Event::RunStarted { .. } | _ => {}
+        Event::RunStarted { .. } | Event::GraphExpanded { .. } | _ => {}
     }
     event
 }
@@ -2528,5 +2613,161 @@ printf 'clean-artifact-payload\n' > "${art_host}/out/result.txt"
             <LocalCasStore as kat0_pipeline_engine::ArtifactStore>::get_bytes(&cas, &expected_sha)
                 .unwrap();
         assert_eq!(stored_bytes, b"clean-artifact-payload\n");
+    }
+
+    #[tokio::test]
+    async fn exec_expands_dynamic_matrix_from_output_records_origin_and_rejects_hostile_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std_fs::create_dir_all(ws.join(".kat0")).unwrap();
+        std_fs::create_dir_all(ws.join("workflows")).unwrap();
+
+        let child_toml = r#"
+schema_version = 1
+title = "Pkg Check"
+
+[jobs.verify]
+title = "Verify ${{ matrix.pkg }}"
+stage = "Dynamic Check"
+steps = [{ id = "v", title = "Check ${{ matrix.pkg }}", command = ["sh", "-c", "printf 'ok-%s' '${{ matrix.pkg }}'"] }]
+"#;
+        std_fs::write(ws.join("workflows/pkg.toml"), child_toml).unwrap();
+        let child_sha = kat0_pipeline_engine::sha256::hex_prefix(child_toml.as_bytes(), 32);
+        std_fs::write(
+            ws.join(".kat0/workflows.lock"),
+            format!(
+                "schema_version = 1\n[workflows.\"workflows/pkg.toml\"]\nsha256 = \"{child_sha}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let raw_payload = r#"{"include":[{"pkg":"alpha"},{"pkg":"beta"}]}"#;
+        let expected_payload_sha =
+            kat0_pipeline_engine::sha256::hex_prefix(raw_payload.as_bytes(), 32);
+        let wf_path = ws.join("kat0-pipeline.toml");
+        std_fs::write(
+            &wf_path,
+            format!(
+                r#"
+schema_version = 1
+title = "Hybrid Dynamic DAG"
+description = "Static planner -> dynamic matrix + locked child workflow"
+
+[jobs.plan]
+title = "Plan Targets"
+stage = "Plan"
+is_test = false
+steps = [
+  {{ id = "emit", title = "Emit matrix", run = '''printf 'matrix=%s\n' '{raw_payload}' >> "$KAT0_PIPELINE_OUTPUT"''' }}
+]
+
+[jobs.test_pkg]
+title = "Test ${{{{ matrix.pkg }}}}"
+stage = "Dynamic Test"
+needs = ["plan"]
+steps = [
+  {{ id = "run", title = "Echo ${{{{ matrix.pkg }}}}", run = "echo testing-${{{{ matrix.pkg }}}}" }}
+]
+[jobs.test_pkg.matrix]
+from_output = "needs.plan.outputs.matrix"
+max_parallel = 2
+
+[jobs.child_pkg]
+title = "Child ${{{{ matrix.pkg }}}}"
+stage = "Dynamic Child"
+needs = ["plan"]
+uses = "./workflows/pkg.toml"
+[jobs.child_pkg.matrix]
+from_output = "needs.plan.outputs.matrix"
+"#
+            ),
+        )
+        .unwrap();
+
+        let report_dir = dir.path().join("report");
+        let history_db = dir.path().join("history.db");
+        let mut opts = ExecOptions::with_output(wf_path, OutputTarget::FlatDir(report_dir.clone()));
+        opts.history_db = Some(history_db.clone());
+        opts.write_html = true;
+        opts.bundle = Some(Arc::new(Bundle::embedded().unwrap()));
+
+        execute(opts).await.unwrap();
+
+        // 1. Verify snapshot.json has 1 static + 4 dynamic jobs with exact JobOrigin provenance.
+        let snap = v2::decode(&std_fs::read(report_dir.join("snapshot.json")).unwrap()).unwrap();
+        assert_eq!(snap.status, Status::Passed);
+        assert_eq!(snap.definition().jobs().count(), 5);
+        let dyn_jobs: Vec<_> = snap
+            .definition()
+            .jobs()
+            .filter(|j| j.origin.is_dynamic())
+            .collect();
+        assert_eq!(dyn_jobs.len(), 4);
+        for job in &dyn_jobs {
+            assert_eq!(
+                job.origin,
+                kat0_pipeline_protocol::model::JobOrigin::Dynamic {
+                    parent_job_id: "plan".into(),
+                    payload_sha256: expected_payload_sha.clone(),
+                }
+            );
+        }
+
+        // 2. Verify HistoryStore (SQLite) persisted parent_job_id + payload_sha256 for dynamic jobs.
+        let store = HistoryStore::open(&history_db).unwrap();
+        let latest = store.latest_run().unwrap().unwrap();
+        let detail = store.get_run(&latest.run_id).unwrap().unwrap();
+        let sqlite_dyn: Vec<_> = detail
+            .jobs
+            .iter()
+            .filter(|j| j.origin.is_dynamic())
+            .collect();
+        assert_eq!(sqlite_dyn.len(), 4);
+        for rec in &sqlite_dyn {
+            assert_eq!(
+                rec.origin,
+                kat0_pipeline_protocol::model::JobOrigin::Dynamic {
+                    parent_job_id: "plan".into(),
+                    payload_sha256: expected_payload_sha.clone(),
+                }
+            );
+        }
+
+        // 3. Verify offline index.html embeds the dynamic origin traceability payload.
+        let html = std_fs::read_to_string(report_dir.join("index.html")).unwrap();
+        assert!(html.contains(&expected_payload_sha));
+        assert!(html.contains("\"parent_job_id\":\"plan\""));
+
+        // 4. Negative: hostile generator JSON attempting command injection fails closed.
+        let hostile_wf = ws.join("hostile.toml");
+        std_fs::write(
+            &hostile_wf,
+            r#"
+schema_version = 1
+title = "Hostile Dynamic"
+
+[jobs.plan]
+title = "Plan"
+stage = "Plan"
+steps = [
+  { id = "emit", title = "Emit bad JSON", run = '''printf 'matrix=%s\n' '{"include":[{"pkg":"a"}],"run":"rm -rf /"}' >> "$KAT0_PIPELINE_OUTPUT"''' }
+]
+
+[jobs.test_pkg]
+title = "Test ${{ matrix.pkg }}"
+stage = "Dynamic"
+needs = ["plan"]
+steps = [{ id = "r", title = "Run", run = "echo ${{ matrix.pkg }}" }]
+[jobs.test_pkg.matrix]
+from_output = "needs.plan.outputs.matrix"
+"#,
+        )
+        .unwrap();
+        let mut bad_opts = ExecOptions::with_output(
+            hostile_wf,
+            OutputTarget::FlatDir(dir.path().join("bad-out")),
+        );
+        bad_opts.write_html = false;
+        assert!(execute(bad_opts).await.is_err());
     }
 }

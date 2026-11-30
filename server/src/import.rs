@@ -9,7 +9,7 @@ use std::{
 
 use kat0_pipeline_protocol::{
     limits::{MAX_SNAPSHOT_BYTES, MAX_V1_BYTES},
-    model::{Column, Definition, Job, JobState, Row, Snapshot, Status, Step},
+    model::{Column, Definition, Job, JobOrigin, JobState, Row, Snapshot, Status, Step},
     v2::{self, check_size, validate_label},
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -208,6 +208,7 @@ fn decode_v1(record: RecordedRun) -> RunResult<(Snapshot, Vec<Failure>)> {
                 cases: vec![],
                 matrix_group: None,
                 matrix_values: BTreeMap::new(),
+                origin: JobOrigin::Static,
             }],
         }],
     };

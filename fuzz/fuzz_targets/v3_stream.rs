@@ -30,7 +30,12 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             Some(run) => {
+                let prev_def = run.snapshot().definition().clone();
                 if let Ok(updated) = run.apply(event) {
+                    assert!(
+                        prev_def.is_monotonic_extension(updated.definition()),
+                        "RunState transitions must preserve monotonic definition extension"
+                    );
                     validate_snapshot(updated).expect("updated snapshot must stay valid");
                 }
             }

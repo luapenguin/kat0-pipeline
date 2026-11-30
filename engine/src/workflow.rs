@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kat0_pipeline_protocol::{
     limits::MAX_WORKFLOW_BYTES,
-    model::{FailureKind, Step},
+    model::{FailureKind, JobOrigin, Step},
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,10 +17,11 @@ use crate::{
     dag::{DagJobSpec, DagPlan},
     distributed::validate_job_labels,
     expr::Condition,
-    matrix::{MatrixSpec, interpolate_matrix},
+    matrix::{DynamicMatrixPayload, MatrixSpec, interpolate_matrix, parse_from_output_ref},
     retry::{BackoffStrategy, RetryBudget, RetryPolicy},
     reusable::{WorkflowInputSpec, WorkflowOutputSpec},
     sandbox::SandboxSpec,
+    sha256,
     trigger::WorkflowTriggers,
 };
 
@@ -304,6 +305,104 @@ pub struct CompiledJob {
     pub steps: Vec<CompiledStep>,
 }
 
+/// Validated dynamic matrix job template compiled from `matrix.from_output`.
+///
+/// Generator outputs supply only flat validated parameter maps (`String -> String`); step
+/// commands, adapters, sandboxes, and secrets remain statically declared in `kat0-pipeline.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicJobTemplate {
+    /// Template job ID (used as `matrix_group` and ID prefix for expanded jobs).
+    pub template_id: String,
+    /// Static parent job ID referenced by `matrix.from_output = "needs.<parent>.outputs.<key>"`.
+    pub source_job_id: String,
+    /// Output key read from `source_job_id` when it completes successfully.
+    pub output_key: String,
+    /// Statically validated template job specification.
+    pub job: WorkflowJob,
+    /// Resolved upstream dependencies (including `source_job_id`).
+    pub resolved_needs: Vec<String>,
+    /// Workflow-level environment variables inherited by expanded steps.
+    pub workflow_env: BTreeMap<String, String>,
+    /// Workflow-level default step timeout in milliseconds.
+    pub default_timeout_ms: Option<u64>,
+    /// Pinned external adapters declared on the parent workflow.
+    pub adapters: BTreeMap<String, ExternalAdapterConfig>,
+    /// Workflow-level default sandbox profile inherited when the template omits `sandbox`.
+    pub default_sandbox: Option<SandboxSpec>,
+}
+
+/// Concrete dynamic jobs produced by [`DynamicJobTemplate::expand_payload`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpandedDynamicBatch {
+    /// Lowercase 64-hex SHA-256 digest of the canonical raw JSON payload.
+    pub payload_sha256: String,
+    /// Stage column heading for the appended dynamic column.
+    pub column_title: String,
+    /// Validated DAG job specifications ready for `DagPlan::append_dynamic_column`.
+    pub dag_specs: Vec<DagJobSpec>,
+    /// Compiled execution details keyed by expanded job ID.
+    pub compiled_jobs: BTreeMap<String, CompiledJob>,
+}
+
+impl DynamicJobTemplate {
+    /// Validates `raw_json` (`deny_unknown_fields`, flat `String -> String` parameter maps),
+    /// computes `payload_sha256`, and compiles concrete dynamic jobs from this declared template.
+    pub fn expand_payload(&self, raw_json: &str) -> Result<ExpandedDynamicBatch, EngineError> {
+        let payload = DynamicMatrixPayload::parse_json(raw_json)?;
+        let payload_sha256 = sha256::hex_prefix(raw_json.as_bytes(), 32);
+
+        let template_matrix = self.job.matrix.as_ref().ok_or_else(|| {
+            EngineError::new(format!(
+                "Dynamic template {:?} is missing its matrix specification",
+                self.template_id
+            ))
+        })?;
+        let concrete_matrix = payload.into_matrix_spec(template_matrix);
+        let entries = concrete_matrix.expand(&self.template_id, &self.job.title)?;
+
+        let origin = JobOrigin::Dynamic {
+            parent_job_id: self.source_job_id.clone(),
+            payload_sha256: payload_sha256.clone(),
+        };
+        let mut dag_specs = Vec::with_capacity(entries.len());
+        let mut compiled_jobs = BTreeMap::new();
+
+        for entry in entries {
+            let (dag_spec, compiled_job) = compile_concrete_job(
+                &entry.job_id,
+                entry.title,
+                &self.job,
+                &self.resolved_needs,
+                Some(entry.matrix_group),
+                entry.values,
+                template_matrix.max_parallel,
+                template_matrix.fail_fast,
+                origin.clone(),
+                &self.workflow_env,
+                self.default_timeout_ms,
+                &self.adapters,
+                self.default_sandbox.as_ref(),
+            )?;
+            dag_specs.push(dag_spec);
+            compiled_jobs.insert(compiled_job.id.clone(), compiled_job);
+        }
+
+        let column_title = self
+            .job
+            .stage
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Dynamic: {}", self.job.title));
+
+        Ok(ExpandedDynamicBatch {
+            payload_sha256,
+            column_title,
+            dag_specs,
+            compiled_jobs,
+        })
+    }
+}
+
 /// Compiled declarative workflow pairing a validated [`DagPlan`] with per-job step commands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledWorkflow {
@@ -325,6 +424,8 @@ pub struct CompiledWorkflow {
     pub triggers: WorkflowTriggers,
     /// Compiled execution details keyed by job ID.
     pub jobs: BTreeMap<String, CompiledJob>,
+    /// Validated dynamic matrix templates (`matrix.from_output`) keyed by template ID.
+    pub dynamic_templates: BTreeMap<String, DynamicJobTemplate>,
 }
 
 impl WorkflowDoc {
@@ -409,6 +510,7 @@ impl WorkflowDoc {
         }
 
         let mut expanded_by_base: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut dynamic_raw: BTreeMap<String, (&WorkflowJob, String, String)> = BTreeMap::new();
         let mut concrete_jobs: Vec<ConcreteJobSpec<'_>> = Vec::with_capacity(self.jobs.len());
 
         for (job_id, job) in &self.jobs {
@@ -423,6 +525,31 @@ impl WorkflowDoc {
                 )));
             }
             if let Some(matrix) = &job.matrix {
+                if let Some(from_output) = &matrix.from_output {
+                    if !matrix.axes.is_empty() || !matrix.include.is_empty() {
+                        return Err(EngineError::new(format!(
+                            "Job {job_id:?} cannot combine `matrix.from_output` with static `axes` or `include`"
+                        )));
+                    }
+                    if let Some(0) = matrix.max_parallel {
+                        return Err(EngineError::new(format!(
+                            "Matrix on job {job_id:?} requires max_parallel >= 1"
+                        )));
+                    }
+                    let (source_job_id, output_key) = parse_from_output_ref(from_output)?;
+                    if source_job_id == *job_id {
+                        return Err(EngineError::new(format!(
+                            "Dynamic job {job_id:?} cannot reference its own outputs in `matrix.from_output`"
+                        )));
+                    }
+                    if !job.needs.iter().any(|dep| dep == &source_job_id) {
+                        return Err(EngineError::new(format!(
+                            "Dynamic job {job_id:?} uses `matrix.from_output` from {source_job_id:?}, which must be listed in `needs`"
+                        )));
+                    }
+                    dynamic_raw.insert(job_id.clone(), (job, source_job_id, output_key));
+                    continue;
+                }
                 let entries = matrix.expand(job_id, &job.title)?;
                 let expanded_ids: Vec<String> = entries.iter().map(|e| e.job_id.clone()).collect();
                 expanded_by_base.insert(job_id.clone(), expanded_ids);
@@ -450,208 +577,99 @@ impl WorkflowDoc {
             }
         }
 
+        if concrete_jobs.is_empty() {
+            return Err(EngineError::new(
+                "Workflow must define at least one static job before dynamic `matrix.from_output` templates",
+            ));
+        }
+
+        let static_job_ids: BTreeSet<String> = concrete_jobs.iter().map(|c| c.id.clone()).collect();
         let mut dag_specs = Vec::with_capacity(concrete_jobs.len());
         let mut compiled_jobs = BTreeMap::new();
 
         for concrete in concrete_jobs {
-            let job_id = &concrete.id;
             let job = concrete.source;
-            let matrix_vals = &concrete.matrix_values;
-
-            if job.steps.is_empty() {
-                return Err(EngineError::new(format!(
-                    "Workflow job {job_id:?} must define at least one step"
-                )));
-            }
-
-            let working_dir = match &job.working_dir {
-                Some(dir) => {
-                    let resolved = interpolate_matrix(dir, matrix_vals);
-                    validate_relative_working_dir(job_id, &resolved)?;
-                    Some(resolved)
-                }
-                None => None,
-            };
-            let job_condition = match &job.if_expr {
-                Some(raw) => Some(Condition::parse(&interpolate_matrix(raw, matrix_vals))?),
-                None => None,
-            };
-            let job_retry = match &job.retries {
-                Some(retry) => retry.clone().into_policy()?,
-                None => RetryPolicy::none(),
-            };
-
-            // Rewrite `needs` referencing matrix base job IDs to depend on all expanded members.
             let mut resolved_needs = Vec::with_capacity(job.needs.len());
             for dep in &job.needs {
+                if dynamic_raw.contains_key(dep) {
+                    return Err(EngineError::new(format!(
+                        "Static job {:?} cannot depend on dynamic template job {dep:?} (graph expansion is strictly append-only)",
+                        concrete.id
+                    )));
+                }
                 if let Some(members) = expanded_by_base.get(dep) {
                     resolved_needs.extend(members.iter().cloned());
                 } else {
                     resolved_needs.push(dep.clone());
                 }
             }
-            let needs_set: BTreeSet<&str> = resolved_needs.iter().map(String::as_str).collect();
 
-            // Interpolate and validate declarative artifact upload/download specs.
-            let artifacts = JobArtifactsSpec {
-                upload: job
-                    .artifacts
-                    .upload
-                    .iter()
-                    .map(|up| crate::artifact::ArtifactUploadSpec {
-                        name: interpolate_matrix(&up.name, matrix_vals),
-                        path: interpolate_matrix(&up.path, matrix_vals),
-                        retention_days: up.retention_days,
-                    })
-                    .collect(),
-                download: job
-                    .artifacts
-                    .download
-                    .iter()
-                    .map(|dl| crate::artifact::ArtifactDownloadSpec {
-                        from_job: interpolate_matrix(&dl.from_job, matrix_vals),
-                        name: interpolate_matrix(&dl.name, matrix_vals),
-                        into: interpolate_matrix(&dl.into, matrix_vals),
-                    })
-                    .collect(),
-            };
-            artifacts.validate(job_id)?;
-            let resolved_runs_on: Vec<String> = job
-                .runs_on
-                .iter()
-                .map(|label| interpolate_matrix(label, matrix_vals))
-                .collect();
-            validate_job_labels(&resolved_runs_on)?;
-            let resolved_paths: Vec<String> = job
-                .paths
-                .iter()
-                .map(|pattern| interpolate_matrix(pattern, matrix_vals))
-                .collect();
-            crate::impact::validate_job_path_filters(job_id, "paths", &resolved_paths)?;
-            let resolved_paths_ignore: Vec<String> = job
-                .paths_ignore
-                .iter()
-                .map(|pattern| interpolate_matrix(pattern, matrix_vals))
-                .collect();
-            crate::impact::validate_job_path_filters(
-                job_id,
-                "paths_ignore",
-                &resolved_paths_ignore,
+            let (dag_spec, compiled_job) = compile_concrete_job(
+                &concrete.id,
+                concrete.title,
+                job,
+                &resolved_needs,
+                concrete.matrix_group,
+                concrete.matrix_values,
+                concrete.matrix_max_parallel,
+                concrete.matrix_fail_fast,
+                JobOrigin::Static,
+                &self.env,
+                self.default_timeout_ms,
+                &self.adapters,
+                self.sandbox.as_ref(),
             )?;
-            let mut resolved_sandbox = job
-                .sandbox
-                .clone()
-                .or_else(|| self.sandbox.clone())
-                .unwrap_or_default();
-            if let Some(image) = resolved_sandbox.image.as_mut() {
-                *image = interpolate_matrix(image, matrix_vals);
+            dag_specs.push(dag_spec);
+            compiled_jobs.insert(compiled_job.id.clone(), compiled_job);
+        }
+
+        let mut dynamic_templates = BTreeMap::new();
+        for (template_id, (job, source_job_id, output_key)) in dynamic_raw {
+            if !static_job_ids.contains(source_job_id.as_str()) {
+                return Err(EngineError::new(format!(
+                    "Dynamic template {template_id:?} references parent {source_job_id:?}, which must be a static concrete job (maximum expansion depth is 1)"
+                )));
             }
-            if let Some(digest) = resolved_sandbox.image_digest.as_mut() {
-                *digest = interpolate_matrix(digest, matrix_vals);
+            if job.steps.is_empty() {
+                return Err(EngineError::new(format!(
+                    "Dynamic template job {template_id:?} must define at least one step"
+                )));
             }
-            resolved_sandbox.validate(false)?;
-            for dl in &artifacts.download {
-                if !needs_set.contains(dl.from_job.as_str()) {
+            let mut resolved_needs = Vec::with_capacity(job.needs.len());
+            for dep in &job.needs {
+                if !static_job_ids.contains(dep.as_str()) && !expanded_by_base.contains_key(dep) {
                     return Err(EngineError::new(format!(
-                        "Artifact download {:?} on job {job_id:?} references {:?}, which is not listed in `needs`",
-                        dl.name, dl.from_job
+                        "Dynamic template job {template_id:?} depends on unknown or non-static job {dep:?}"
                     )));
                 }
-            }
-
-            let mut protocol_steps = Vec::with_capacity(job.steps.len());
-            let mut compiled_steps = Vec::with_capacity(job.steps.len());
-            for step in &job.steps {
-                let interpolated_step = WorkflowStep {
-                    id: step.id.clone(),
-                    title: interpolate_matrix(&step.title, matrix_vals),
-                    run: step
-                        .run
-                        .as_ref()
-                        .map(|script| interpolate_matrix(script, matrix_vals)),
-                    command: step.command.as_ref().map(|argv| {
-                        argv.iter()
-                            .map(|arg| interpolate_matrix(arg, matrix_vals))
-                            .collect()
-                    }),
-                    adapter: step.adapter.clone(),
-                    with: step
-                        .with
-                        .iter()
-                        .map(|(k, v)| (k.clone(), interpolate_matrix(v, matrix_vals)))
-                        .collect(),
-                    if_expr: step
-                        .if_expr
-                        .as_ref()
-                        .map(|raw| interpolate_matrix(raw, matrix_vals)),
-                    retries: step.retries.clone(),
-                    timeout_ms: step.timeout_ms,
-                    env: step
-                        .env
-                        .iter()
-                        .map(|(k, v)| (k.clone(), interpolate_matrix(v, matrix_vals)))
-                        .collect(),
-                };
-                let command = compile_step_command(job_id, &interpolated_step, &self.adapters)?;
-                let step_condition = match &interpolated_step.if_expr {
-                    Some(raw) => Some(Condition::parse(raw)?),
-                    None => None,
-                };
-                let step_retry = match &interpolated_step.retries {
-                    Some(retry) => retry.clone().into_policy()?,
-                    None => RetryPolicy::none(),
-                };
-                let mut merged_env = self.env.clone();
-                for (k, v) in &job.env {
-                    merged_env.insert(k.clone(), interpolate_matrix(v, matrix_vals));
+                if let Some(members) = expanded_by_base.get(dep) {
+                    resolved_needs.extend(members.iter().cloned());
+                } else {
+                    resolved_needs.push(dep.clone());
                 }
-                merged_env.extend(interpolated_step.env);
-
-                protocol_steps.push(Step {
-                    id: interpolated_step.id.clone(),
-                    title: interpolated_step.title.clone(),
-                });
-                compiled_steps.push(CompiledStep {
-                    id: interpolated_step.id,
-                    title: interpolated_step.title,
-                    command,
-                    condition: step_condition,
-                    retry: step_retry,
-                    timeout_ms: interpolated_step
-                        .timeout_ms
-                        .or(job.timeout_ms)
-                        .or(self.default_timeout_ms),
-                    env: merged_env,
-                });
             }
-
-            dag_specs.push(DagJobSpec {
-                id: concrete.id.clone(),
-                title: concrete.title,
-                stage: job.stage.clone(),
-                is_test: job.is_test,
-                needs: resolved_needs,
-                condition: job_condition,
-                retry: job_retry,
-                steps: protocol_steps,
-                cases: Vec::new(),
-                matrix_group: concrete.matrix_group,
-                matrix_values: concrete.matrix_values,
-                matrix_max_parallel: concrete.matrix_max_parallel,
-                matrix_fail_fast: concrete.matrix_fail_fast,
-            });
-            compiled_jobs.insert(
-                concrete.id.clone(),
-                CompiledJob {
-                    id: concrete.id,
-                    working_dir,
-                    allowed_secrets: job.secrets.iter().cloned().collect(),
-                    runs_on: resolved_runs_on,
-                    paths: resolved_paths,
-                    paths_ignore: resolved_paths_ignore,
-                    sandbox: resolved_sandbox,
-                    artifacts,
-                    steps: compiled_steps,
+            // Statically validate step command forms, retries, and declared adapters before runtime.
+            if let Some(retry) = &job.retries {
+                retry.clone().into_policy()?;
+            }
+            for step in &job.steps {
+                compile_step_command(&template_id, step, &self.adapters)?;
+                if let Some(retry) = &step.retries {
+                    retry.clone().into_policy()?;
+                }
+            }
+            dynamic_templates.insert(
+                template_id.clone(),
+                DynamicJobTemplate {
+                    template_id,
+                    source_job_id,
+                    output_key,
+                    job: job.clone(),
+                    resolved_needs,
+                    workflow_env: self.env.clone(),
+                    default_timeout_ms: self.default_timeout_ms,
+                    adapters: self.adapters.clone(),
+                    default_sandbox: self.sandbox.clone(),
                 },
             );
         }
@@ -672,8 +690,207 @@ impl WorkflowDoc {
             adapters: self.adapters.clone(),
             triggers: self.triggers.clone(),
             jobs: compiled_jobs,
+            dynamic_templates,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_concrete_job(
+    job_id: &str,
+    title: String,
+    job: &WorkflowJob,
+    resolved_needs: &[String],
+    matrix_group: Option<String>,
+    matrix_values: BTreeMap<String, String>,
+    matrix_max_parallel: Option<u16>,
+    matrix_fail_fast: Option<bool>,
+    origin: JobOrigin,
+    workflow_env: &BTreeMap<String, String>,
+    default_timeout_ms: Option<u64>,
+    adapters: &BTreeMap<String, ExternalAdapterConfig>,
+    default_sandbox: Option<&SandboxSpec>,
+) -> Result<(DagJobSpec, CompiledJob), EngineError> {
+    if job.steps.is_empty() {
+        return Err(EngineError::new(format!(
+            "Workflow job {job_id:?} must define at least one step"
+        )));
+    }
+    let matrix_vals = &matrix_values;
+    let working_dir = match &job.working_dir {
+        Some(dir) => {
+            let resolved = interpolate_matrix(dir, matrix_vals);
+            validate_relative_working_dir(job_id, &resolved)?;
+            Some(resolved)
+        }
+        None => None,
+    };
+    let job_condition = match &job.if_expr {
+        Some(raw) => Some(Condition::parse(&interpolate_matrix(raw, matrix_vals))?),
+        None => None,
+    };
+    let job_retry = match &job.retries {
+        Some(retry) => retry.clone().into_policy()?,
+        None => RetryPolicy::none(),
+    };
+    let needs_set: BTreeSet<&str> = resolved_needs.iter().map(String::as_str).collect();
+
+    let artifacts = JobArtifactsSpec {
+        upload: job
+            .artifacts
+            .upload
+            .iter()
+            .map(|up| crate::artifact::ArtifactUploadSpec {
+                name: interpolate_matrix(&up.name, matrix_vals),
+                path: interpolate_matrix(&up.path, matrix_vals),
+                retention_days: up.retention_days,
+            })
+            .collect(),
+        download: job
+            .artifacts
+            .download
+            .iter()
+            .map(|dl| crate::artifact::ArtifactDownloadSpec {
+                from_job: interpolate_matrix(&dl.from_job, matrix_vals),
+                name: interpolate_matrix(&dl.name, matrix_vals),
+                into: interpolate_matrix(&dl.into, matrix_vals),
+            })
+            .collect(),
+    };
+    artifacts.validate(job_id)?;
+    let resolved_runs_on: Vec<String> = job
+        .runs_on
+        .iter()
+        .map(|label| interpolate_matrix(label, matrix_vals))
+        .collect();
+    validate_job_labels(&resolved_runs_on)?;
+    let resolved_paths: Vec<String> = job
+        .paths
+        .iter()
+        .map(|pattern| interpolate_matrix(pattern, matrix_vals))
+        .collect();
+    crate::impact::validate_job_path_filters(job_id, "paths", &resolved_paths)?;
+    let resolved_paths_ignore: Vec<String> = job
+        .paths_ignore
+        .iter()
+        .map(|pattern| interpolate_matrix(pattern, matrix_vals))
+        .collect();
+    crate::impact::validate_job_path_filters(job_id, "paths_ignore", &resolved_paths_ignore)?;
+    let mut resolved_sandbox = job
+        .sandbox
+        .clone()
+        .or_else(|| default_sandbox.cloned())
+        .unwrap_or_default();
+    if let Some(image) = resolved_sandbox.image.as_mut() {
+        *image = interpolate_matrix(image, matrix_vals);
+    }
+    if let Some(digest) = resolved_sandbox.image_digest.as_mut() {
+        *digest = interpolate_matrix(digest, matrix_vals);
+    }
+    resolved_sandbox.validate(false)?;
+    for dl in &artifacts.download {
+        if !needs_set.contains(dl.from_job.as_str()) {
+            return Err(EngineError::new(format!(
+                "Artifact download {:?} on job {job_id:?} references {:?}, which is not listed in `needs`",
+                dl.name, dl.from_job
+            )));
+        }
+    }
+
+    let mut protocol_steps = Vec::with_capacity(job.steps.len());
+    let mut compiled_steps = Vec::with_capacity(job.steps.len());
+    for step in &job.steps {
+        let interpolated_step = WorkflowStep {
+            id: step.id.clone(),
+            title: interpolate_matrix(&step.title, matrix_vals),
+            run: step
+                .run
+                .as_ref()
+                .map(|script| interpolate_matrix(script, matrix_vals)),
+            command: step.command.as_ref().map(|argv| {
+                argv.iter()
+                    .map(|arg| interpolate_matrix(arg, matrix_vals))
+                    .collect()
+            }),
+            adapter: step.adapter.clone(),
+            with: step
+                .with
+                .iter()
+                .map(|(k, v)| (k.clone(), interpolate_matrix(v, matrix_vals)))
+                .collect(),
+            if_expr: step
+                .if_expr
+                .as_ref()
+                .map(|raw| interpolate_matrix(raw, matrix_vals)),
+            retries: step.retries.clone(),
+            timeout_ms: step.timeout_ms,
+            env: step
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), interpolate_matrix(v, matrix_vals)))
+                .collect(),
+        };
+        let command = compile_step_command(job_id, &interpolated_step, adapters)?;
+        let step_condition = match &interpolated_step.if_expr {
+            Some(raw) => Some(Condition::parse(raw)?),
+            None => None,
+        };
+        let step_retry = match &interpolated_step.retries {
+            Some(retry) => retry.clone().into_policy()?,
+            None => RetryPolicy::none(),
+        };
+        let mut merged_env = workflow_env.clone();
+        for (k, v) in &job.env {
+            merged_env.insert(k.clone(), interpolate_matrix(v, matrix_vals));
+        }
+        merged_env.extend(interpolated_step.env);
+
+        protocol_steps.push(Step {
+            id: interpolated_step.id.clone(),
+            title: interpolated_step.title.clone(),
+        });
+        compiled_steps.push(CompiledStep {
+            id: interpolated_step.id,
+            title: interpolated_step.title,
+            command,
+            condition: step_condition,
+            retry: step_retry,
+            timeout_ms: interpolated_step
+                .timeout_ms
+                .or(job.timeout_ms)
+                .or(default_timeout_ms),
+            env: merged_env,
+        });
+    }
+
+    let dag_spec = DagJobSpec {
+        id: job_id.to_owned(),
+        title,
+        stage: job.stage.clone(),
+        is_test: job.is_test,
+        needs: resolved_needs.to_vec(),
+        condition: job_condition,
+        retry: job_retry,
+        steps: protocol_steps,
+        cases: Vec::new(),
+        matrix_group,
+        matrix_values,
+        matrix_max_parallel,
+        matrix_fail_fast,
+        origin,
+    };
+    let compiled_job = CompiledJob {
+        id: job_id.to_owned(),
+        working_dir,
+        allowed_secrets: job.secrets.iter().cloned().collect(),
+        runs_on: resolved_runs_on,
+        paths: resolved_paths,
+        paths_ignore: resolved_paths_ignore,
+        sandbox: resolved_sandbox,
+        artifacts,
+        steps: compiled_steps,
+    };
+    Ok((dag_spec, compiled_job))
 }
 
 fn check_workflow_size(input: &str) -> Result<(), EngineError> {
@@ -1063,5 +1280,185 @@ download = [{ from_job = "build", name = "bundle", into = "in/bundle" }]
                 .compile()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn compiles_and_expands_dynamic_matrix_from_output_and_rejects_hostile_payloads() {
+        use crate::{DagScheduler, JobOutcome, ScheduleAction, SchedulerOptions};
+        use kat0_pipeline_protocol::model::{JobOrigin, Status};
+        use kat0_pipeline_protocol::v3::{Event, RunState, SCHEMA_VERSION, TerminalStatus};
+
+        let toml_input = r#"
+schema_version = 1
+title = "Hybrid Monorepo"
+description = "Static plan -> dynamic test fan-out"
+
+[jobs.plan]
+title = "Detect Changed Crates"
+stage = "Plan"
+is_test = false
+steps = [{ id = "scan", title = "Scan workspace", run = "echo scan" }]
+
+[jobs.test_pkg]
+title = "Test ${{ matrix.pkg }}"
+stage = "Dynamic Test"
+needs = ["plan"]
+steps = [{ id = "run", title = "Cargo test ${{ matrix.pkg }}", run = "cargo test -p ${{ matrix.pkg }}" }]
+[jobs.test_pkg.matrix]
+from_output = "needs.plan.outputs.matrix"
+max_parallel = 2
+"#;
+        let doc = WorkflowDoc::parse_toml(toml_input).unwrap();
+        let compiled = doc.compile().unwrap();
+        assert_eq!(compiled.jobs.len(), 1);
+        assert!(compiled.jobs.contains_key("plan"));
+        assert_eq!(compiled.dynamic_templates.len(), 1);
+
+        let mut scheduler = DagScheduler::new(
+            compiled.plan.clone(),
+            SchedulerOptions {
+                max_workers: 4,
+                ..SchedulerOptions::default()
+            },
+        );
+        let mut state = RunState::start(Event::RunStarted {
+            schema_version: SCHEMA_VERSION,
+            definition: compiled.plan.definition().clone(),
+            workers: Some(4),
+        })
+        .unwrap();
+
+        let actions = scheduler.poll();
+        assert_eq!(
+            actions,
+            vec![ScheduleAction::Start {
+                job_id: "plan".into(),
+                attempt: 1,
+            }]
+        );
+        let mut outputs = BTreeMap::new();
+        let raw_payload = r#"{"include":[{"pkg":"protocol"},{"pkg":"engine"}]}"#;
+        outputs.insert("matrix".into(), raw_payload.into());
+        scheduler
+            .record_outcome(
+                "plan",
+                JobOutcome {
+                    status: Status::Passed,
+                    failure_kind: None,
+                    outputs,
+                },
+            )
+            .unwrap();
+        state
+            .apply(Event::JobStarted {
+                at_ms: 1,
+                job_id: "plan".into(),
+                attempt: Some(1),
+            })
+            .unwrap();
+        state
+            .apply(Event::JobFinished {
+                at_ms: 5,
+                job_id: "plan".into(),
+                status: TerminalStatus::Passed,
+                kind: None,
+                reason: None,
+            })
+            .unwrap();
+
+        let tpl = compiled.dynamic_templates.get("test_pkg").unwrap();
+        let outcome = scheduler
+            .expand_from_output("plan", tpl, raw_payload)
+            .unwrap();
+        assert_eq!(outcome.compiled_jobs.len(), 2);
+        let expected_sha = crate::sha256::hex_prefix(raw_payload.as_bytes(), 32);
+        assert_eq!(outcome.payload_sha256, expected_sha);
+
+        // Apply GraphExpanded into RunState and verify monotonic append + JobOrigin metadata.
+        state.apply(outcome.event.clone()).unwrap();
+        let snap = state.snapshot();
+        assert_eq!(snap.definition().columns.len(), 2);
+        assert_eq!(snap.definition().jobs().count(), 3);
+        for job in &snap.definition().columns[1].jobs {
+            assert_eq!(
+                job.origin,
+                JobOrigin::Dynamic {
+                    parent_job_id: "plan".into(),
+                    payload_sha256: expected_sha.clone(),
+                }
+            );
+        }
+
+        // Scheduler immediately dispatches the dynamically added jobs.
+        let dyn_actions = scheduler.poll();
+        assert_eq!(dyn_actions.len(), 2);
+        for act in &dyn_actions {
+            if let ScheduleAction::Start { job_id, .. } = act {
+                assert!(outcome.compiled_jobs.contains_key(job_id));
+                scheduler
+                    .record_outcome(
+                        job_id,
+                        JobOutcome {
+                            status: Status::Passed,
+                            failure_kind: None,
+                            outputs: BTreeMap::new(),
+                        },
+                    )
+                    .unwrap();
+            } else {
+                panic!("expected Start, got {act:?}");
+            }
+        }
+        assert!(scheduler.is_complete());
+
+        // Negative: unknown/injected command field in generator JSON must be rejected.
+        let injected = r#"{"include":[{"pkg":"a"}],"run":"rm -rf /"}"#;
+        assert!(scheduler.expand_from_output("plan", tpl, injected).is_err());
+
+        // Negative: non-string row value (e.g. nested object/array) must be rejected.
+        let bad_val = r#"[{"pkg":["evil"]}]"#;
+        assert!(scheduler.expand_from_output("plan", tpl, bad_val).is_err());
+
+        // Negative: static job depending on dynamic template must fail compilation.
+        let bad_dep = format!(
+            "{toml_input}\n[jobs.after]\ntitle = \"After\"\nstage = \"Deploy\"\nneeds = [\"test_pkg\"]\nsteps = [{{ id = \"s\", title = \"S\", run = \"echo x\" }}]\n"
+        );
+        assert!(
+            WorkflowDoc::parse_toml(&bad_dep)
+                .unwrap()
+                .compile()
+                .is_err()
+        );
+
+        // Negative: dynamic depth > 1 (dynamic template referencing another dynamic template).
+        let depth_gt_1 = format!(
+            "{toml_input}\n[jobs.second_dyn]\ntitle = \"Second\"\nstage = \"D2\"\nneeds = [\"test_pkg\"]\nsteps = [{{ id = \"s\", title = \"S\", run = \"echo x\" }}]\n[jobs.second_dyn.matrix]\nfrom_output = \"needs.test_pkg.outputs.more\"\n"
+        );
+        assert!(
+            WorkflowDoc::parse_toml(&depth_gt_1)
+                .unwrap()
+                .compile()
+                .is_err()
+        );
+
+        // Negative: exceeding MAX_DYNAMIC_EXPANSIONS_PER_RUN is rejected.
+        let mut sched2 = DagScheduler::new(compiled.plan.clone(), SchedulerOptions::default());
+        let _ = sched2.poll();
+        sched2
+            .record_outcome(
+                "plan",
+                JobOutcome {
+                    status: Status::Passed,
+                    failure_kind: None,
+                    outputs: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        for i in 0..kat0_pipeline_protocol::limits::MAX_DYNAMIC_EXPANSIONS_PER_RUN {
+            let p = format!(r#"[{{"pkg":"p{i}"}}]"#);
+            assert!(sched2.expand_from_output("plan", tpl, &p).is_ok());
+        }
+        let overflow = r#"[{"pkg":"overflow"}]"#;
+        assert!(sched2.expand_from_output("plan", tpl, overflow).is_err());
     }
 }

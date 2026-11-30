@@ -892,6 +892,7 @@ fn build_v3_events(
             cases: protocol_cases,
             matrix_group: None,
             matrix_values: BTreeMap::new(),
+            origin: kat0_pipeline_protocol::model::JobOrigin::Static,
         });
         normalized_suites.push(NormalizedSuite {
             job_id,

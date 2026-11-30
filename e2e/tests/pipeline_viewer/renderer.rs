@@ -54,6 +54,11 @@ impl Renderer {
             .await
     }
 
+    pub(super) async fn import_passed(&self, input: &Path) -> TestResult<PathBuf> {
+        self.report("import", Some(input), "Imported report: ", false)
+            .await
+    }
+
     pub(super) async fn import_failed(&self, input: &Path) -> TestResult<PathBuf> {
         self.report("import", Some(input), "Imported report: ", true)
             .await

@@ -3,7 +3,7 @@
 use std::{io, path::Path, time::Duration};
 
 use kat0_pipeline_protocol::{
-    limits::MAX_RUN_STARTED_LINE_BYTES,
+    limits::{MAX_GRAPH_EXPANDED_LINE_BYTES, MAX_RUN_STARTED_LINE_BYTES},
     v3::{Event, decode_line},
 };
 use tokio::{
@@ -21,7 +21,11 @@ const MAX_IPC_CONNECTIONS: usize = 32;
 #[cfg(any(unix, windows))]
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-const MAX_WIRE_LINE_BYTES: usize = MAX_RUN_STARTED_LINE_BYTES + 2;
+const MAX_WIRE_LINE_BYTES: usize = if MAX_GRAPH_EXPANDED_LINE_BYTES > MAX_RUN_STARTED_LINE_BYTES {
+    MAX_GRAPH_EXPANDED_LINE_BYTES
+} else {
+    MAX_RUN_STARTED_LINE_BYTES
+} + 2;
 const MAX_CONSECUTIVE_PROTOCOL_ERRORS: usize = 16;
 
 pub enum IncomingMessage {
