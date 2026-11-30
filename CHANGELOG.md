@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `fuzz/`: added `diagnostics_and_portability` libFuzzer target (11 targets total) covering `DiagnosticHint`, `PreflightSummary`, `validate_output_entry`, `check_portability`, and secret redaction invariants, plus permanent in-workspace adversarial fuzz-corpus regression tests in `kat0-pipeline-engine`.
+- `.github/workflows/release.yml`: upgraded multi-platform release automation to verify all 9 publishable crates (`LICENSE`, `README.md`, `< 10 MiB`) and build, smoke-test, package, and SHA-256-checksum all 4 binaries (`kat0-pipeline`, `kat0-pipeline-daemon`, `kat0-pipeline-hub`, and `kat0-pipeline-agent`) across Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`).
+
+### Changed
+
+- Updated `README.md`, `SECURITY.md`, and `docs/PROTOCOL.md` with the complete `1.0.0` hardening invariants, CLI commands (`init`, `check`, `output`, `export-ci`, `ingest`), SQLite `v3` schema, and frozen SemVer wire/schema compatibility contract.
+
 ## [0.12.0] - 2026-11-30
 
 ### Added

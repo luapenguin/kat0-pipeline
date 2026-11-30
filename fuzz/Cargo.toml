@@ -90,3 +90,10 @@ path = "fuzz_targets/sandbox_spec.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "diagnostics_and_portability"
+path = "fuzz_targets/diagnostics_and_portability.rs"
+test = false
+doc = false
+bench = false
