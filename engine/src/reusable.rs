@@ -449,6 +449,14 @@ fn resolve_recursive(
             if materialized.stage.is_none() {
                 materialized.stage = job.stage.clone();
             }
+            if materialized.paths.is_empty() && !job.paths.is_empty() {
+                materialized.paths = job.paths.clone();
+            }
+            if !job.paths_ignore.is_empty() {
+                materialized
+                    .paths_ignore
+                    .extend(job.paths_ignore.iter().cloned());
+            }
 
             expanded_jobs.insert(mapped_id, materialized);
             if expanded_jobs.len() > MAX_JOBS {
@@ -783,6 +791,16 @@ fn interpolate_job_inputs(
             .runs_on
             .iter()
             .map(|label| interpolate_inputs(label, inputs))
+            .collect(),
+        paths: job
+            .paths
+            .iter()
+            .map(|pattern| interpolate_inputs(pattern, inputs))
+            .collect(),
+        paths_ignore: job
+            .paths_ignore
+            .iter()
+            .map(|pattern| interpolate_inputs(pattern, inputs))
             .collect(),
         artifacts,
         steps,

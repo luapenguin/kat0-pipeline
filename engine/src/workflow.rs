@@ -168,6 +168,12 @@ pub struct WorkflowJob {
     /// Optional runner capability labels required for distributed dispatch (e.g. `["linux", "x86_64"]`).
     #[serde(default)]
     pub runs_on: Vec<String>,
+    /// Optional repository-relative POSIX path globs activating this job under `--changed-since`.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Optional repository-relative POSIX path globs ignored when evaluating `--changed-since`.
+    #[serde(default)]
+    pub paths_ignore: Vec<String>,
     /// Declarative artifact upload/download handoffs scoped to this job.
     #[serde(default)]
     pub artifacts: JobArtifactsSpec,
@@ -279,6 +285,10 @@ pub struct CompiledJob {
     pub allowed_secrets: BTreeSet<String>,
     /// Validated runner capability labels required when scheduled on distributed agents.
     pub runs_on: Vec<String>,
+    /// Validated repository-relative POSIX path globs activating this job under `--changed-since`.
+    pub paths: Vec<String>,
+    /// Validated repository-relative POSIX path globs ignored under `--changed-since`.
+    pub paths_ignore: Vec<String>,
     /// Validated artifact upload/download specifications for this job.
     pub artifacts: JobArtifactsSpec,
     /// Ordered compiled steps.
@@ -500,6 +510,22 @@ impl WorkflowDoc {
                 .map(|label| interpolate_matrix(label, matrix_vals))
                 .collect();
             validate_job_labels(&resolved_runs_on)?;
+            let resolved_paths: Vec<String> = job
+                .paths
+                .iter()
+                .map(|pattern| interpolate_matrix(pattern, matrix_vals))
+                .collect();
+            crate::impact::validate_job_path_filters(job_id, "paths", &resolved_paths)?;
+            let resolved_paths_ignore: Vec<String> = job
+                .paths_ignore
+                .iter()
+                .map(|pattern| interpolate_matrix(pattern, matrix_vals))
+                .collect();
+            crate::impact::validate_job_path_filters(
+                job_id,
+                "paths_ignore",
+                &resolved_paths_ignore,
+            )?;
             for dl in &artifacts.download {
                 if !needs_set.contains(dl.from_job.as_str()) {
                     return Err(EngineError::new(format!(
@@ -597,6 +623,8 @@ impl WorkflowDoc {
                     working_dir,
                     allowed_secrets: job.secrets.iter().cloned().collect(),
                     runs_on: resolved_runs_on,
+                    paths: resolved_paths,
+                    paths_ignore: resolved_paths_ignore,
                     artifacts,
                     steps: compiled_steps,
                 },

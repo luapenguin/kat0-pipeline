@@ -45,6 +45,7 @@
 
 pub mod adapter;
 pub mod artifact;
+pub mod ci_export;
 pub mod cron;
 pub mod dag;
 pub mod distributed;
@@ -52,6 +53,8 @@ pub mod error;
 pub mod expr;
 pub mod flaky;
 pub mod history;
+pub mod impact;
+pub mod ingest;
 pub mod matrix;
 pub mod merge;
 pub mod rerun;
@@ -73,6 +76,10 @@ pub use artifact::{
     ArtifactDescriptor, ArtifactDownloadSpec, ArtifactPutRequest, ArtifactQuota, ArtifactStore,
     ArtifactUploadSpec, JobArtifactsSpec, validate_artifact_name, validate_safe_rel_path,
     validate_sha256_hex,
+};
+pub use ci_export::{
+    CiExportOptions, CiProvider, DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER, InitTemplate,
+    export_ci_yaml, render_init_template,
 };
 pub use cron::{
     CronSchedule, CronTriggerSpec, MisfirePolicy, OverlapPolicy, parse_timezone_offset,
@@ -96,6 +103,11 @@ pub use history::{
     CaseRunRecord, CaseStatusChange, DurationDelta, HistoryDiff, HistoryFilter, JobRunRecord,
     RunDetail, RunRecord, compute_history_diff,
 };
+pub use impact::{
+    ImpactSelection, compute_impact_selection, expand_transitive_needs, validate_changed_paths,
+    validate_job_path_filters,
+};
+pub use ingest::{IngestFormat, IngestOptions, ingest_report, ingest_report_ndjson};
 pub use kat0_pipeline_protocol as protocol;
 pub use matrix::{ExpandedMatrixEntry, MatrixSpec, interpolate_matrix};
 pub use merge::merge_snapshots;

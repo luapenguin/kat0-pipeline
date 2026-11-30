@@ -23,7 +23,7 @@ pub const SCHEMA_VERSION: u32 = 2;
 pub struct WireError(String);
 
 impl WireError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 }
