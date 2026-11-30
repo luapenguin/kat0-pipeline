@@ -137,3 +137,9 @@ pub const MAX_LEASE_EVENT_BATCH: usize = 128;
 pub const DEFAULT_LEASE_TTL_MS: u64 = 30_000;
 /// Default agent heartbeat interval in milliseconds.
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 5_000;
+/// Maximum number of changed repository paths accepted for impact filtering (`--changed-since`).
+pub const MAX_CHANGED_PATHS: usize = 4_096;
+/// Maximum byte size accepted for an external test runner report ingested into NDJSON v3 (4 MiB).
+pub const MAX_INGEST_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of failed entries included in a compact [`crate::model::PreflightSummary`].
+pub const MAX_PREFLIGHT_SUMMARY_FAILURES: usize = 64;

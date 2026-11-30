@@ -37,6 +37,8 @@ OPTIONS:
     --shard-strategy <MODE>     Sharding strategy: hash (default), round-robin, or duration
     --shard-timings <SNAPSHOT>  Prior v2 snapshot JSON supplying durations for --shard-strategy duration
     --rerun-failed <SNAPSHOT>   Rerun only failed/cancelled jobs from a prior v2 snapshot (or `latest` with --history-db)
+    --changed-since <GIT_REF>   Run only jobs impacted by files changed since <GIT_REF> (preserving transitive needs)
+    --json                      Emit compact pre-flight JSON summary to stdout (ideal for CI scripts and AI agents)
     --artifact-store <DIR>      Directory for the local content-addressed artifact store (CAS)
     --lockfile <FILE>           SHA-256 lockfile pinning reusable workflows (defaults to .kat0/workflows.lock if present)
     --history-db <PATH>         Persist run metrics/audit into SQLite history DB (e.g. .kat0/history.db; stateless if omitted)
@@ -67,6 +69,8 @@ pub(super) struct ExecCommand {
     pub(super) shard_strategy: ShardStrategy,
     pub(super) shard_timings: Option<PathBuf>,
     pub(super) rerun_failed: Option<PathBuf>,
+    pub(super) changed_since: Option<String>,
+    pub(super) json_output: bool,
     pub(super) artifact_store: Option<PathBuf>,
     pub(super) lockfile_path: Option<PathBuf>,
     pub(super) history_db: Option<PathBuf>,
@@ -93,6 +97,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
     let mut shard_strategy = ShardStrategy::ConsistentHash;
     let mut shard_timings: Option<PathBuf> = None;
     let mut rerun_failed: Option<PathBuf> = None;
+    let mut changed_since: Option<String> = None;
+    let mut json_output = false;
     let mut artifact_store: Option<PathBuf> = None;
     let mut lockfile_path: Option<PathBuf> = None;
     let mut history_db: Option<PathBuf> = None;
@@ -186,6 +192,19 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
                     .ok_or_else(|| "Missing snapshot path for --rerun-failed".to_owned())?;
                 rerun_failed = Some(PathBuf::from(value));
                 index += 2;
+            }
+            Some("--changed-since") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing Git ref after --changed-since".to_owned())?;
+                validate_git_ref(raw)?;
+                changed_since = Some(raw.to_owned());
+                index += 2;
+            }
+            Some("--json") => {
+                json_output = true;
+                index += 1;
             }
             Some("--artifact-store") => {
                 let value = args
@@ -366,6 +385,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
         shard_strategy,
         shard_timings,
         rerun_failed,
+        changed_since,
+        json_output,
         artifact_store,
         lockfile_path,
         history_db,
@@ -395,6 +416,8 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
     options.shard_strategy = parsed.shard_strategy;
     options.shard_timings = parsed.shard_timings;
     options.rerun_failed = parsed.rerun_failed;
+    options.changed_since = parsed.changed_since;
+    options.json_output = parsed.json_output;
     options.artifact_store = parsed.artifact_store;
     options.lockfile_path = parsed.lockfile_path;
     options.history_db = parsed.history_db;
@@ -442,6 +465,23 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
     exec::execute(options).await
 }
 
+fn validate_git_ref(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 256 {
+        return Err("--changed-since ref must be 1..=256 bytes".to_owned());
+    }
+    if raw.starts_with('-') {
+        return Err(format!(
+            "Invalid --changed-since ref {raw:?}: cannot start with '-'"
+        ));
+    }
+    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(format!(
+            "Invalid --changed-since ref {raw:?}: cannot contain whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_event_kv(key: &str, value: &str) -> Result<(), String> {
     if key.is_empty()
         || key.len() > 64
@@ -483,6 +523,9 @@ mod tests {
             "--fail-fast",
             "--var",
             "env=staging",
+            "--changed-since",
+            "origin/main",
+            "--json",
             "--output-dir",
             "/tmp/out",
             "kat0-pipeline.toml",
@@ -494,12 +537,16 @@ mod tests {
         assert!(parsed.no_open);
         assert_eq!(parsed.workers, Some(3));
         assert!(parsed.fail_fast);
+        assert_eq!(parsed.changed_since.as_deref(), Some("origin/main"));
+        assert!(parsed.json_output);
         assert_eq!(parsed.vars.get("env").map(String::as_str), Some("staging"));
         assert_eq!(parsed.workflow_path, PathBuf::from("kat0-pipeline.toml"));
 
         assert!(parse(&os(&[])).is_err());
         assert!(parse(&os(&["--workers", "0", "a.toml"])).is_err());
         assert!(parse(&os(&["--var", "noequals", "a.toml"])).is_err());
+        assert!(parse(&os(&["--changed-since", "--upload-pack=evil", "a.toml"])).is_err());
+        assert!(parse(&os(&["--changed-since", "bad ref", "a.toml"])).is_err());
         assert!(parse(&os(&["--report-dir", "a", "--output-dir", "b", "c.toml"])).is_err());
     }
 }

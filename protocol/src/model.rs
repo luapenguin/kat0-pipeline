@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     limits::{
         MAX_CASES_PER_JOB, MAX_COLUMNS, MAX_ID_BYTES, MAX_JOBS, MAX_MATRIX_AXES,
-        MAX_MATRIX_KEY_BYTES, MAX_MATRIX_VALUE_BYTES, MAX_STEPS_PER_CONTAINER, MAX_TOTAL_CASES,
-        MAX_TOTAL_STEPS,
+        MAX_MATRIX_KEY_BYTES, MAX_MATRIX_VALUE_BYTES, MAX_PREFLIGHT_SUMMARY_FAILURES,
+        MAX_STEPS_PER_CONTAINER, MAX_TOTAL_CASES, MAX_TOTAL_STEPS,
     },
     v2::{WireError, validate_snapshot},
 };
@@ -845,6 +845,143 @@ impl Snapshot {
     }
 }
 
+/// Current schema version for compact pre-flight JSON summaries (`--json`).
+pub const PREFLIGHT_SUMMARY_SCHEMA_VERSION: u32 = 1;
+
+/// Compact failure entry emitted inside [`PreflightSummary`] for humans and AI agents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreflightFailure {
+    /// Failing job identifier.
+    pub job_id: String,
+    /// Display title of the failing job.
+    pub job_title: String,
+    /// Optional failing nested case identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    /// Optional display title of the failing nested case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_title: Option<String>,
+    /// Optional failing step identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// Optional display title of the failing step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_title: Option<String>,
+    /// Typed failure category.
+    pub kind: FailureKind,
+    /// Duration of the failing item in milliseconds, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Compact, deterministic pre-flight JSON summary designed for local inner loops and AI agents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreflightSummary {
+    /// Compact pre-flight summary schema version; must equal [`PREFLIGHT_SUMMARY_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Pipeline display title.
+    pub title: String,
+    /// Terminal run status.
+    pub status: Status,
+    /// Total elapsed wall-clock duration in milliseconds.
+    pub elapsed_ms: u64,
+    /// Total jobs in the pipeline definition.
+    pub jobs_total: usize,
+    /// Jobs that passed.
+    pub jobs_passed: usize,
+    /// Jobs that failed.
+    pub jobs_failed: usize,
+    /// Jobs that were skipped.
+    pub jobs_skipped: usize,
+    /// Jobs that were cancelled.
+    pub jobs_cancelled: usize,
+    /// Total test cases (or flat test jobs).
+    pub cases_total: usize,
+    /// Passing test cases.
+    pub cases_passed: usize,
+    /// Failing test cases.
+    pub cases_failed: usize,
+    /// Skipped test cases.
+    pub cases_skipped: usize,
+    /// Flaky test cases (passed after retry).
+    pub cases_flaky: usize,
+    /// Bounded list of failed jobs, cases, or steps (`<= MAX_PREFLIGHT_SUMMARY_FAILURES`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<PreflightFailure>,
+    /// Count of additional failures omitted due to [`MAX_PREFLIGHT_SUMMARY_FAILURES`].
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub failures_truncated: usize,
+    /// Exact command to re-run only failed/cancelled jobs when the run did not pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_command: Option<String>,
+    /// Path to the persisted `snapshot.json` artifact, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    /// Path to the persisted standalone offline `index.html` report, when generated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+impl PreflightSummary {
+    /// Validates schema version and protocol bounds on this [`PreflightSummary`].
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.schema_version != PREFLIGHT_SUMMARY_SCHEMA_VERSION {
+            return Err(WireError::new(format!(
+                "Expected preflight summary schema_version {PREFLIGHT_SUMMARY_SCHEMA_VERSION}, got {}",
+                self.schema_version
+            )));
+        }
+        if self.failures.len() > MAX_PREFLIGHT_SUMMARY_FAILURES {
+            return Err(WireError::new(format!(
+                "Preflight summary exceeds maximum of {MAX_PREFLIGHT_SUMMARY_FAILURES} failures"
+            )));
+        }
+        for failure in &self.failures {
+            if !valid_id(&failure.job_id) {
+                return Err(WireError::new(format!(
+                    "Invalid failing job_id {:?} in preflight summary",
+                    failure.job_id
+                )));
+            }
+            if let Some(case_id) = &failure.case_id
+                && !valid_id(case_id)
+            {
+                return Err(WireError::new(format!(
+                    "Invalid failing case_id {case_id:?} in preflight summary"
+                )));
+            }
+            if let Some(step_id) = &failure.step_id
+                && !valid_id(step_id)
+            {
+                return Err(WireError::new(format!(
+                    "Invalid failing step_id {step_id:?} in preflight summary"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses and validates a [`PreflightSummary`] from JSON while enforcing `deny_unknown_fields`
+    /// and [`MAX_PREFLIGHT_SUMMARY_FAILURES`].
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, WireError> {
+        let summary: Self = serde_json::from_slice(bytes)?;
+        summary.validate()?;
+        Ok(summary)
+    }
+
+    /// Encodes this [`PreflightSummary`] as compact single-line JSON after validation.
+    pub fn encode_json(&self) -> Result<String, WireError> {
+        self.validate()?;
+        Ok(serde_json::to_string(self)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1320,5 +1457,74 @@ mod tests {
         // Missing job state must be rejected.
         let missing_job = Snapshot::from_parts(def, Status::Passed, 100, BTreeMap::new());
         assert!(missing_job.is_err());
+    }
+
+    #[test]
+    fn preflight_summary_round_trips_and_enforces_limits_and_unknown_fields() {
+        let summary = PreflightSummary {
+            schema_version: PREFLIGHT_SUMMARY_SCHEMA_VERSION,
+            title: "CI".into(),
+            status: Status::Failed,
+            elapsed_ms: 420,
+            jobs_total: 2,
+            jobs_passed: 1,
+            jobs_failed: 1,
+            jobs_skipped: 0,
+            jobs_cancelled: 0,
+            cases_total: 2,
+            cases_passed: 1,
+            cases_failed: 1,
+            cases_skipped: 0,
+            cases_flaky: 0,
+            failures: vec![PreflightFailure {
+                job_id: "unit-tests".into(),
+                job_title: "Unit tests".into(),
+                case_id: None,
+                case_title: None,
+                step_id: Some("check".into()),
+                step_title: Some("Check".into()),
+                kind: FailureKind::Assertion,
+                duration_ms: Some(120),
+            }],
+            failures_truncated: 0,
+            rerun_command: Some(
+                "kat0-pipeline exec --history-db .kat0/history.db --rerun-failed latest kat0-pipeline.toml"
+                    .into(),
+            ),
+            snapshot_path: Some("out/snapshot.json".into()),
+            report_path: Some("out/index.html".into()),
+        };
+
+        let encoded = summary.encode_json().unwrap();
+        assert!(!encoded.contains('\n'));
+        assert_eq!(
+            PreflightSummary::decode_json(encoded.as_bytes()).unwrap(),
+            summary
+        );
+
+        // Reject unknown fields (deny_unknown_fields).
+        let with_unknown = encoded.replace("\"elapsed_ms\":420", "\"elapsed_ms\":420,\"extra\":1");
+        assert!(PreflightSummary::decode_json(with_unknown.as_bytes()).is_err());
+
+        // Reject wrong schema version.
+        let mut wrong_version = summary.clone();
+        wrong_version.schema_version = 99;
+        assert!(wrong_version.validate().is_err());
+
+        // Reject exceeding MAX_PREFLIGHT_SUMMARY_FAILURES.
+        let mut too_many = summary;
+        too_many.failures = (0..=MAX_PREFLIGHT_SUMMARY_FAILURES)
+            .map(|idx| PreflightFailure {
+                job_id: format!("job-{idx}"),
+                job_title: format!("Job {idx}"),
+                case_id: None,
+                case_title: None,
+                step_id: None,
+                step_title: None,
+                kind: FailureKind::Execution,
+                duration_ms: None,
+            })
+            .collect();
+        assert!(too_many.validate().is_err());
     }
 }

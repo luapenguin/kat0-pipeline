@@ -9,7 +9,7 @@ readme.workspace = true
 description = "Live terminal and browser pipeline runner and standalone HTML report generator"
 keywords = ["pipeline", "testing", "cli", "e2e", "sse"]
 categories = ["command-line-utilities", "development-tools::testing"]
-include = ["Cargo.toml", "LICENSE", "src/**", "assets/**", "fixtures/**"]
+include = ["Cargo.toml", "LICENSE", "src/**", "tests/**", "assets/**", "fixtures/**"]
 
 [[bin]]
 name = "kat0-pipeline"

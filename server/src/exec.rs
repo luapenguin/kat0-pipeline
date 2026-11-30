@@ -21,11 +21,12 @@ use kat0_pipeline_engine::{
     EvalContext, ExternalAdapterConfig, JobOutcome, ScheduleAction, SchedulerOptions,
     SecretAuditRecord, SecretRedactor, SecretString, ShardItem, ShardSpec, ShardStrategy,
     StepCommand, WorkflowDoc, WorkflowLockfile, WorkflowSource, assign_shard,
-    compute_rerun_plan_for_dag, durations_from_snapshot, normalize_workflow_ref, resolve_workflow,
+    compute_impact_selection, compute_rerun_plan_for_dag, durations_from_snapshot,
+    expand_transitive_needs, normalize_workflow_ref, resolve_workflow,
 };
 use kat0_pipeline_protocol::{
-    limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_WORKFLOW_BYTES},
-    model::{FailureKind as ProtocolFailureKind, SkipReason, Status},
+    limits::{MAX_CHANGED_PATHS, MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_WORKFLOW_BYTES},
+    model::{FailureKind as ProtocolFailureKind, PreflightSummary, SkipReason, Status},
     v3::{Event, RunOutcome, RunState, SCHEMA_VERSION, TerminalStatus},
 };
 use kat0_pipeline_store::{
@@ -71,6 +72,8 @@ pub struct ExecOptions {
     pub shard_strategy: ShardStrategy,
     pub shard_timings: Option<PathBuf>,
     pub rerun_failed: Option<PathBuf>,
+    pub changed_since: Option<String>,
+    pub json_output: bool,
     pub artifact_store: Option<PathBuf>,
     pub lockfile_path: Option<PathBuf>,
     pub history_db: Option<PathBuf>,
@@ -102,6 +105,8 @@ impl ExecOptions {
             shard_strategy: ShardStrategy::ConsistentHash,
             shard_timings: None,
             rerun_failed: None,
+            changed_since: None,
+            json_output: false,
             artifact_store: None,
             lockfile_path: None,
             history_db: None,
@@ -216,7 +221,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     let run_started_unix_ms = current_unix_ms();
     let run_id = format!("run-{run_started_unix_ms}");
     let external_adapters = Arc::new(workflow.adapters.clone());
-    let (parent_run_id, selected_jobs) = match &options.rerun_failed {
+    let (parent_run_id, mut selected_jobs) = match &options.rerun_failed {
         Some(target) => {
             let (parent_id, prev_path) = if target.as_os_str() == "latest" {
                 let store = history_store.as_ref().ok_or(
@@ -241,6 +246,20 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         }
         None => (None, None),
     };
+    if let Some(git_ref) = &options.changed_since {
+        let changed_paths = resolve_changed_paths(&workspace_root, git_ref).await?;
+        let impact = compute_impact_selection(&workflow, &changed_paths)?;
+        selected_jobs = Some(match selected_jobs {
+            Some(existing) => {
+                let intersection: BTreeSet<String> = existing
+                    .intersection(&impact.selected_jobs)
+                    .cloned()
+                    .collect();
+                expand_transitive_needs(&workflow, &intersection)
+            }
+            None => impact.selected_jobs,
+        });
+    }
     let shard_excluded_jobs = resolve_shard_exclusions(
         &workflow.plan,
         options.shard,
@@ -272,9 +291,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     };
     let state = RunState::start(start_event)?;
 
-    let mut terminal = options
-        .ui
-        .uses_terminal()
+    let mut terminal = (!options.json_output && options.ui.uses_terminal())
         .then(|| TerminalPresenter::stdout_with_options(options.verbose));
     if let Some(term) = terminal.as_mut() {
         term.on_start(&state);
@@ -323,6 +340,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         workspace_root,
         started_at,
         shutdown_grace: options.shutdown_grace,
+        json_output: options.json_output,
         external_adapters,
         artifact_store,
         secret_provider,
@@ -573,7 +591,17 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         Err(combined.into())
     };
 
-    if let Some(term) = &mut terminal {
+    if options.json_output {
+        let json_line = build_redacted_preflight_json(
+            &state,
+            &options.workflow_path,
+            options.history_db.as_deref(),
+            &snapshot_path,
+            published_html.as_deref(),
+            &redactor,
+        )?;
+        println!("{json_line}");
+    } else if let Some(term) = &mut terminal {
         term.on_finish(&state, published_html.as_deref());
     } else if let Some(path) = &published_html {
         println!("Report: {}", path.display());
@@ -609,6 +637,7 @@ struct JobRuntimeContext {
     workspace_root: PathBuf,
     started_at: Instant,
     shutdown_grace: Duration,
+    json_output: bool,
     external_adapters: Arc<BTreeMap<String, ExternalAdapterConfig>>,
     artifact_store: Option<Arc<LocalCasStore>>,
     secret_provider: Arc<ChainedSecretProvider>,
@@ -942,11 +971,12 @@ async fn run_single_step(
     };
 
     let scrub_stdio = !job_secret_env.is_empty();
+    let pipe_stdout = scrub_stdio || runtime.json_output;
     cmd.current_dir(cwd)
         .env(JOB_OUTPUT_ENV, output_path)
         .envs(&merged_env)
         .stdin(Stdio::null())
-        .stdout(if scrub_stdio {
+        .stdout(if pipe_stdout {
             Stdio::piped()
         } else {
             Stdio::inherit()
@@ -964,10 +994,11 @@ async fn run_single_step(
         Err(_) => return StepRunOutcome::Failed(ProtocolFailureKind::Startup),
     };
 
+    let route_stdout_to_stderr = runtime.json_output;
     let stdout_pump = child.stdout.take().map(|out| {
         let redactor = Arc::clone(&runtime.redactor);
         tokio::spawn(async move {
-            pump_redacted_stream(out, redactor, false).await;
+            pump_redacted_stream(out, redactor, route_stdout_to_stderr).await;
         })
     });
     let stderr_pump = child.stderr.take().map(|err| {
@@ -1324,6 +1355,132 @@ fn status_to_terminal(status: Status) -> TerminalStatus {
         Status::Skipped => TerminalStatus::Skipped,
         Status::Cancelled => TerminalStatus::Cancelled,
         _ => TerminalStatus::Failed,
+    }
+}
+
+/// Runs `git diff --name-only --relative --no-renames <git_ref> --` without a shell, enforcing
+/// [`MAX_CHANGED_PATHS`] and rejecting invalid Git refs.
+async fn resolve_changed_paths(
+    workspace_root: &Path,
+    git_ref: &str,
+) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+    if git_ref.is_empty()
+        || git_ref.len() > 256
+        || git_ref.starts_with('-')
+        || git_ref
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(format!("Invalid --changed-since Git ref {git_ref:?}").into());
+    }
+
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args([
+            "diff",
+            "--name-only",
+            "--relative",
+            "--no-renames",
+            git_ref,
+            "--",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| format!("Failed to run `git diff` for --changed-since: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`git diff --name-only {git_ref}` failed ({}): {}",
+            output.status,
+            stderr.trim()
+        )
+        .into());
+    }
+
+    let max_bytes = MAX_CHANGED_PATHS.saturating_mul(1024);
+    if output.stdout.len() > max_bytes {
+        return Err(format!(
+            "`git diff` output exceeds bounded limit for --changed-since ({max_bytes} bytes)"
+        )
+        .into());
+    }
+
+    let text = String::from_utf8(output.stdout)
+        .map_err(|err| format!("`git diff` output is not valid UTF-8: {err}"))?;
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if paths.len() >= MAX_CHANGED_PATHS {
+            return Err(
+                format!("`git diff` returned more than {MAX_CHANGED_PATHS} changed paths").into(),
+            );
+        }
+        paths.push(trimmed.replace('\\', "/"));
+    }
+    Ok(paths)
+}
+
+fn build_redacted_preflight_json(
+    state: &RunState,
+    workflow_path: &Path,
+    history_db: Option<&Path>,
+    snapshot_path: &Path,
+    published_html: Option<&Path>,
+    redactor: &Arc<Mutex<SecretRedactor>>,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let rerun_command = if state.snapshot().status != Status::Passed {
+        let workflow_display = workflow_path.display();
+        Some(match history_db {
+            Some(db_path) => format!(
+                "kat0-pipeline exec --history-db {} --rerun-failed latest {workflow_display}",
+                db_path.display()
+            ),
+            None => format!(
+                "kat0-pipeline exec --rerun-failed {} {workflow_display}",
+                snapshot_path.display()
+            ),
+        })
+    } else {
+        None
+    };
+
+    let mut summary = state.preflight_summary(
+        rerun_command,
+        Some(snapshot_path.display().to_string()),
+        published_html.map(|path| path.display().to_string()),
+    );
+    redact_preflight_summary(&mut summary, redactor);
+    let encoded = summary.encode_json()?;
+    Ok(encoded)
+}
+
+fn redact_preflight_summary(summary: &mut PreflightSummary, redactor: &Arc<Mutex<SecretRedactor>>) {
+    summary.title = scrub_with_redactor(redactor, &summary.title);
+    if let Some(cmd) = summary.rerun_command.as_mut() {
+        *cmd = scrub_with_redactor(redactor, cmd);
+    }
+    if let Some(path) = summary.snapshot_path.as_mut() {
+        *path = scrub_with_redactor(redactor, path);
+    }
+    if let Some(path) = summary.report_path.as_mut() {
+        *path = scrub_with_redactor(redactor, path);
+    }
+    for failure in &mut summary.failures {
+        failure.job_title = scrub_with_redactor(redactor, &failure.job_title);
+        if let Some(title) = failure.case_title.as_mut() {
+            *title = scrub_with_redactor(redactor, title);
+        }
+        if let Some(title) = failure.step_title.as_mut() {
+            *title = scrub_with_redactor(redactor, title);
+        }
     }
 }
 
@@ -1900,6 +2057,193 @@ steps = [
                 .flaky_cases
                 .iter()
                 .any(|c| c.job_id == "verify_redacted" && c.flake_score >= 0.5)
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_changed_since_preserves_transitive_needs_and_skips_unrelated_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Initialize a minimal local git repository with two tracked packages.
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "kat0")
+                .env("GIT_AUTHOR_EMAIL", "kat0@example.com")
+                .env("GIT_COMMITTER_NAME", "kat0")
+                .env("GIT_COMMITTER_EMAIL", "kat0@example.com")
+                .status()
+                .expect("git must be available");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        std_fs::create_dir_all(root.join("crates/core")).unwrap();
+        std_fs::create_dir_all(root.join("crates/web")).unwrap();
+        std_fs::create_dir_all(root.join("docs")).unwrap();
+        std_fs::write(root.join("crates/core/lib.rs"), "pub fn a() {}\n").unwrap();
+        std_fs::write(root.join("crates/web/app.rs"), "pub fn b() {}\n").unwrap();
+        std_fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
+
+        let workflow_path = root.join("kat0-pipeline.toml");
+        std_fs::write(
+            &workflow_path,
+            r#"
+schema_version = 1
+title = "Impact DAG"
+description = "Test --changed-since transitive needs"
+
+[jobs.setup]
+title = "Setup"
+paths = ["Cargo.toml"]
+steps = [{ id = "prep", title = "Prep", run = "echo setup" }]
+
+[jobs.core]
+title = "Core"
+needs = ["setup"]
+paths = ["crates/core/**"]
+steps = [{ id = "core-step", title = "Core check", run = "echo core" }]
+
+[jobs.web]
+title = "Web"
+needs = ["core"]
+paths = ["crates/web/**"]
+steps = [{ id = "web-step", title = "Web check", run = "echo web" }]
+
+[jobs.docs]
+title = "Docs"
+paths = ["docs/**"]
+steps = [{ id = "docs-step", title = "Docs check", run = "echo docs" }]
+"#,
+        )
+        .unwrap();
+
+        run_git(&["init", "-q"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+
+        // Modify only crates/web/app.rs so `web` is directly impacted, pulling in `core` and `setup`
+        // transitively while leaving `docs` skipped.
+        std_fs::write(
+            root.join("crates/web/app.rs"),
+            "pub fn b() { /* changed */ }\n",
+        )
+        .unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let report_dir = out_dir.path().join("report");
+        let mut opts =
+            ExecOptions::with_output(workflow_path, OutputTarget::FlatDir(report_dir.clone()));
+        opts.write_html = false;
+        opts.changed_since = Some("HEAD".to_owned());
+
+        execute(opts).await.unwrap();
+
+        let snap_bytes = std_fs::read(report_dir.join("snapshot.json")).unwrap();
+        let snapshot = v2::decode(&snap_bytes).unwrap();
+        assert_eq!(snapshot.status, Status::Passed);
+        assert_eq!(snapshot.job_status("setup"), Some(Status::Passed));
+        assert_eq!(snapshot.job_status("core"), Some(Status::Passed));
+        assert_eq!(snapshot.job_status("web"), Some(Status::Passed));
+        assert_eq!(snapshot.job_status("docs"), Some(Status::Skipped));
+    }
+
+    #[test]
+    fn preflight_json_redacts_secrets_and_includes_rerun_latest_command() {
+        let secret_val = "s3cr3t-tok3n-\"quoted\"-998877";
+        let def = kat0_pipeline_protocol::builder::PipelineBuilder::new(
+            format!("Verify {secret_val}"),
+            "Pre-flight",
+        )
+        .stage("Test", |stage| {
+            stage.test_job("api", "API suite", |job| {
+                job.step("auth", format!("Check {secret_val}"));
+            });
+        })
+        .build()
+        .unwrap();
+
+        let mut state = RunState::start(Event::RunStarted {
+            schema_version: SCHEMA_VERSION,
+            definition: def,
+            workers: Some(1),
+        })
+        .unwrap();
+        state
+            .apply(Event::JobStarted {
+                job_id: "api".into(),
+                at_ms: 0,
+                attempt: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::StepStarted {
+                job_id: "api".into(),
+                case_id: None,
+                step_id: "auth".into(),
+                title: None,
+                at_ms: 10,
+                attempt: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::StepFinished {
+                job_id: "api".into(),
+                case_id: None,
+                step_id: "auth".into(),
+                status: TerminalStatus::Failed,
+                at_ms: 95,
+                kind: Some(ProtocolFailureKind::Assertion),
+                reason: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::JobFinished {
+                job_id: "api".into(),
+                status: TerminalStatus::Failed,
+                at_ms: 100,
+                kind: Some(ProtocolFailureKind::Assertion),
+                reason: None,
+            })
+            .unwrap();
+        state
+            .apply(Event::RunFinished {
+                status: RunOutcome::Failed,
+                elapsed_ms: 105,
+            })
+            .unwrap();
+
+        let mut redactor_inner = SecretRedactor::new();
+        redactor_inner.register(&SecretString::new(secret_val.to_owned()));
+        let redactor = Arc::new(Mutex::new(redactor_inner));
+
+        let json = build_redacted_preflight_json(
+            &state,
+            Path::new("kat0-pipeline.toml"),
+            Some(Path::new(".kat0/history.db")),
+            Path::new("out/snapshot.json"),
+            Some(Path::new("out/index.html")),
+            &redactor,
+        )
+        .unwrap();
+
+        assert!(
+            !json.contains(secret_val),
+            "secret leaked into --json preflight summary: {json}"
+        );
+        let decoded = PreflightSummary::decode_json(json.as_bytes()).unwrap();
+        assert_eq!(decoded.status, Status::Failed);
+        assert_eq!(decoded.failures.len(), 1);
+        assert_eq!(decoded.failures[0].step_id.as_deref(), Some("auth"));
+        assert_eq!(decoded.failures[0].kind, ProtocolFailureKind::Assertion);
+        assert_eq!(decoded.failures[0].duration_ms, Some(85));
+        assert!(
+            decoded
+                .rerun_command
+                .as_deref()
+                .unwrap()
+                .contains("--rerun-failed latest")
         );
     }
 }
