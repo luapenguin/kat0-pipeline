@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-29
+
+### Added
+
+- Opt-in ephemeral sandboxes for local and distributed workflow jobs, with support for Podman, Docker, MicroSandbox, and Apptainer. Native execution remains the default.
+- Optional SHA-256 image pinning for sandbox profiles. `kat0-pipeline exec --strict-digests` requires an explicit `image_digest` on every non-native profile.
+
 ## [0.9.0] - 2026-11-29
 
 ### Added
