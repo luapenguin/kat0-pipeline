@@ -144,6 +144,6 @@ pub use trigger::{
 };
 pub use workflow::{
     CompiledJob, CompiledStep, CompiledWorkflow, DynamicJobTemplate, ExpandedDynamicBatch,
-    StepCommand, WORKFLOW_SCHEMA_VERSION, WorkflowDoc, WorkflowFormat, WorkflowJob, WorkflowRetry,
-    WorkflowStep,
+    PortabilityIssue, StepCommand, WORKFLOW_SCHEMA_VERSION, WorkflowDoc, WorkflowFormat,
+    WorkflowJob, WorkflowRetry, WorkflowStep, check_portability, validate_output_entry,
 };

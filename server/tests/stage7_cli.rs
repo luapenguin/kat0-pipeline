@@ -198,3 +198,101 @@ fn cli_ingest_translates_junit_xml_to_ndjson_stdout() {
     assert!(stdout.contains("\"type\":\"run_started\""));
     assert!(stdout.contains("\"type\":\"run_finished\""));
 }
+
+#[test]
+fn cli_check_strict_portable_and_output_set_work_cross_platform() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. `output set --file` writes validated KEY=VALUE without shell redirection.
+    let out_file = root.join("output.env");
+    let out_ok = Command::new(kat0_bin())
+        .args([
+            "output",
+            "set",
+            "--file",
+            out_file.to_str().unwrap(),
+            "matrix",
+            r#"{"include":[{"pkg":"alpha"}]}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "output set failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&out_file).unwrap().trim(),
+        r#"matrix={"include":[{"pkg":"alpha"}]}"#
+    );
+
+    // 2. Portable workflow using `kat0-pipeline output set` passes `check --strict-portable --json`.
+    let portable_wf = root.join("portable.toml");
+    fs::write(
+        &portable_wf,
+        r#"
+schema_version = 1
+title = "Portable Workflow"
+
+[jobs.plan]
+title = "Plan"
+steps = [
+  { id = "emit", title = "Emit", command = ["kat0-pipeline", "output", "set", "matrix", "{\"include\":[{\"pkg\":\"a\"}]}"] }
+]
+"#,
+    )
+    .unwrap();
+    let check_ok = Command::new(kat0_bin())
+        .args([
+            "check",
+            "--strict-portable",
+            "--json",
+            portable_wf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check_ok.status.success(),
+        "portable check failed: {}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&check_ok.stdout).expect("valid JSON check report");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["portability_issues"].as_array().unwrap().len(), 0);
+
+    // 3. Non-portable native shell workflow fails `check --strict-portable`.
+    let non_portable_wf = root.join("non-portable.toml");
+    fs::write(
+        &non_portable_wf,
+        r#"
+schema_version = 1
+title = "Non-portable Workflow"
+
+[jobs.plan]
+title = "Plan"
+steps = [
+  { id = "emit", title = "Emit", run = 'printf "a=1\n" >> "$KAT0_PIPELINE_OUTPUT"' }
+]
+"#,
+    )
+    .unwrap();
+    let check_fail = Command::new(kat0_bin())
+        .args([
+            "check",
+            "--strict-portable",
+            "--json",
+            non_portable_wf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!check_fail.status.success());
+    let bad_report: serde_json::Value =
+        serde_json::from_slice(&check_fail.stdout).expect("valid JSON check report");
+    assert_eq!(bad_report["ok"], false);
+    assert_eq!(
+        bad_report["portability_issues"][0]["code"],
+        "output_shell_redirection"
+    );
+}

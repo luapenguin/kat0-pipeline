@@ -4,6 +4,7 @@ use std::{ffi::OsString, path::Path};
 
 use crate::RunResult;
 
+mod check;
 mod exec;
 mod export;
 mod export_ci;
@@ -12,6 +13,7 @@ mod ingest;
 mod init;
 mod live;
 mod merge;
+pub(crate) mod output;
 mod preview;
 mod publication;
 mod run;
@@ -34,6 +36,8 @@ USAGE:
 
 COMMANDS:
     init      Generate a starter kat0-pipeline.toml workflow from a built-in template
+    check     Validate a workflow (DAG, lockfile SHA-256, digests) and lint cross-platform portability
+    output    Write validated KEY=VALUE job outputs to KAT0_PIPELINE_OUTPUT without shell syntax
     export-ci Generate or verify a thin GitHub Actions or GitLab CI wrapper synced with kat0-pipeline.toml
     ingest    Translate external test reports (nextest, JUnit XML, pytest, vitest/jest) into NDJSON v3 or HTML
     run       Orchestrate a command over NDJSON v3 IPC and render live/offline progress
@@ -76,6 +80,8 @@ prints the origin URL to stdout, and shuts down cleanly on stdin EOF.";
 enum Action {
     Print(&'static str),
     Init(init::InitCommand),
+    Check(check::CheckCommand),
+    Output(output::OutputCommand),
     ExportCi(Box<export_ci::ExportCiCommand>),
     Ingest(Box<ingest::IngestCommand>),
     Run(Box<run::RunCommand>),
@@ -99,6 +105,8 @@ pub(crate) async fn dispatch() -> RunResult {
             Ok(())
         }
         Action::Init(command) => init::execute(command).await,
+        Action::Check(command) => check::execute(command).await,
+        Action::Output(command) => output::execute(command).await,
         Action::ExportCi(command) => export_ci::execute(*command).await,
         Action::Ingest(command) => ingest::execute(*command).await,
         Action::Run(command) => run::execute(*command).await,
@@ -128,6 +136,8 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         }
         [cmd, rest @ ..] if cmd == "help" => match rest {
             [sub] if sub == "init" => Ok(Action::Print(init::HELP)),
+            [sub] if sub == "check" => Ok(Action::Print(check::HELP)),
+            [sub] if sub == "output" => Ok(Action::Print(output::HELP)),
             [sub] if sub == "export-ci" => Ok(Action::Print(export_ci::HELP)),
             [sub] if sub == "ingest" => Ok(Action::Print(ingest::HELP)),
             [sub] if sub == "run" => Ok(Action::Print(run::HELP)),
@@ -146,6 +156,14 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         [cmd, rest @ ..] if cmd == "init" => match init::parse(rest)? {
             init::ParsedInit::Help => Ok(Action::Print(init::HELP)),
             init::ParsedInit::Command(parsed) => Ok(Action::Init(parsed)),
+        },
+        [cmd, rest @ ..] if cmd == "check" => match check::parse(rest)? {
+            check::ParsedCheck::Help => Ok(Action::Print(check::HELP)),
+            check::ParsedCheck::Command(parsed) => Ok(Action::Check(parsed)),
+        },
+        [cmd, rest @ ..] if cmd == "output" => match output::parse(rest)? {
+            output::ParsedOutput::Help => Ok(Action::Print(output::HELP)),
+            output::ParsedOutput::Command(parsed) => Ok(Action::Output(parsed)),
         },
         [cmd, rest @ ..] if cmd == "export-ci" => match export_ci::parse(rest)? {
             export_ci::ParsedExportCi::Help => Ok(Action::Print(export_ci::HELP)),
@@ -215,6 +233,22 @@ mod tests {
         assert_eq!(
             parse(&os(&["init", "--help"])),
             Ok(Action::Print(init::HELP))
+        );
+        assert_eq!(
+            parse(&os(&["help", "check"])),
+            Ok(Action::Print(check::HELP))
+        );
+        assert_eq!(
+            parse(&os(&["check", "--help"])),
+            Ok(Action::Print(check::HELP))
+        );
+        assert_eq!(
+            parse(&os(&["help", "output"])),
+            Ok(Action::Print(output::HELP))
+        );
+        assert_eq!(
+            parse(&os(&["output", "--help"])),
+            Ok(Action::Print(output::HELP))
         );
         assert_eq!(
             parse(&os(&["help", "export-ci"])),

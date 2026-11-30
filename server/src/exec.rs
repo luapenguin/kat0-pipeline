@@ -1108,6 +1108,23 @@ async fn run_single_step(
     let mut cmd = match &step.command {
         StepCommand::Shell(script) => build_shell_command(script),
         StepCommand::Argv { program, args } => {
+            if program == "kat0-pipeline"
+                && args.len() == 4
+                && args[0] == "output"
+                && args[1] == "set"
+            {
+                return match crate::cli::output::write_output_entry(output_path, &args[2], &args[3])
+                {
+                    Ok(()) => StepRunOutcome::Passed,
+                    Err(err) => {
+                        let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
+                        eprintln!(
+                            "[kat0-pipeline] Failed to write job output for {job_id:?}: {msg}"
+                        );
+                        StepRunOutcome::Failed(ProtocolFailureKind::Execution)
+                    }
+                };
+            }
             let mut command = Command::new(program);
             command.args(args);
             command
@@ -1500,7 +1517,7 @@ async fn load_lockfile(
     Ok(Some(lockfile))
 }
 
-async fn load_and_compile_workflow(
+pub(crate) async fn load_and_compile_workflow(
     path: &Path,
     workspace_root: &Path,
     lockfile_path: Option<&Path>,
@@ -2644,11 +2661,6 @@ steps = [{ id = "v", title = "Check ${{ matrix.pkg }}", run = "echo ok-${{ matri
         let raw_payload = r#"{"include":[{"pkg":"alpha"},{"pkg":"beta"}]}"#;
         let expected_payload_sha =
             kat0_pipeline_engine::sha256::hex_prefix(raw_payload.as_bytes(), 32);
-        #[cfg(not(windows))]
-        let emit_cmd =
-            format!(r#"printf 'matrix=%s\n' '{raw_payload}' >> "$KAT0_PIPELINE_OUTPUT""#);
-        #[cfg(windows)]
-        let emit_cmd = format!(r#"echo matrix={raw_payload}>>"%KAT0_PIPELINE_OUTPUT%""#);
         let wf_path = ws.join("kat0-pipeline.toml");
         std_fs::write(
             &wf_path,
@@ -2663,7 +2675,7 @@ title = "Plan Targets"
 stage = "Plan"
 is_test = false
 steps = [
-  {{ id = "emit", title = "Emit matrix", run = {emit_cmd:?} }}
+  {{ id = "emit", title = "Emit matrix", command = ["kat0-pipeline", "output", "set", "matrix", {raw_payload:?}] }}
 ]
 
 [jobs.test_pkg]
@@ -2745,12 +2757,6 @@ from_output = "needs.plan.outputs.matrix"
 
         // 4. Negative: hostile generator JSON attempting command injection fails closed.
         let hostile_payload = r#"{"include":[{"pkg":"a"}],"run":"rm -rf /"}"#;
-        #[cfg(not(windows))]
-        let hostile_emit_cmd =
-            format!(r#"printf 'matrix=%s\n' '{hostile_payload}' >> "$KAT0_PIPELINE_OUTPUT""#);
-        #[cfg(windows)]
-        let hostile_emit_cmd =
-            format!(r#"echo matrix={hostile_payload}>>"%KAT0_PIPELINE_OUTPUT%""#);
         let hostile_wf = ws.join("hostile.toml");
         std_fs::write(
             &hostile_wf,
@@ -2763,7 +2769,7 @@ title = "Hostile Dynamic"
 title = "Plan"
 stage = "Plan"
 steps = [
-  {{ id = "emit", title = "Emit bad JSON", run = {hostile_emit_cmd:?} }}
+  {{ id = "emit", title = "Emit bad JSON", command = ["kat0-pipeline", "output", "set", "matrix", {hostile_payload:?}] }}
 ]
 
 [jobs.test_pkg]
