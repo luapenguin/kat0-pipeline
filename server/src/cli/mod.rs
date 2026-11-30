@@ -24,7 +24,7 @@ mod watch;
 const VERSION_LINE: &str = concat!(
     "kat0-pipeline ",
     env!("CARGO_PKG_VERSION"),
-    " (protocol v1/v2/v3)"
+    " (protocol v2/v3)"
 );
 
 const MAIN_HELP: &str = "\
@@ -49,7 +49,7 @@ COMMANDS:
     stats     Compute historical flaky test scores across recent runs
     vault     Manage encrypted local secrets (ChaCha20-Poly1305)
     sample    Generate a standalone offline sample HTML report (no tests executed)
-    import    Import a finished v1 or v2 JSON result into a standalone HTML report
+    import    Import a finished v2 JSON snapshot into a standalone HTML report
     serve     Serve a v2 snapshot JSON file on loopback with SSE live updates
 
 OPTIONS:
@@ -67,7 +67,7 @@ const IMPORT_HELP: &str = "\
 USAGE:
     kat0-pipeline import <FILE>
 
-Validates a finished v1 or v2 JSON result file and writes a standalone offline HTML report.";
+Validates a finished v2 JSON snapshot file and writes a standalone offline HTML report.";
 
 const SERVE_HELP: &str = "\
 USAGE:

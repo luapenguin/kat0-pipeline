@@ -4,7 +4,6 @@ This document specifies the wire formats accepted and emitted by `kat0-pipeline`
 
 - **NDJSON v3** (`schema_version = 3`): live streaming event protocol over IPC (`kat0-pipeline run`).
 - **Snapshot JSON v2** (`schema_version = 2`): complete validated pipeline snapshot (`snapshot.json`, `kat0-pipeline import`, `kat0-pipeline serve`, and `GET /snapshot`).
-- **External Smoke JSON v1** (`schema_version = 1`): legacy single-job finished report accepted by `kat0-pipeline import`.
 
 Any producer — in Rust (via `kat0-pipeline-reporter`) or any other language — can integrate with `kat0-pipeline` by implementing the NDJSON v3 stream below.
 
@@ -44,7 +43,6 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_ID_BYTES` | `64` bytes | `job_id`, `case_id`, `step_id` (ASCII `[A-Za-z0-9_-]`) |
 | `MAX_TITLE_BYTES` | `256` bytes | Pipeline, column, job, case, and step titles (non-empty, no control characters) |
 | `MAX_DESCRIPTION_BYTES` | `512` bytes | Pipeline description (no control characters) |
-| `MAX_V1_BYTES` | `64 KiB` | v1 finished smoke JSON document |
 | `MAX_SNAPSHOT_BYTES` | `512 KiB` | Complete v2 snapshot JSON document |
 | `MAX_EVENT_LINE_BYTES` | `16 KiB` | Any NDJSON v3 event line except `run_started` and `graph_expanded` |
 | `MAX_RUN_STARTED_LINE_BYTES` | `128 KiB` | Initial `run_started` NDJSON v3 event line |
@@ -81,6 +79,11 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_MATRIX_VALUE_BYTES` | `128` | Maximum UTF-8 byte length of a matrix axis value |
 | `MAX_SHARDS` | `256` | Maximum total shard count (`1..=256`) |
 | `MAX_MERGE_SNAPSHOTS` | `256` | Maximum shard snapshot files accepted by `kat0-pipeline merge` |
+| `MAX_PATH_FILTERS` | `32` | Maximum `paths` or `paths_ignore` glob filters per job |
+| `MAX_EVENT_FIELDS` | `32` | Maximum `event.*` key/value pairs supplied via `--event` or `--event-file` |
+| `MAX_EVENT_VALUE_BYTES` | `1,024` | Maximum UTF-8 byte length for an `event.*` value or path filter |
+| `MAX_WATCH_PATHS` | `64` | Maximum filesystem paths watched by `kat0-pipeline watch` |
+| `MAX_WATCH_ENTRIES` | `50,000` | Maximum directory entries scanned per poll cycle in `kat0-pipeline watch` |
 
 ---
 
@@ -335,31 +338,7 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
 
 ---
 
-## 6. Legacy External Smoke JSON v1 (`schema_version = 1`)
-
-Accepted by `kat0-pipeline import` (up to `64 KiB` and `64` steps) for single-job finished results:
-
-```json
-{
-  "schema_version": 1,
-  "job_id": "smoke",
-  "job_title": "Browser smoke",
-  "elapsed_ms": 250,
-  "steps": [
-    {
-      "id": "open",
-      "title": "Open page",
-      "result": { "status": "passed", "started_ms": 0, "duration_ms": 250 }
-    }
-  ]
-}
-```
-
-Step `result.status` accepts `"passed"`, `"failed"` (with `"kind": "startup" | "assertion" | "execution"`), or `"skipped"`.
-
----
-
-## 7. External Adapter RPC, Reusable Lockfile & CAS Artifacts (`v0.5` extensions)
+## 6. External Adapter RPC, Reusable Lockfile & CAS Artifacts (`v0.5` extensions)
 
 - **External Adapter JSON-Line RPC (`schema_version = 1`, `<= 256 KiB` per line):**
   - Orchestrator writes one `AdapterRequest` JSON line (`schema_version`, `adapter`, `job_id`, `step_id`, `inputs`, `capabilities`) to `stdin` and closes `stdin`, after verifying the binary's on-disk SHA-256 matches `ExternalAdapterConfig.sha256` and that no symlink escapes the workspace.
@@ -372,11 +351,11 @@ Step `result.status` accepts `"passed"`, `"failed"` (with `"kind": "startup" | "
 
 ---
 
-## 8. Run History Index, Flaky Quarantine & Encrypted Vault (`v0.6` extensions)
+## 7. Run History Index, Flaky Quarantine & Encrypted Vault (`v0.6` extensions)
 
-- **Embedded SQLite Run History (`schema_migrations` v1, WAL mode):**
+- **Embedded SQLite Run History (`schema_migrations` v1–v3, WAL mode):**
   - Opt-in via `--history-db <PATH>` (stateless by default). Normalizes `runs`, `job_runs`, `case_runs`, `run_artifacts`, and name-only `secret_audit` tables with `ON DELETE CASCADE` foreign keys and strictly parameterized SQL.
-  - Feeds `ShardStrategy::DurationWeighted` averages (`recent_job_durations`) and `--rerun-failed latest` automatically.
+  - Feeds `ShardStrategy::DurationWeighted` averages (`recent_job_durations`), `--rerun-failed latest`, and historical `DiagnosticHint` classification automatically.
 - **Flaky Quarantine Policy (`schema_version = 1`, TOML/JSON):**
   - Informational annotations (`[[cases]] job_id, case_id, reason`) evaluated in `stats --flaky [--window 20] [--quarantine-file <FILE>]`; never silences real run failures (*Secure by Default*).
 - **Encrypted Local Vault Envelope (`schema_version = 1`, JSON):**
@@ -384,39 +363,10 @@ Step `result.status` accepts `"passed"`, `"failed"` (with `"kind": "startup" | "
 
 ---
 
-## 9. Declarative Triggers, Cron Schedules & Signed Webhooks (`v0.7` extensions)
+## 8. Event Context, Ephemeral Sandboxes, Portability & Current Schema Versions
 
-- **Workflow `triggers` block (`WorkflowDoc.triggers`, `#[serde(deny_unknown_fields)]`):**
-  - `[[triggers.schedule]]`: `id` (optional ASCII), `cron` (5-field POSIX or `@hourly`/`@daily`/`@weekly`/`@monthly`/`@yearly`, `<= 128 B`), `timezone` (`"UTC"`, `"Z"`, or fixed `"+HH:MM"`/`"-HH:MM"` in `-12:00..=+14:00`), `overlap` (`"forbid"` | `"allow"` | `"cancel_previous"`), `misfire` (`"coalesce"` | `"skip"`). Bounded by `MAX_WORKFLOW_SCHEDULES = 32`.
-  - `[[triggers.webhooks]]`: `id`, `provider` (`"github"` | `"gitlab"` | `"generic"`), `events` (`"push"`, `"pull_request"`, `"tag"`, `"webhook_custom"`), `branches`, `tags`, `paths` (linear-time glob patterns), optional `secret_env`. Bounded by `MAX_WORKFLOW_WEBHOOKS = 32` and `MAX_TRIGGER_FILTERS = 32`.
 - **Expression Context (`event.<KEY>`):**
-  - `Condition` expressions may reference `event.<KEY>` (bounded by `MAX_WEBHOOK_EVENT_FIELDS = 32`, `MAX_WEBHOOK_EVENT_VALUE_BYTES = 1024`, control-character stripped), populated via `--event KEY=VALUE`, `--event-file <JSON>`, `kat0-pipeline watch`, or `kat0-pipeline-daemon`.
-- **SQLite Migration v2 (`cron_state` & `webhook_deliveries`):**
-  - `cron_state` persists `last_fired_secs` per schedule key so daemon restarts never trigger duplicate ticks.
-  - `webhook_deliveries` atomically claims delivery IDs with TTL expiration to block replays (`409 Conflict`).
-- **Daemon Webhook Endpoints (`kat0-pipeline-daemon`):**
-  - `GET /healthz` (`200 OK`), `POST /webhooks/github` (`X-Hub-Signature-256`, `X-GitHub-Event`, `X-GitHub-Delivery`), `POST /webhooks/gitlab` (`X-Gitlab-Token`, `X-Gitlab-Event`, `X-Gitlab-Event-UUID`/`X-Request-Id`), `POST /webhooks/generic` (`X-Kat0-Timestamp`, `X-Kat0-Signature-256`, `X-Kat0-Delivery`, `X-Kat0-Event`).
-  - Status codes: `202 Accepted`, `400 Bad Request`, `401 Unauthorized`, `403 Forbidden` (unconfigured secret), `409 Conflict` (replay), `413 Payload Too Large` (`> 256 KiB`), `429 Too Many Requests`, `503 Service Unavailable` (bounded queue full).
-
----
-
-## 10. Distributed Runner Protocol (`kat0-pipeline-hub` & `kat0-pipeline-agent`, `v0.8` extensions)
-
-- **Workflow `runs_on` labels (`WorkflowJob.runs_on`):**
-  - Optional array of ASCII capability labels (`MAX_JOB_LABELS = 16`, `MAX_LABEL_BYTES = 64`); supports matrix interpolation. A job is leased only to an agent whose advertised labels (`MAX_AGENT_LABELS = 32`) are a superset of `runs_on`.
-- **Control Plane HTTP/TLS/mTLS API (`/v1/...`, `#[serde(deny_unknown_fields)]`, `MAX_HUB_BODY_BYTES = 512 KiB`):**
-  - `POST /v1/agents/register`: authenticates via `registration_token` (constant-time) and/or mTLS client cert; issues `agent_id` and 256-bit rotatable `agent_token` (stored hashed via SHA-256 on the hub).
-  - `POST /v1/agents/{agent_id}/heartbeat`: extends active lease TTLs (`DEFAULT_LEASE_TTL_MS = 30_000`) and returns `cancelled_lease_ids` for distributed cancellation.
-  - `POST /v1/agents/{agent_id}/poll`: issues an ephemeral `JobAssignment` (`lease_id`, 256-bit `lease_token`, `steps`, pre-resolved `needs` `required_downloads`, `declared_uploads`, and least-privilege `secrets`).
-  - `POST /v1/leases/{lease_id}/events`: ingests up to `MAX_LEASE_EVENT_BATCH = 128` NDJSON v3 step/case events scoped strictly to `lease.job_id` and fans them out via `GET /v1/runs/{run_id}/events` (SSE).
-  - `POST /v1/leases/{lease_id}/artifacts` & `GET /v1/leases/{lease_id}/artifacts/{sha256}`: CAS artifact broker enforcing `MAX_ARTIFACT_BYTES`, SHA-256 integrity, and upstream `needs`-only read authorization.
-  - `POST /v1/leases/{lease_id}/complete`: finalizes a job attempt, advances `DagScheduler`, and persists finished runs into `HistoryStore` when configured.
-  - Admin endpoints (`Authorization: Bearer <admin_token>`, fail closed `403` if unconfigured): `POST /v1/runs`, `GET /v1/runs/{run_id}`, `GET /v1/runs/{run_id}/snapshot`, `GET /v1/runs/{run_id}/events`, `POST /v1/runs/{run_id}/cancel`, `GET /v1/agents`.
-
----
-
-## 11. Ephemeral Sandboxes, Portability & Current Schema Versions
-
+  - `Condition` expressions may reference `event.<KEY>` (bounded by `MAX_EVENT_FIELDS = 32`, `MAX_EVENT_VALUE_BYTES = 1024`, control-character stripped), populated via `--event KEY=VALUE`, `--event-file <JSON>`, or `kat0-pipeline watch`.
 - **Ephemeral Sandbox Profiles (`[sandbox]` / `[jobs.<id>.sandbox]`, `v0.10`):**
   - `backend`: `"native"` (default) | `"podman"` | `"docker"` | `"microsandbox"` | `"apptainer"`.
   - Optional `oci_runtime` (`"krun"` | `"runsc"`), `image` (`<= MAX_SANDBOX_IMAGE_BYTES = 256`), `image_digest` (`sha256:<64-hex>`, mandatory under `--strict-digests`), `network` (`"none"` default | `"host"`), `read_only_workspace` (`true` default), `ephemeral` (`true` default).
@@ -426,12 +376,10 @@ Step `result.status` accepts `"passed"`, `"failed"` (with `"kind": "startup" | "
   - Adds `origin_kind`, `parent_job_id`, and `payload_sha256` to `job_runs` so dynamic expansions remain queryable in `HistoryStore` (`history show`).
 - **Current wire and storage schema versions:**
   - Declarative workflow (`kat0-pipeline.toml` / `.json`): `schema_version = 1`
-  - External Smoke JSON (`import`): `schema_version = 1`
   - Complete Snapshot JSON (`snapshot.json`, `GET /snapshot`, `serve`, `import`, `merge`, `export`): `schema_version = 2`
   - Live Event Stream (NDJSON IPC & SSE): `schema_version = 3`
   - Compact Pre-Flight Summary (`exec --json`): `schema_version = 1`
   - Reusable Workflow Lockfile (`.kat0/workflows.lock`): `schema_version = 1`
   - External Adapter RPC (`AdapterRequest` / `AdapterResponse`): `schema_version = 1`
-  - Distributed Hub HTTP/mTLS API: `/v1/...`
   - SQLite `HistoryStore`: `HISTORY_SCHEMA_VERSION = 3` (forward-migrated automatically)
   - These versions describe the current implementation, not a stability freeze. `#[serde(default)]` can let a newer reader accept older payloads that omit a field, but an older reader using `#[serde(deny_unknown_fields)]` can reject newer payloads that include it.

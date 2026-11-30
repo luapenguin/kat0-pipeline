@@ -25,7 +25,6 @@ OPTIONS:
                            playwright-e2e        Playwright browser E2E suite
                            monorepo-shard-merge  Monorepo DAG with path filters, sharding, and merge
                            ephemeral-sandbox     Ephemeral rootless Podman/Docker sandbox (zero residue)
-                           hub-agent-mtls        Distributed mTLS workflow targeting runs_on agents
     --out <FILE>         Target workflow path (default: kat0-pipeline.toml)
     --force              Atomically replace an existing non-symlink file
     -h, --help           Print help information";

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf, time::Duration};
 
 use kat0_pipeline_engine::{ShardSpec, ShardStrategy};
-use kat0_pipeline_protocol::limits::{MAX_WEBHOOK_EVENT_FIELDS, MAX_WEBHOOK_EVENT_VALUE_BYTES};
+use kat0_pipeline_protocol::limits::{MAX_EVENT_FIELDS, MAX_EVENT_VALUE_BYTES};
 
 use crate::{
     RunResult,
@@ -264,9 +264,9 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
                     return Err(format!("Invalid --event {raw:?}; expected KEY=VALUE"));
                 };
                 validate_event_kv(key, value)?;
-                if event.len() >= MAX_WEBHOOK_EVENT_FIELDS && !event.contains_key(key) {
+                if event.len() >= MAX_EVENT_FIELDS && !event.contains_key(key) {
                     return Err(format!(
-                        "--event exceeds maximum of {MAX_WEBHOOK_EVENT_FIELDS} fields"
+                        "--event exceeds maximum of {MAX_EVENT_FIELDS} fields"
                     ));
                 }
                 event.insert(key.to_owned(), value.to_owned());
@@ -441,9 +441,9 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
         }
         let map: BTreeMap<String, String> = serde_json::from_slice(&raw)
             .map_err(|err| format!("Invalid JSON object in --event-file: {err}"))?;
-        if map.len() > MAX_WEBHOOK_EVENT_FIELDS {
+        if map.len() > MAX_EVENT_FIELDS {
             return Err(format!(
-                "--event-file contains {} fields (maximum {MAX_WEBHOOK_EVENT_FIELDS})",
+                "--event-file contains {} fields (maximum {MAX_EVENT_FIELDS})",
                 map.len()
             )
             .into());
@@ -454,9 +454,9 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
         }
     }
     for (k, v) in parsed.event {
-        if event_ctx.len() >= MAX_WEBHOOK_EVENT_FIELDS && !event_ctx.contains_key(&k) {
+        if event_ctx.len() >= MAX_EVENT_FIELDS && !event_ctx.contains_key(&k) {
             return Err(format!(
-                "Combined event context exceeds maximum of {MAX_WEBHOOK_EVENT_FIELDS} fields"
+                "Combined event context exceeds maximum of {MAX_EVENT_FIELDS} fields"
             )
             .into());
         }
@@ -500,9 +500,9 @@ fn validate_event_kv(key: &str, value: &str) -> Result<(), String> {
     {
         return Err(format!("Invalid event field name {key:?}"));
     }
-    if value.len() > MAX_WEBHOOK_EVENT_VALUE_BYTES {
+    if value.len() > MAX_EVENT_VALUE_BYTES {
         return Err(format!(
-            "Event field {key:?} exceeds maximum of {MAX_WEBHOOK_EVENT_VALUE_BYTES} bytes"
+            "Event field {key:?} exceeds maximum of {MAX_EVENT_VALUE_BYTES} bytes"
         ));
     }
     if value.chars().any(char::is_control) {

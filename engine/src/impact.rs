@@ -7,11 +7,9 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use kat0_pipeline_protocol::limits::{
-    MAX_CHANGED_PATHS, MAX_TRIGGER_FILTERS, MAX_WEBHOOK_EVENT_VALUE_BYTES,
-};
+use kat0_pipeline_protocol::limits::{MAX_CHANGED_PATHS, MAX_EVENT_VALUE_BYTES, MAX_PATH_FILTERS};
 
-use crate::{EngineError, trigger::glob_matches, workflow::CompiledWorkflow};
+use crate::{EngineError, workflow::CompiledWorkflow};
 
 /// Result of evaluating changed repository paths against a [`CompiledWorkflow`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,9 +28,9 @@ pub fn validate_job_path_filters(
     field: &str,
     patterns: &[String],
 ) -> Result<(), EngineError> {
-    if patterns.len() > MAX_TRIGGER_FILTERS {
+    if patterns.len() > MAX_PATH_FILTERS {
         return Err(EngineError::new(format!(
-            "Job {job_id:?} `{field}` exceeds maximum of {MAX_TRIGGER_FILTERS} entries"
+            "Job {job_id:?} `{field}` exceeds maximum of {MAX_PATH_FILTERS} entries"
         )));
     }
     for pattern in patterns {
@@ -46,9 +44,9 @@ fn validate_relative_posix_pattern(
     field: &str,
     pattern: &str,
 ) -> Result<(), EngineError> {
-    if pattern.is_empty() || pattern.len() > MAX_WEBHOOK_EVENT_VALUE_BYTES {
+    if pattern.is_empty() || pattern.len() > MAX_EVENT_VALUE_BYTES {
         return Err(EngineError::new(format!(
-            "Job {job_id:?} `{field}` pattern must be 1..={MAX_WEBHOOK_EVENT_VALUE_BYTES} bytes"
+            "Job {job_id:?} `{field}` pattern must be 1..={MAX_EVENT_VALUE_BYTES} bytes"
         )));
     }
     if pattern.chars().any(char::is_control) {
@@ -84,9 +82,9 @@ pub fn validate_changed_paths(changed_paths: &[String]) -> Result<Vec<String>, E
             continue;
         }
         let cleaned = trimmed.strip_prefix("./").unwrap_or(trimmed);
-        if cleaned.is_empty() || cleaned.len() > MAX_WEBHOOK_EVENT_VALUE_BYTES {
+        if cleaned.is_empty() || cleaned.len() > MAX_EVENT_VALUE_BYTES {
             return Err(EngineError::new(format!(
-                "Changed path {raw:?} must be 1..={MAX_WEBHOOK_EVENT_VALUE_BYTES} bytes"
+                "Changed path {raw:?} must be 1..={MAX_EVENT_VALUE_BYTES} bytes"
             )));
         }
         if cleaned.chars().any(char::is_control) {
@@ -177,6 +175,98 @@ fn job_matches_paths(include: &[String], ignore: &[String], changed_paths: &[Str
     })
 }
 
+/// Non-backtracking linear-time glob matcher supporting `*` (single path segment), `**` (any
+/// characters including `/`), and `?` (single non-`/` character).
+pub fn glob_matches(pattern: &str, text: &str) -> bool {
+    let pat_tokens = tokenize_glob(pattern);
+    let text_chars: Vec<char> = text.chars().collect();
+    let m = text_chars.len();
+    let mut prev = vec![false; m + 1];
+    let mut curr = vec![false; m + 1];
+    prev[0] = true;
+
+    for token in pat_tokens {
+        curr.fill(false);
+        match token {
+            GlobToken::DoubleStar => {
+                let mut seen_true = false;
+                for i in 0..=m {
+                    if prev[i] {
+                        seen_true = true;
+                    }
+                    curr[i] = seen_true;
+                }
+            }
+            GlobToken::Star => {
+                for i in 0..=m {
+                    if prev[i] {
+                        curr[i] = true;
+                    }
+                    if i > 0 && curr[i - 1] && text_chars[i - 1] != '/' {
+                        curr[i] = true;
+                    }
+                }
+            }
+            GlobToken::Question => {
+                for i in 1..=m {
+                    if prev[i - 1] && text_chars[i - 1] != '/' {
+                        curr[i] = true;
+                    }
+                }
+            }
+            GlobToken::Literal(expected) => {
+                for i in 1..=m {
+                    if prev[i - 1] && text_chars[i - 1] == expected {
+                        curr[i] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    prev[m]
+}
+
+#[derive(Clone, Copy)]
+enum GlobToken {
+    DoubleStar,
+    Star,
+    Question,
+    Literal(char),
+}
+
+fn tokenize_glob(pattern: &str) -> Vec<GlobToken> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if chars.get(i + 1) == Some(&'*') {
+                    // Collapse consecutive `*` into a single DoubleStar.
+                    while chars.get(i) == Some(&'*') {
+                        i += 1;
+                    }
+                    tokens.push(GlobToken::DoubleStar);
+                } else {
+                    tokens.push(GlobToken::Star);
+                    i += 1;
+                }
+            }
+            '?' => {
+                tokens.push(GlobToken::Question);
+                i += 1;
+            }
+            ch => {
+                tokens.push(GlobToken::Literal(ch));
+                i += 1;
+            }
+        }
+    }
+    tokens
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +347,14 @@ steps = [{ id = "lint", title = "Lint docs", run = "echo docs" }]
             .map(|i| format!("src/file_{i}.rs"))
             .collect();
         assert!(compute_impact_selection(&workflow, &too_many).is_err());
+    }
+
+    #[test]
+    fn linear_glob_matcher_handles_wildcards_and_adversarial_patterns() {
+        assert!(glob_matches("**/*.rs", "a/b/c/main.rs"));
+        assert!(!glob_matches("src/*.rs", "src/sub/main.rs"));
+        assert!(glob_matches("src/?.rs", "src/a.rs"));
+        assert!(!glob_matches("src/?.rs", "src//.rs"));
+        assert!(!glob_matches("a*a*a*a*a*a*a*b", &"a".repeat(200)));
     }
 }

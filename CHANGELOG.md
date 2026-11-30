@@ -9,12 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `fuzz/`: added `diagnostics_and_portability` libFuzzer target (11 targets total) covering `DiagnosticHint`, `PreflightSummary`, `validate_output_entry`, `check_portability`, and secret redaction invariants, plus permanent in-workspace adversarial fuzz-corpus regression tests in `kat0-pipeline-engine`.
-- `.github/workflows/release.yml`: upgraded multi-platform release automation to verify all 9 publishable crates (`LICENSE`, `README.md`, `< 10 MiB`) and build, smoke-test, package, and SHA-256-checksum all 4 binaries (`kat0-pipeline`, `kat0-pipeline-daemon`, `kat0-pipeline-hub`, and `kat0-pipeline-agent`) across Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`).
+- `fuzz/`: added `diagnostics_and_portability` libFuzzer target covering `DiagnosticHint`, `PreflightSummary`, `validate_output_entry`, `check_portability`, and secret redaction invariants, plus permanent in-workspace adversarial fuzz-corpus regression tests in `kat0-pipeline-engine`.
 
 ### Changed
 
-- Updated `README.md`, `SECURITY.md`, and `docs/PROTOCOL.md` to document the CLI commands (`init`, `check`, `output`, `export-ci`, `ingest`), security controls, and current wire and storage schema versions, including SQLite `v3`.
+- Consolidated the workspace into 9 crates (6 publishable crates: `kat0-pipeline-protocol`, `kat0-pipeline-engine`, `kat0-pipeline-reporter`, `kat0-pipeline-store`, `kat0-pipeline-playwright`, and `kat0-pipeline`) producing a single CLI binary (`kat0-pipeline`), keeping `kat0-pipeline-playwright` and `kat0-pipeline-e2e` intact for Firefox browser E2E regression.
+- Moved linear-time non-backtracking `glob_matches` into `kat0_pipeline_engine::impact` (still re-exported at the crate root) and renamed remaining active protocol limits in `kat0_pipeline_protocol::limits` to `MAX_PATH_FILTERS`, `MAX_EVENT_FIELDS`, and `MAX_EVENT_VALUE_BYTES`.
+- Updated `kat0-pipeline import` and `--version` (`protocol v2/v3`) to accept completed v2 JSON snapshots exclusively.
+- Updated `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `xtask`, `README.md`, `SECURITY.md`, `AGENTS.md`, and `docs/PROTOCOL.md` to match the 9-crate, single-binary architecture and multi-platform release packaging (`SHA256SUMS.txt` + `LICENSE`).
+
+### Removed
+
+- Removed the three CI-server/fleet satellite crates (`kat0-pipeline-daemon`, `kat0-pipeline-hub`, `kat0-pipeline-agent`), their workspace TLS dependencies (`rustls`, `rustls-pki-types`, `tokio-rustls`), the `e2e/tests/distributed_runners.rs` suite, and the `cron_and_webhooks` and `distributed_protocol` fuzz targets.
+- Removed daemon/distributed-only modules and fields from `kat0-pipeline-engine` (`cron`, `trigger`, `distributed`, `WorkflowDoc.triggers`, `WorkflowJob.runs_on`, `InitTemplate::HubAgentMtls`), daemon-only `cron_state`/`webhook_deliveries` APIs from `kat0-pipeline-store::HistoryStore` (while preserving SQLite schema v1->v2->v3 migration continuity), and orphaned protocol quota constants (`MAX_V1_BYTES`, cron/webhook/distributed quotas).
+- Removed legacy v1 external smoke JSON decoding from `kat0-pipeline import`.
 
 ## [0.12.0] - 2026-11-30
 

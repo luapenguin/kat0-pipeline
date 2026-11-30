@@ -8,8 +8,6 @@ pub const MAX_ID_BYTES: usize = 64;
 pub const MAX_TITLE_BYTES: usize = 256;
 /// Maximum UTF-8 byte length for a pipeline description.
 pub const MAX_DESCRIPTION_BYTES: usize = 512;
-/// Maximum byte size accepted for a v1 external smoke result document.
-pub const MAX_V1_BYTES: usize = 64 * 1024;
 /// Maximum byte size accepted for an encoded v2 snapshot document.
 pub const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 /// Maximum byte size accepted for a standard NDJSON v3 event line.
@@ -97,46 +95,16 @@ pub const MAX_SECRET_NAME_BYTES: usize = 128;
 pub const MAX_SECRET_VALUE_BYTES: usize = 32 * 1024;
 /// Maximum serialized byte size of an encrypted local vault file (4 MiB).
 pub const MAX_VAULT_FILE_BYTES: u64 = 4 * 1024 * 1024;
-/// Maximum number of cron schedules declared under `triggers.schedule` in a workflow.
-pub const MAX_WORKFLOW_SCHEDULES: usize = 32;
-/// Maximum number of webhook triggers declared under `triggers.webhooks` in a workflow.
-pub const MAX_WORKFLOW_WEBHOOKS: usize = 32;
-/// Maximum number of branch, tag, or path filters declared on a single trigger.
-pub const MAX_TRIGGER_FILTERS: usize = 32;
-/// Maximum UTF-8 byte length for a cron expression string.
-pub const MAX_CRON_EXPR_BYTES: usize = 128;
-/// Maximum HTTP request body size accepted by webhook endpoints (256 KiB).
-pub const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
-/// Maximum UTF-8 byte length for a webhook delivery ID or anti-replay nonce.
-pub const MAX_WEBHOOK_DELIVERY_ID_BYTES: usize = 128;
-/// Maximum number of `event.*` key/value pairs extracted from a webhook or trigger payload.
-pub const MAX_WEBHOOK_EVENT_FIELDS: usize = 32;
-/// Maximum UTF-8 byte length for a single `event.*` field value.
-pub const MAX_WEBHOOK_EVENT_VALUE_BYTES: usize = 1_024;
-/// Maximum number of triggered runs queued concurrently in `kat0-pipeline-daemon`.
-pub const MAX_QUEUED_RUNS: usize = 64;
+/// Maximum number of `paths` or `paths_ignore` glob filters declared on a single job.
+pub const MAX_PATH_FILTERS: usize = 32;
+/// Maximum number of `event.*` key/value pairs supplied via `--event` or `--event-file`.
+pub const MAX_EVENT_FIELDS: usize = 32;
+/// Maximum UTF-8 byte length for a single `event.*` field value or path glob filter.
+pub const MAX_EVENT_VALUE_BYTES: usize = 1_024;
 /// Maximum number of filesystem paths watched by `kat0-pipeline watch`.
 pub const MAX_WATCH_PATHS: usize = 64;
 /// Maximum number of directory entries scanned per poll cycle in `kat0-pipeline watch`.
 pub const MAX_WATCH_ENTRIES: usize = 50_000;
-/// Maximum number of `runs_on` capability labels declared on a single workflow job.
-pub const MAX_JOB_LABELS: usize = 16;
-/// Maximum number of capability labels advertised by a single distributed runner agent.
-pub const MAX_AGENT_LABELS: usize = 32;
-/// Maximum UTF-8 byte length for any runner or job capability label.
-pub const MAX_LABEL_BYTES: usize = 64;
-/// Maximum number of agents registered concurrently on a single `kat0-pipeline-hub`.
-pub const MAX_REGISTERED_AGENTS: usize = 256;
-/// Maximum number of active distributed runs tracked concurrently on a hub.
-pub const MAX_ACTIVE_DISTRIBUTED_RUNS: usize = 64;
-/// Maximum JSON control-plane request body accepted by `kat0-pipeline-hub` (512 KiB).
-pub const MAX_HUB_BODY_BYTES: usize = 512 * 1024;
-/// Maximum number of NDJSON v3 events accepted in a single agent event batch.
-pub const MAX_LEASE_EVENT_BATCH: usize = 128;
-/// Default job lease TTL in milliseconds before automatic expiration and re-dispatch.
-pub const DEFAULT_LEASE_TTL_MS: u64 = 30_000;
-/// Default agent heartbeat interval in milliseconds.
-pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 /// Maximum number of changed repository paths accepted for impact filtering (`--changed-since`).
 pub const MAX_CHANGED_PATHS: usize = 4_096;
 /// Maximum byte size accepted for an external test runner report ingested into NDJSON v3 (4 MiB).

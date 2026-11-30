@@ -40,7 +40,7 @@ pub struct EvalContext {
     pub vars: BTreeMap<String, String>,
     /// Matrix axis values for jobs expanded from a matrix (`matrix.<KEY>`).
     pub matrix: BTreeMap<String, String>,
-    /// Trigger or webhook event fields exposed via `event.<KEY>`.
+    /// Event context fields exposed via `event.<KEY>` (supplied via `--event`, `--event-file`, or `watch`).
     pub event: BTreeMap<String, String>,
     /// Whether the pipeline run has been cancelled.
     pub run_cancelled: bool,

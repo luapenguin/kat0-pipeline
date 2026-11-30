@@ -15,14 +15,12 @@ use crate::{
     adapter::{ExternalAdapterConfig, builtin_adapter_manifest},
     artifact::JobArtifactsSpec,
     dag::{DagJobSpec, DagPlan},
-    distributed::validate_job_labels,
     expr::Condition,
     matrix::{DynamicMatrixPayload, MatrixSpec, interpolate_matrix, parse_from_output_ref},
     retry::{BackoffStrategy, RetryBudget, RetryPolicy},
     reusable::{WorkflowInputSpec, WorkflowOutputSpec},
     sandbox::SandboxSpec,
     sha256,
-    trigger::WorkflowTriggers,
 };
 
 /// Current declarative workflow schema version.
@@ -167,9 +165,6 @@ pub struct WorkflowJob {
     /// Explicit secret names declared for or passed to this job (no implicit inheritance).
     #[serde(default)]
     pub secrets: Vec<String>,
-    /// Optional runner capability labels required for distributed dispatch (e.g. `["linux", "x86_64"]`).
-    #[serde(default)]
-    pub runs_on: Vec<String>,
     /// Optional repository-relative POSIX path globs activating this job under `--changed-since`.
     #[serde(default)]
     pub paths: Vec<String>,
@@ -232,9 +227,6 @@ pub struct WorkflowDoc {
     /// Pinned external process adapters declared for steps using `adapter = "<name>"`.
     #[serde(default)]
     pub adapters: BTreeMap<String, ExternalAdapterConfig>,
-    /// Declarative cron schedules and inbound webhook routing rules.
-    #[serde(default)]
-    pub triggers: WorkflowTriggers,
     /// Optional default ephemeral sandbox profile applied to jobs unless overridden per job.
     #[serde(default)]
     pub sandbox: Option<SandboxSpec>,
@@ -291,8 +283,6 @@ pub struct CompiledJob {
     pub working_dir: Option<String>,
     /// Explicit secret names allowed for this job.
     pub allowed_secrets: BTreeSet<String>,
-    /// Validated runner capability labels required when scheduled on distributed agents.
-    pub runs_on: Vec<String>,
     /// Validated repository-relative POSIX path globs activating this job under `--changed-since`.
     pub paths: Vec<String>,
     /// Validated repository-relative POSIX path globs ignored under `--changed-since`.
@@ -465,8 +455,6 @@ pub struct CompiledWorkflow {
     pub env: BTreeMap<String, String>,
     /// Validated pinned external process adapters referenced by steps.
     pub adapters: BTreeMap<String, ExternalAdapterConfig>,
-    /// Validated cron schedules and webhook triggers declared by this workflow.
-    pub triggers: WorkflowTriggers,
     /// Compiled execution details keyed by job ID.
     pub jobs: BTreeMap<String, CompiledJob>,
     /// Validated dynamic matrix templates (`matrix.from_output`) keyed by template ID.
@@ -713,7 +701,6 @@ impl WorkflowDoc {
         if self.jobs.is_empty() {
             return Err(EngineError::new("Workflow must define at least one job"));
         }
-        self.triggers.validate()?;
         if let Some(default_sandbox) = &self.sandbox {
             default_sandbox.validate(false)?;
         }
@@ -917,7 +904,6 @@ impl WorkflowDoc {
             vars: self.vars.clone(),
             env: self.env.clone(),
             adapters: self.adapters.clone(),
-            triggers: self.triggers.clone(),
             jobs: compiled_jobs,
             dynamic_templates,
         })
@@ -987,12 +973,6 @@ fn compile_concrete_job(
             .collect(),
     };
     artifacts.validate(job_id)?;
-    let resolved_runs_on: Vec<String> = job
-        .runs_on
-        .iter()
-        .map(|label| interpolate_matrix(label, matrix_vals))
-        .collect();
-    validate_job_labels(&resolved_runs_on)?;
     let resolved_paths: Vec<String> = job
         .paths
         .iter()
@@ -1112,7 +1092,6 @@ fn compile_concrete_job(
         id: job_id.to_owned(),
         working_dir,
         allowed_secrets: job.secrets.iter().cloned().collect(),
-        runs_on: resolved_runs_on,
         paths: resolved_paths,
         paths_ignore: resolved_paths_ignore,
         sandbox: resolved_sandbox,
