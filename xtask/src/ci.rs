@@ -19,52 +19,40 @@ const MSRV_CORE: &str = "1.89.0";
 const MSRV_PLAYWRIGHT: &str = "1.95.0";
 const MAX_CRATE_BYTES: u64 = 10 * 1024 * 1024;
 
-const PUBLISHABLE_CRATES: [&str; 9] = [
+const PUBLISHABLE_CRATES: [&str; 6] = [
     "kat0-pipeline-protocol",
     "kat0-pipeline-engine",
     "kat0-pipeline-reporter",
     "kat0-pipeline-store",
     "kat0-pipeline-playwright",
     "kat0-pipeline",
-    "kat0-pipeline-daemon",
-    "kat0-pipeline-hub",
-    "kat0-pipeline-agent",
 ];
 
-const HOST_CRATES: [&str; 11] = [
+const HOST_CRATES: [&str; 8] = [
     "kat0-pipeline-protocol",
     "kat0-pipeline-engine",
     "kat0-pipeline-reporter",
     "kat0-pipeline-store",
     "kat0-pipeline-playwright",
     "kat0-pipeline",
-    "kat0-pipeline-daemon",
-    "kat0-pipeline-hub",
-    "kat0-pipeline-agent",
     "xtask",
     "kat0-pipeline-e2e",
 ];
 
-const DOC_CRATES: [&str; 8] = [
+const DOC_CRATES: [&str; 5] = [
     "kat0-pipeline-protocol",
     "kat0-pipeline-engine",
     "kat0-pipeline-reporter",
     "kat0-pipeline-store",
     "kat0-pipeline-playwright",
-    "kat0-pipeline-daemon",
-    "kat0-pipeline-hub",
-    "kat0-pipeline-agent",
 ];
 
-const CORE_MSRV_CRATES: [&str; 8] = [
+const CORE_MSRV_CRATES: [&str; 5] = [
     "kat0-pipeline-protocol",
     "kat0-pipeline-engine",
     "kat0-pipeline-reporter",
     "kat0-pipeline-store",
     "kat0-pipeline",
-    "kat0-pipeline-daemon",
-    "kat0-pipeline-hub",
-    "kat0-pipeline-agent",
 ];
 
 /// Individual local CI checks matching `.github/workflows/ci.yml`.
@@ -106,7 +94,7 @@ impl Check {
                 "cargo fmt, policy (SPDX + layer boundaries), clippy (host + WASM), rustdoc, tests, and asset manifest"
             }
             Self::MsrvCore => {
-                "MSRV Rust 1.89 on core publishable crates (protocol, engine, reporter, store, server, daemon, hub, agent)"
+                "MSRV Rust 1.89 on core publishable crates (protocol, engine, reporter, store, server)"
             }
             Self::MsrvPlaywright => "MSRV Rust 1.95 on kat0-pipeline-playwright",
             Self::PackageAndInstall => {

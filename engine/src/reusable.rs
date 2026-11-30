@@ -521,7 +521,6 @@ fn resolve_recursive(
         vars: doc.vars.clone(),
         env: doc.env.clone(),
         adapters: merged_adapters,
-        triggers: doc.triggers.clone(),
         sandbox: doc.sandbox.clone(),
         jobs: expanded_jobs,
     })
@@ -817,11 +816,6 @@ fn interpolate_job_inputs(
         uses: None,
         with: BTreeMap::new(),
         secrets: job.secrets.clone(),
-        runs_on: job
-            .runs_on
-            .iter()
-            .map(|label| interpolate_inputs(label, inputs))
-            .collect(),
         paths: job
             .paths
             .iter()

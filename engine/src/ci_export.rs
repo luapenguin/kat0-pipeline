@@ -58,18 +58,15 @@ pub enum InitTemplate {
     MonorepoShardMerge,
     /// Ephemeral isolated container execution (`--rm --read-only --tmpfs --network=none`) leaving zero host residue.
     EphemeralSandbox,
-    /// Distributed self-hosted runner workflow targeting mTLS `hub` + `agent` workers via `runs_on`.
-    HubAgentMtls,
 }
 
 impl InitTemplate {
     /// All built-in templates in canonical display order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 4] = [
         Self::Rust,
         Self::PlaywrightE2e,
         Self::MonorepoShardMerge,
         Self::EphemeralSandbox,
-        Self::HubAgentMtls,
     ];
 
     /// Parses a template name (case-insensitive, accepts canonical kebab-case aliases).
@@ -79,9 +76,8 @@ impl InitTemplate {
             "playwright" | "playwright-e2e" => Ok(Self::PlaywrightE2e),
             "monorepo" | "monorepo-shard-merge" => Ok(Self::MonorepoShardMerge),
             "sandbox" | "ephemeral-sandbox" => Ok(Self::EphemeralSandbox),
-            "hub-agent" | "hub-agent-mtls" | "mtls" => Ok(Self::HubAgentMtls),
             other => Err(EngineError::new(format!(
-                "Unknown init template {other:?}. Valid templates: rust, playwright-e2e, monorepo-shard-merge, ephemeral-sandbox, hub-agent-mtls"
+                "Unknown init template {other:?}. Valid templates: rust, playwright-e2e, monorepo-shard-merge, ephemeral-sandbox"
             ))),
         }
     }
@@ -93,7 +89,6 @@ impl InitTemplate {
             Self::PlaywrightE2e => "playwright-e2e",
             Self::MonorepoShardMerge => "monorepo-shard-merge",
             Self::EphemeralSandbox => "ephemeral-sandbox",
-            Self::HubAgentMtls => "hub-agent-mtls",
         }
     }
 
@@ -106,7 +101,6 @@ impl InitTemplate {
             Self::EphemeralSandbox => {
                 "Ephemeral rootless Podman/Docker sandbox with zero host residue"
             }
-            Self::HubAgentMtls => "Distributed workflow with runs_on labels for hub + agent mTLS",
         }
     }
 }
@@ -255,34 +249,6 @@ stage = "Sandbox"
 paths = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock"]
 steps = [
   { id = "ephemeral-run", title = "Run offline cargo test inside microVM sandbox", command = ["cargo", "test", "--offline", "--locked"] },
-]
-"#
-        .to_owned(),
-        InitTemplate::HubAgentMtls => r#"# kat0-pipeline Distributed mTLS workflow (kat0-pipeline-hub + kat0-pipeline-agent)
-# Dispatch via hub or run locally with: kat0-pipeline exec kat0-pipeline.toml
-schema_version = 1
-title = "Distributed mTLS Verification"
-description = "Targets outbound-only mTLS agents via explicit runs_on capability labels"
-workers = 2
-default_timeout_ms = 600000
-
-[jobs.linux-verify]
-title = "Linux x86_64 verification"
-stage = "Verify"
-runs_on = ["linux", "x86_64"]
-paths = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock"]
-steps = [
-  { id = "test", title = "Run unit tests", command = ["cargo", "test", "--workspace", "--locked"] },
-]
-
-[jobs.security-audit]
-title = "Supply-chain audit"
-stage = "Security"
-needs = ["linux-verify"]
-runs_on = ["linux", "x86_64", "audit"]
-paths = ["Cargo.toml", "Cargo.lock", "deny.toml"]
-steps = [
-  { id = "deny", title = "cargo deny check", command = ["cargo", "deny", "--locked", "check"] },
 ]
 "#
         .to_owned(),

@@ -11,7 +11,7 @@ use tokio::{fs, io::AsyncReadExt as _};
 
 use crate::RunResult;
 
-pub(crate) async fn read_bytes(path: &Path, max_bytes: usize) -> RunResult<Vec<u8>> {
+async fn read_bytes(path: &Path, max_bytes: usize) -> RunResult<Vec<u8>> {
     let metadata = fs::metadata(path).await?;
     if !metadata.is_file() {
         return Err("Result path must be a regular file".into());
@@ -33,10 +33,6 @@ pub async fn read(path: &Path) -> RunResult<Snapshot> {
 
 pub fn decode(bytes: &[u8]) -> RunResult<Snapshot> {
     Ok(v2::decode(bytes)?)
-}
-
-pub(crate) fn version(bytes: &[u8]) -> RunResult<u32> {
-    Ok(v2::schema_version(bytes)?)
 }
 
 #[cfg(test)]

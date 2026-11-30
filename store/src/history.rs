@@ -853,105 +853,6 @@ impl HistoryStore {
         })?;
         Ok(report)
     }
-
-    /// Reads the last persisted firing UNIX timestamp (in seconds) for `schedule_key`, if any.
-    pub fn get_cron_last_fired(&self, schedule_key: &str) -> Result<Option<u64>, EngineError> {
-        let conn = self.connect()?;
-        let row: Option<i64> = conn
-            .query_row(
-                "SELECT last_fired_secs FROM cron_state WHERE schedule_key = ?1",
-                params![schedule_key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|err| EngineError::new(format!("Failed to query cron_state: {err}")))?;
-        Ok(row.map(i64_to_u64))
-    }
-
-    /// Persists the most recent scheduled firing timestamp for `schedule_key` so daemon restarts
-    /// never execute duplicate cron ticks.
-    pub fn record_cron_fired(
-        &self,
-        schedule_key: &str,
-        fired_secs: u64,
-        run_id: Option<&str>,
-        updated_at_ms: u64,
-    ) -> Result<(), EngineError> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO cron_state (schedule_key, last_fired_secs, last_run_id, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(schedule_key) DO UPDATE SET
-                 last_fired_secs = excluded.last_fired_secs,
-                 last_run_id = excluded.last_run_id,
-                 updated_at_ms = excluded.updated_at_ms",
-            params![
-                schedule_key,
-                u64_to_i64(fired_secs),
-                run_id,
-                u64_to_i64(updated_at_ms),
-            ],
-        )
-        .map_err(|err| EngineError::new(format!("Failed to update cron_state: {err}")))?;
-        Ok(())
-    }
-
-    /// Atomically claims a webhook delivery identifier for anti-replay protection.
-    ///
-    /// Returns `Ok(true)` if `delivery_key` is fresh and has been recorded until
-    /// `now_secs + ttl_secs`, or `Ok(false)` if an unexpired entry already exists (replay).
-    pub fn claim_webhook_delivery(
-        &self,
-        delivery_key: &str,
-        provider: &str,
-        now_secs: u64,
-        ttl_secs: u64,
-    ) -> Result<bool, EngineError> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction().map_err(|err| {
-            EngineError::new(format!(
-                "Failed to begin webhook delivery transaction: {err}"
-            ))
-        })?;
-        let now_i64 = u64_to_i64(now_secs);
-        let expires_i64 = u64_to_i64(now_secs.saturating_add(ttl_secs));
-
-        tx.execute(
-            "DELETE FROM webhook_deliveries WHERE expires_at_secs <= ?1",
-            params![now_i64],
-        )
-        .map_err(|err| {
-            EngineError::new(format!("Failed to expire old webhook deliveries: {err}"))
-        })?;
-
-        let inserted = tx
-            .execute(
-                "INSERT OR IGNORE INTO webhook_deliveries (
-                     delivery_key, provider, received_at_secs, expires_at_secs
-                 ) VALUES (?1, ?2, ?3, ?4)",
-                params![delivery_key, provider, now_i64, expires_i64],
-            )
-            .map_err(|err| EngineError::new(format!("Failed to record webhook delivery: {err}")))?;
-
-        tx.commit().map_err(|err| {
-            EngineError::new(format!("Failed to commit webhook delivery claim: {err}"))
-        })?;
-        Ok(inserted > 0)
-    }
-
-    /// Removes expired anti-replay entries from `webhook_deliveries` and returns the deleted count.
-    pub fn prune_expired_deliveries(&self, now_secs: u64) -> Result<usize, EngineError> {
-        let conn = self.connect()?;
-        let deleted = conn
-            .execute(
-                "DELETE FROM webhook_deliveries WHERE expires_at_secs <= ?1",
-                params![u64_to_i64(now_secs)],
-            )
-            .map_err(|err| {
-                EngineError::new(format!("Failed to prune expired webhook deliveries: {err}"))
-            })?;
-        Ok(deleted)
-    }
 }
 
 fn migrate(conn: &Connection) -> Result<(), EngineError> {
@@ -1064,24 +965,9 @@ fn migrate(conn: &Connection) -> Result<(), EngineError> {
         .map_err(|err| EngineError::new(format!("Failed to apply history migration v1: {err}")))?;
     }
     if current < 2 {
+        // Legacy migration slot reserved for historical schema continuity (v1 -> v2 -> v3).
         conn.execute_batch(
             "BEGIN;
-             CREATE TABLE IF NOT EXISTS cron_state (
-                 schedule_key TEXT PRIMARY KEY,
-                 last_fired_secs INTEGER NOT NULL,
-                 last_run_id TEXT,
-                 updated_at_ms INTEGER NOT NULL
-             );
-
-             CREATE TABLE IF NOT EXISTS webhook_deliveries (
-                 delivery_key TEXT PRIMARY KEY,
-                 provider TEXT NOT NULL,
-                 received_at_secs INTEGER NOT NULL,
-                 expires_at_secs INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_expires
-                 ON webhook_deliveries(expires_at_secs);
-
              INSERT INTO schema_migrations (version, applied_at_ms) VALUES (2, 0);
              COMMIT;",
         )
@@ -1386,56 +1272,6 @@ mod tests {
         assert_eq!(
             store.list_runs(&HistoryFilter::default()).unwrap().len(),
             20
-        );
-    }
-
-    #[test]
-    fn persists_cron_state_and_enforces_webhook_anti_replay_deduplication() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("daemon.db");
-        let store = HistoryStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
-
-        assert_eq!(
-            store.get_cron_last_fired("wf::cron::nightly").unwrap(),
-            None
-        );
-        store
-            .record_cron_fired(
-                "wf::cron::nightly",
-                1_700_000_100,
-                Some("run-1"),
-                1_700_000_100_000,
-            )
-            .unwrap();
-        assert_eq!(
-            store.get_cron_last_fired("wf::cron::nightly").unwrap(),
-            Some(1_700_000_100)
-        );
-        // Re-opening preserves state cleanly across daemon restarts.
-        let reopened = HistoryStore::open(&db_path).unwrap();
-        assert_eq!(
-            reopened.get_cron_last_fired("wf::cron::nightly").unwrap(),
-            Some(1_700_000_100)
-        );
-
-        // Fresh webhook delivery is accepted once and rejected on replay until TTL expires.
-        assert!(
-            reopened
-                .claim_webhook_delivery("github:deliv-42", "github", 1_000, 300)
-                .unwrap()
-        );
-        assert!(
-            !reopened
-                .claim_webhook_delivery("github:deliv-42", "github", 1_100, 300)
-                .unwrap()
-        );
-        // After expiration (1_000 + 300 == 1_300), the same key is pruned and reclaimable.
-        assert_eq!(reopened.prune_expired_deliveries(1_300).unwrap(), 1);
-        assert!(
-            reopened
-                .claim_webhook_delivery("github:deliv-42", "github", 1_301, 300)
-                .unwrap()
         );
     }
 

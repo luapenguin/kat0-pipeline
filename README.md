@@ -6,26 +6,23 @@ Live terminal and browser pipeline runner, NDJSON v3 event protocol, and standal
 
 ## Workspace layout
 
-This workspace contains twelve crates sharing a single `Cargo.lock` and producing the core CLI binary (`kat0-pipeline`) plus opt-in `kat0-pipeline-daemon`, `kat0-pipeline-hub`, and `kat0-pipeline-agent` binaries:
+This workspace contains nine crates sharing a single `Cargo.lock` and producing a single CLI binary (`kat0-pipeline`):
 
 - [`protocol`](protocol/src/lib.rs) (`kat0-pipeline-protocol`): pure `serde` library with zero I/O or async runtime dependencies. Defines the hierarchical `Job -> Case -> Step` model (`Definition`, `Snapshot`, `RunSummary`, `Status` including `Cancelled`, `FailureKind`, `SkipReason`, `AttemptRecord`, `Attachment`), `PipelineBuilder`, size/security quotas, v2 snapshot codec (with verified root `summary` including `cases_flaky` and `retries_total`), and NDJSON v3 event/reducer state machine with bounded retries.
-- [`engine`](engine/src/lib.rs) (`kat0-pipeline-engine`): pure, I/O-free orchestration domain engine (Layer 1) with zero Tokio or browser dependencies. Provides arbitrary acyclic DAG planning and automatic topological stage layout (`DagPlan`, `DagScheduler`), safe bounded conditional expressions (`Condition`, `EvalContext` including `matrix.<key>`), deterministic retry policies and budgets (`RetryPolicy`, `BackoffStrategy`, `RetryBudget`), deterministic matrix expansion (`MatrixSpec`), sharding (`ShardSpec`, `ShardStrategy::{RoundRobin, ConsistentHash, DurationWeighted}`), failed-task rerun planning (`compute_rerun_plan`), snapshot merging (`merge_snapshots`), step adapter contracts (`StepAdapter`, `AdapterManifest`, `ExternalAdapterConfig`, `AdapterRequest`/`AdapterResponse`), reusable workflow resolution with SHA-256 lockfile verification (`resolve_workflow`, `WorkflowLockfile`), artifact handoff specs (`ArtifactStore`, `JobArtifactsSpec`), and the declarative TOML (primary) + JSON (secondary) workflow compiler (`WorkflowDoc`).
+- [`engine`](engine/src/lib.rs) (`kat0-pipeline-engine`): pure, I/O-free orchestration domain engine (Layer 1) with zero Tokio or browser dependencies. Provides arbitrary acyclic DAG planning and automatic topological stage layout (`DagPlan`, `DagScheduler`), safe bounded conditional expressions (`Condition`, `EvalContext` including `matrix.<key>` and `event.<key>`), deterministic retry policies and budgets (`RetryPolicy`, `BackoffStrategy`, `RetryBudget`), deterministic matrix expansion (`MatrixSpec`), sharding (`ShardSpec`, `ShardStrategy::{RoundRobin, ConsistentHash, DurationWeighted}`), path-based impact filtering (`compute_impact_selection`, `glob_matches`), failed-task rerun planning (`compute_rerun_plan`), snapshot merging (`merge_snapshots`), external test report ingestion (`ingest_report`), CI wrapper generation (`export_ci_yaml`), step adapter contracts (`StepAdapter`, `AdapterManifest`, `ExternalAdapterConfig`, `AdapterRequest`/`AdapterResponse`), reusable workflow resolution with SHA-256 lockfile verification (`resolve_workflow`, `WorkflowLockfile`), ephemeral sandbox planning (`SandboxSpec`), artifact handoff specs (`ArtifactStore`, `JobArtifactsSpec`), failure diagnostics (`diagnose_failures`), and the declarative TOML (primary) + JSON (secondary) workflow compiler (`WorkflowDoc`).
 - [`reporter`](reporter/src/lib.rs) (`kat0-pipeline-reporter`): async producer library (Tokio + private Unix socket / Windows Named Pipe IPC) with zero `axum`, `leptos`, or `playwright-rs` dependencies. Provides clonable `Send + Sync` `Reporter` + `ReporterBuilder` (secret redaction & `--fail-fast`), scoped `JobReporter`/`CaseReporter`, generic scoped fixtures (`FixtureRegistry` with `Run`/`Worker`/`Job`/`Case` scopes and guaranteed LIFO async teardown), `TypedFailure` constructors, orchestrator-aware `SnapshotSink`, DAG-powered `PipelineHarness` (`matrix_job`, `needs`, `when`/`when_fn`, `--retries`, `--shard`, `--rerun-failed`, `--filter`/`--list`/`--fail-fast`/`--workers`), and execution combinators (`execute::retry`, `execute::within`, `execute::with_cleanup`).
-- [`store`](store/src/lib.rs) (`kat0-pipeline-store`): local content-addressed artifact store (CAS, Layer 2) implementing `kat0_pipeline_engine::ArtifactStore` with SHA-256 deduplication and read-time integrity checks, atomic staging (`sync_all` + `persist_noclobber`), anti-symlink/anti-traversal workspace upload/download, per-artifact/per-run quotas, and TTL retention pruning with unreferenced blob GC.
+- [`store`](store/src/lib.rs) (`kat0-pipeline-store`): local content-addressed artifact store (CAS, Layer 2) implementing `kat0_pipeline_engine::ArtifactStore` with SHA-256 deduplication and read-time integrity checks, atomic staging (`sync_all` + `persist_noclobber`), anti-symlink/anti-traversal workspace upload/download, per-artifact/per-run quotas, TTL retention pruning with unreferenced blob GC, SQLite run history (`HistoryStore`), and encrypted local vault (`EncryptedVaultProvider`).
 - [`playwright`](playwright/src/lib.rs) (`kat0-pipeline-playwright`): optional, independent adapter crate isolating `playwright-rs` error classification (`classify_error`, `assertion_error`, `startup_error`), `StepAdapter` integration (`PlaywrightAdapter`), browser-agnostic context/page lifecycle helpers (`with_context<T>`, `with_page<T>`), composable `Fixture` wrappers (`BrowserFixture`, `StorageStateFixture`, `ContextFixture`, `PageFixture`, `with_trace_on_failure`), and Firefox session/pinned-binary helpers (`FirefoxSession::launch`, `FirefoxSession::pinned_executable`).
 - [`server`](server/src/main.rs) (`kat0-pipeline`): host-only CLI binary (`init`, `check`, `output`, `export-ci`, `ingest`, `run`, `exec`, `watch`, `merge`, `export`, `history`, `stats`, `vault`, `sample`, `import`, `serve`) with built-in (`exec`, `ndjson`, `http`) and SHA-256-pinned external adapters, opt-in ephemeral sandboxes (`podman`/`krun`, `docker`/`runsc`, `microsandbox`, `apptainer`), governed dynamic matrix expansion (`matrix.from_output`), reusable workflow lockfile verification, CAS artifact handoffs (`GET /artifacts/{sha256}/{filename}` with `Content-Disposition: attachment`), actionable redacted failure diagnostics, and embedded WASM/JS/CSS panel assets (no `leptos`, `playwright-rs`, or external webhook listener dependency; loopback-only `127.0.0.1`).
-- [`daemon`](daemon/src/lib.rs) (`kat0-pipeline-daemon`): opt-in Layer 3 cron scheduler and signed webhook ingestion service (Axum + Tokio + SQLite) verifying GitHub (`X-Hub-Signature-256`), GitLab (`X-Gitlab-Token`), and Generic (`X-Kat0-Timestamp` + `X-Kat0-Signature-256`) webhooks in constant time with SQLite anti-replay deduplication, rate limiting, bounded queue backpressure, persistent cron watermarks (`overlap`/`misfire`), and graceful shutdown draining.
-- [`hub`](hub/src/lib.rs) (`kat0-pipeline-hub`): opt-in Layer 3 distributed control plane with TLS 1.3 / mTLS (`rustls` + `ring`, zero OpenSSL), runner label matching (`runs_on`), heartbeats, expiring job leases with automatic re-dispatch, least-privilege CAS artifact and secret brokering, and real-time NDJSON v3 SSE aggregation.
-- [`agent`](agent/src/lib.rs) (`kat0-pipeline-agent`): opt-in Layer 3 outbound-only distributed worker (zero inbound ports) connecting over TLS/mTLS (`rustls`), executing leased jobs inside isolated ephemeral `0700` workspaces with Unix process groups, SHA-256 artifact verification, secret redaction, and graceful drain on `SIGTERM` or distributed cancellation.
 - [`client`](client/src/lib.rs) (`kat0-pipeline-client`, `publish = false`): Leptos CSR WASM panel rendering live SSE (`/events`, `/snapshot` resync), live reactive graph redraw for governed dynamic expansions (`Dynamic` badges and `parent_job_id` / `payload_sha256` provenance), actionable diagnostic cards (`New regression`, `Known flaky`, `Persistent failure`, `Environment issue`), collapsible matrix job groups, matrix axis badges, `Cancelled` status, `Flaky` badges, prior retry attempts, structured skip reasons, evidence attachments, and standalone offline reports.
 - [`xtask`](xtask/src/main.rs) (`publish = false`): reproducible build and SHA-256 verification of the embedded panel assets under [`server/assets/`](server/assets/), workspace policy checks (`check-policy`), and local 6-stage CI mirror (`ci`).
-- [`e2e`](e2e/README.md) (`kat0-pipeline-e2e`, `publish = false`): Firefox browser verification suite (`pipeline_viewer`) for offline reports, live SSE updates, live dynamic expansion redraw, diagnostic cards, and orchestrated `run`, plus multi-agent mTLS distributed runner tests (`distributed_runners`).
+- [`e2e`](e2e/README.md) (`kat0-pipeline-e2e`, `publish = false`): Firefox browser verification suite (`pipeline_viewer`) for offline reports, live SSE updates, live dynamic expansion redraw, diagnostic cards, and orchestrated `run`.
 
 See also: [Wire Protocol Specification](docs/PROTOCOL.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
 
 ## Installing the CLI
 
-Prebuilt binaries for **`kat0-pipeline`**, **`kat0-pipeline-daemon`**, **`kat0-pipeline-hub`**, and **`kat0-pipeline-agent`** across Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`) are published on [GitHub Releases](https://github.com/luapenguin/kat0-pipeline/releases) alongside `SHA256SUMS.txt` and `LICENSE`.
+Prebuilt **`kat0-pipeline`** binaries across Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`) are published on [GitHub Releases](https://github.com/luapenguin/kat0-pipeline/releases) alongside `SHA256SUMS.txt` and `LICENSE`.
 
 From `crates.io` or source:
 
@@ -42,7 +39,7 @@ kat0-pipeline --help
 ### Scaffold, lint portability, export CI wrappers, and ingest external reports (`init`, `check`, `output`, `export-ci`, `ingest`)
 
 ```sh
-# Generate a starter workflow (rust, playwright-e2e, monorepo-shard-merge, ephemeral-sandbox, hub-agent-mtls)
+# Generate a starter workflow (rust, playwright-e2e, monorepo-shard-merge, ephemeral-sandbox)
 kat0-pipeline init --template rust
 
 # Validate DAG, lockfile SHA-256, sandbox digests, and cross-platform shell portability
@@ -123,36 +120,11 @@ KAT0_PIPELINE_VAULT_KEY="..." kat0-pipeline vault set API_TOKEN --from-env API_T
 KAT0_PIPELINE_VAULT_KEY="..." kat0-pipeline vault list
 ```
 
-### Local file watch (`watch`) and opt-in cron/webhook daemon (`kat0-pipeline-daemon`)
+### Local file watch (`watch`)
 
 ```sh
 # Local development watch mode (zero network exposure, debounced graceful restart)
 kat0-pipeline watch --paths src --debounce-ms 300 kat0-pipeline.toml
-
-# Opt-in cron scheduler & signed webhook ingestion daemon
-KAT0_GITHUB_WEBHOOK_SECRET="..." cargo run --locked -p kat0-pipeline-daemon -- \
-  --workflow kat0-pipeline.toml \
-  --history-db .kat0/history.db \
-  --bind 127.0.0.1:8787
-```
-
-### Opt-in distributed runners (`kat0-pipeline-hub` + `kat0-pipeline-agent`)
-
-```sh
-# Control plane with mTLS and CAS artifact broker
-KAT0_HUB_ADMIN_TOKEN="..." KAT0_HUB_REGISTRATION_TOKEN="..." \
-  cargo run --locked -p kat0-pipeline-hub -- \
-  --artifact-store .kat0/cas \
-  --history-db .kat0/history.db \
-  --tls-cert certs/server.crt --tls-key certs/server.key --tls-client-ca certs/ca.crt \
-  --bind 127.0.0.1:8844
-
-# Outbound-only worker agent (zero inbound ports) advertising capability labels
-KAT0_HUB_REGISTRATION_TOKEN="..." \
-  cargo run --locked -p kat0-pipeline-agent -- \
-  --hub https://127.0.0.1:8844 \
-  --name worker-linux-1 --label linux --label x86_64 \
-  --ca-cert certs/ca.crt --client-cert certs/client.crt --client-key certs/client.key
 ```
 
 ### Merge sharded snapshots (`merge`)
@@ -175,7 +147,7 @@ kat0-pipeline export --junit target/junit.xml path/to/snapshot.json
 kat0-pipeline sample
 ```
 
-### Import a finished v1 or v2 JSON file (`import`)
+### Import a finished v2 JSON snapshot (`import`)
 
 ```sh
 kat0-pipeline import path/to/snapshot.json
@@ -268,10 +240,10 @@ Individual checks:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked -p kat0-pipeline-protocol -p kat0-pipeline-reporter -p kat0-pipeline-playwright -p kat0-pipeline -p xtask -p kat0-pipeline-e2e --all-targets -- -D warnings
+cargo clippy --locked -p kat0-pipeline-protocol -p kat0-pipeline-engine -p kat0-pipeline-reporter -p kat0-pipeline-store -p kat0-pipeline-playwright -p kat0-pipeline -p xtask -p kat0-pipeline-e2e --all-targets -- -D warnings
 cargo clippy --locked -p kat0-pipeline-client --lib --target wasm32-unknown-unknown -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --locked -p kat0-pipeline-protocol -p kat0-pipeline-reporter -p kat0-pipeline-playwright --no-deps
-cargo test --locked -p kat0-pipeline-protocol -p kat0-pipeline-reporter -p kat0-pipeline-playwright -p kat0-pipeline -p xtask -p kat0-pipeline-e2e
+RUSTDOCFLAGS="-D warnings" cargo doc --locked -p kat0-pipeline-protocol -p kat0-pipeline-engine -p kat0-pipeline-reporter -p kat0-pipeline-store -p kat0-pipeline-playwright --no-deps
+cargo test --locked -p kat0-pipeline-protocol -p kat0-pipeline-engine -p kat0-pipeline-reporter -p kat0-pipeline-store -p kat0-pipeline-playwright -p kat0-pipeline -p xtask -p kat0-pipeline-e2e
 cargo run --locked -p xtask -- verify-panel
 ```
 

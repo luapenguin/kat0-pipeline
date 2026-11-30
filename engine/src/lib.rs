@@ -46,10 +46,8 @@
 pub mod adapter;
 pub mod artifact;
 pub mod ci_export;
-pub mod cron;
 pub mod dag;
 pub mod diagnostics;
-pub mod distributed;
 pub mod error;
 pub mod expr;
 pub mod flaky;
@@ -65,7 +63,6 @@ pub mod sandbox;
 pub mod secret;
 pub mod sha256;
 pub mod shard;
-pub mod trigger;
 pub mod workflow;
 
 pub use adapter::{
@@ -83,9 +80,6 @@ pub use ci_export::{
     CiExportOptions, CiProvider, DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER, InitTemplate,
     export_ci_yaml, render_init_template,
 };
-pub use cron::{
-    CronSchedule, CronTriggerSpec, MisfirePolicy, OverlapPolicy, parse_timezone_offset,
-};
 pub use dag::{
     DagJobSpec, DagPlan, DagScheduler, DynamicExpansionOutcome, JobOutcome, ScheduleAction,
     SchedulerOptions,
@@ -93,14 +87,6 @@ pub use dag::{
 pub use diagnostics::{
     DiagnosticContext, DiagnosticHistoryContext, DiagnosticHistoryItem, StepFailureMetadata,
     diagnose_failures, redact_diagnostic_hint, redact_diagnostics,
-};
-pub use distributed::{
-    AgentHeartbeatRequest, AgentHeartbeatResponse, AgentInfo, AgentRegisterRequest,
-    AgentRegisterResponse, ArtifactDownloadAssignment, CompletedDistributedRun, CoordinatorConfig,
-    DistributedStepCommand, DistributedStepSpec, ExpiredLeaseEvent, HubCoordinator, JobAssignment,
-    LeaseCompleteRequest, LeaseEventBatchRequest, LeasePollResponse, PollAssignmentResult,
-    ReapLeasesResult, RunStatusResponse, SubmitRunRequest, SubmitRunResponse, labels_match,
-    validate_job_labels, validate_runner_label,
 };
 pub use error::EngineError;
 pub use expr::{Condition, EvalContext};
@@ -113,8 +99,8 @@ pub use history::{
     RunDetail, RunRecord, compute_history_diff,
 };
 pub use impact::{
-    ImpactSelection, compute_impact_selection, expand_transitive_needs, validate_changed_paths,
-    validate_job_path_filters,
+    ImpactSelection, compute_impact_selection, expand_transitive_needs, glob_matches,
+    validate_changed_paths, validate_job_path_filters,
 };
 pub use ingest::{IngestFormat, IngestOptions, ingest_report, ingest_report_ndjson};
 pub use kat0_pipeline_protocol as protocol;
@@ -142,11 +128,6 @@ pub use secret::{
     SecretString, resolve_job_secrets, validate_secret_name, validate_secret_value,
 };
 pub use shard::{ShardItem, ShardSpec, ShardStrategy, assign_shard, durations_from_snapshot};
-pub use trigger::{
-    WebhookEvent, WebhookProvider, WebhookTriggerSpec, WorkflowTriggers, glob_matches,
-    match_webhook_trigger, parse_webhook_event, sign_hmac_sha256_hex, validate_delivery_id,
-    verify_generic_signature, verify_github_signature, verify_gitlab_token,
-};
 pub use workflow::{
     CompiledJob, CompiledStep, CompiledWorkflow, DynamicJobTemplate, ExpandedDynamicBatch,
     PortabilityIssue, StepCommand, WORKFLOW_SCHEMA_VERSION, WorkflowDoc, WorkflowFormat,

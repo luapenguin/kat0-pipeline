@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    collections::BTreeMap,
     error::Error,
     fmt,
     path::{Path, PathBuf},
 };
 
-use kat0_pipeline_protocol::{
-    limits::{MAX_SNAPSHOT_BYTES, MAX_V1_BYTES},
-    model::{Column, Definition, Job, JobOrigin, JobState, Row, Snapshot, Status, Step},
-    v2::{self, check_size, validate_label},
-};
-use serde::{Deserialize, de::IgnoredAny};
+use kat0_pipeline_protocol::model::{Snapshot, Status};
 
 use crate::{
     RunResult,
@@ -21,16 +15,13 @@ use crate::{
     wire,
 };
 
-const SCHEMA_VERSION: u32 = 1;
-const MAX_STEPS: usize = 64;
-
 pub struct ImportedRun {
     pub snapshot: Snapshot,
     pub report_path: PathBuf,
     pub failures: Vec<Failure>,
 }
 
-/// Validates a completed external result before reserving a report path. No jobs are run.
+/// Validates a completed external v2 snapshot before reserving a report path. No jobs are run.
 pub async fn prepare(input: &Path, output_root: &Path) -> RunResult<ImportedRun> {
     prepare_run(input, output_root).await.map_err(|source| {
         ImportError {
@@ -64,186 +55,17 @@ impl Error for ImportError {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecordedRun {
-    // The dispatcher checks the version before this strict deserialization.
-    #[serde(rename = "schema_version")]
-    _schema_version: IgnoredAny,
-    job_id: String,
-    job_title: String,
-    elapsed_ms: u64,
-    steps: Vec<RecordedStep>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecordedStep {
-    id: String,
-    title: String,
-    result: RecordedResult,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-enum RecordedResult {
-    Passed {
-        started_ms: u64,
-        duration_ms: u64,
-    },
-    Failed {
-        started_ms: u64,
-        duration_ms: u64,
-        kind: RecordedFailure,
-    },
-    Skipped {},
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum RecordedFailure {
-    Startup,
-    Assertion,
-    Execution,
-}
-
 async fn prepare_run(input: &Path, output_root: &Path) -> RunResult<ImportedRun> {
-    let bytes = wire::read_bytes(input, MAX_SNAPSHOT_BYTES).await?;
-    let (snapshot, failures) = match wire::version(&bytes)? {
-        SCHEMA_VERSION => {
-            check_size(bytes.len() as u64, MAX_V1_BYTES)?;
-            decode_v1(serde_json::from_slice(&bytes)?)?
-        }
-        v2::SCHEMA_VERSION => {
-            let snapshot = wire::decode(&bytes)?;
-            if snapshot.status == Status::Running {
-                return Err("Generating a report requires a finished run".into());
-            }
-            let failures = snapshot_failures(&snapshot);
-            (snapshot, failures)
-        }
-        version => return Err(format!("Unsupported result schema version: {version}").into()),
-    };
+    let snapshot = wire::read(input).await?;
+    if snapshot.status == Status::Running {
+        return Err("Generating a report requires a finished run".into());
+    }
+    let failures = snapshot_failures(&snapshot);
     Ok(ImportedRun {
         snapshot,
         report_path: reserve_report(output_root).await?,
         failures,
     })
-}
-
-fn decode_v1(record: RecordedRun) -> RunResult<(Snapshot, Vec<Failure>)> {
-    let RecordedRun {
-        job_id,
-        job_title,
-        elapsed_ms,
-        steps,
-        ..
-    } = record;
-    if !(1..=MAX_STEPS).contains(&steps.len()) {
-        return Err("Result requires between 1 and 64 steps".into());
-    }
-    validate_label(&job_id, &job_title)?;
-
-    let mut definition_steps = Vec::with_capacity(steps.len());
-    let mut recorded_steps = BTreeMap::new();
-    let mut failures = Vec::new();
-    let mut skipped = false;
-    let mut previous_end = 0;
-    for RecordedStep { id, title, result } in steps {
-        validate_label(&id, &title)?;
-        let row = match result {
-            RecordedResult::Passed {
-                started_ms,
-                duration_ms,
-            } => timed_row(
-                Status::Passed,
-                started_ms,
-                duration_ms,
-                elapsed_ms,
-                &mut previous_end,
-            )?,
-            RecordedResult::Failed {
-                started_ms,
-                duration_ms,
-                kind,
-            } => {
-                let row = timed_row(
-                    Status::Failed,
-                    started_ms,
-                    duration_ms,
-                    elapsed_ms,
-                    &mut previous_end,
-                )?;
-                let kind = match kind {
-                    RecordedFailure::Startup => FailureKind::Startup,
-                    RecordedFailure::Assertion => FailureKind::Assertion,
-                    RecordedFailure::Execution => FailureKind::Execution,
-                };
-                failures.push(external_failure(&job_id, Some(&id), kind));
-                row
-            }
-            RecordedResult::Skipped {} => {
-                skipped = true;
-                Row::skipped(None)
-            }
-        };
-        recorded_steps.insert(id.clone(), row);
-        definition_steps.push(Step { id, title });
-    }
-    if skipped && failures.is_empty() {
-        return Err("A passing result cannot contain skipped steps".into());
-    }
-
-    let definition = Definition {
-        title: "Imported E2E result".into(),
-        description: "Recorded results from an external run. Import does not execute tests.".into(),
-        columns: vec![Column {
-            title: "External run".into(),
-            jobs: vec![Job {
-                id: job_id.clone(),
-                title: job_title,
-                is_test: true,
-                dependencies: vec![],
-                steps: definition_steps,
-                cases: vec![],
-                matrix_group: None,
-                matrix_values: BTreeMap::new(),
-                origin: JobOrigin::Static,
-            }],
-        }],
-    };
-    let status = Status::completed(failures.is_empty());
-    let snapshot = Snapshot::from_parts(
-        definition,
-        status,
-        elapsed_ms,
-        BTreeMap::from([(
-            job_id,
-            JobState {
-                row: Row::completed(status, 0, elapsed_ms),
-                steps: recorded_steps,
-                cases: BTreeMap::new(),
-            },
-        )]),
-    )?;
-    Ok((snapshot, failures))
-}
-
-fn timed_row(
-    status: Status,
-    started_ms: u64,
-    duration_ms: u64,
-    elapsed_ms: u64,
-    previous_end: &mut u64,
-) -> RunResult<Row> {
-    let Some(end) = started_ms
-        .checked_add(duration_ms)
-        .filter(|&end| started_ms >= *previous_end && end <= elapsed_ms)
-    else {
-        return Err("Step timings overlap, are out of order, or exceed run duration".into());
-    };
-    *previous_end = end;
-    Ok(Row::completed(status, started_ms, duration_ms))
 }
 
 fn external_failure(job: &str, step: Option<&str>, kind: FailureKind) -> Failure {
@@ -327,22 +149,46 @@ fn snapshot_failures(snapshot: &Snapshot) -> Vec<Failure> {
 
 #[cfg(test)]
 mod tests {
+    use kat0_pipeline_protocol::{limits::MAX_SNAPSHOT_BYTES, model::Row};
     use serde_json::{Value, json};
     use tokio::fs;
 
     use super::*;
     use crate::validate;
 
-    fn completed_run() -> Value {
+    fn completed_v2_snapshot() -> Value {
         json!({
-            "schema_version": 1,
-            "job_id": "smoke-example",
-            "job_title": "Example smoke",
-            "elapsed_ms": 430,
-            "steps": [
-                {"id": "start", "title": "Start", "result": {"status": "passed", "started_ms": 0, "duration_ms": 160}},
-                {"id": "check", "title": "Check", "result": {"status": "passed", "started_ms": 200, "duration_ms": 150}}
-            ]
+            "schema_version": 2,
+            "snapshot": {
+                "definition": {
+                    "title": "Example smoke",
+                    "description": "Completed v2 snapshot",
+                    "columns": [{
+                        "title": "Verify",
+                        "jobs": [{
+                            "id": "smoke-example",
+                            "title": "Example smoke",
+                            "is_test": true,
+                            "dependencies": [],
+                            "steps": [
+                                {"id": "start", "title": "Start"},
+                                {"id": "check", "title": "Check"}
+                            ]
+                        }]
+                    }]
+                },
+                "status": "passed",
+                "elapsed_ms": 430,
+                "jobs": {
+                    "smoke-example": {
+                        "row": {"status": "passed", "started_ms": 0, "duration_ms": 430},
+                        "steps": {
+                            "start": {"status": "passed", "started_ms": 0, "duration_ms": 160},
+                            "check": {"status": "passed", "started_ms": 200, "duration_ms": 150}
+                        }
+                    }
+                }
+            }
         })
     }
 
@@ -355,9 +201,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn imports_completed_rows_and_original_timings() {
+    async fn imports_completed_v2_rows_and_original_timings() {
         let dir = tempfile::tempdir().unwrap();
-        let input = write_result(dir.path(), &completed_run()).await;
+        let input = write_result(dir.path(), &completed_v2_snapshot()).await;
         let root = dir.path().join("reports");
         let first = prepare(&input, &root).await.unwrap();
         let second = prepare(&input, &root).await.unwrap();
@@ -382,16 +228,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn imports_failed_steps_and_cleanup_evidence_without_executing_jobs() {
+    async fn imports_failed_v2_steps_without_executing_jobs() {
         let dir = tempfile::tempdir().unwrap();
-        let mut run = completed_run();
-        run["steps"][0]["result"] =
-            json!({"status": "failed", "kind": "startup", "started_ms": 0, "duration_ms": 160});
-        run["steps"][1]["result"] = json!({"status": "skipped"});
-        run["steps"].as_array_mut().unwrap().push(json!({
-            "id": "release", "title": "Release", "result": {"status": "failed", "kind": "execution", "started_ms": 200, "duration_ms": 150}
-        }));
-        let input = write_result(dir.path(), &run).await;
+        let mut doc = completed_v2_snapshot();
+        doc["snapshot"]["status"] = json!("failed");
+        doc["snapshot"]["jobs"]["smoke-example"]["row"]["status"] = json!("failed");
+        doc["snapshot"]["jobs"]["smoke-example"]["steps"]["start"] =
+            json!({"status": "failed", "started_ms": 0, "duration_ms": 160});
+        doc["snapshot"]["jobs"]["smoke-example"]["steps"]["check"] = json!({"status": "skipped"});
+
+        let input = write_result(dir.path(), &doc).await;
         let imported = prepare(&input, &dir.path().join("reports")).await.unwrap();
         assert_eq!(imported.snapshot.status, Status::Failed);
         assert_eq!(
@@ -404,20 +250,15 @@ mod tests {
         let checked = validate::run(imported.failures, &imported.report_path, Ok(())).await;
         assert_eq!(checked.report_path, Some(imported.report_path.as_path()));
         let error = checked.result.unwrap_err();
-        assert_eq!(error.failures().len(), 2);
-        for (failure, (step, kind)) in error.failures().iter().zip([
-            ("start", FailureKind::Startup),
-            ("release", FailureKind::Execution),
-        ]) {
-            assert_eq!(failure.kind, kind);
-            assert_eq!(
-                failure.site,
-                FailureSite::Task {
-                    job: "smoke-example".into(),
-                    step: Some(step.into())
-                }
-            );
-        }
+        assert_eq!(error.failures().len(), 1);
+        assert_eq!(error.failures()[0].kind, FailureKind::Execution);
+        assert_eq!(
+            error.failures()[0].site,
+            FailureSite::Task {
+                job: "smoke-example".into(),
+                step: Some("start".into()),
+            }
+        );
     }
 
     #[tokio::test]
@@ -433,51 +274,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_incompatible_or_inconsistent_data_before_creating_reports() {
+    async fn rejects_retired_v1_or_inconsistent_v2_data_before_creating_reports() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("reports");
+
+        // Legacy v1 schema documents are no longer accepted.
+        let legacy_v1 = json!({
+            "schema_version": 1,
+            "job_id": "smoke-example",
+            "job_title": "Example smoke",
+            "elapsed_ms": 430,
+            "steps": [
+                {"id": "start", "title": "Start", "result": {"status": "passed", "started_ms": 0, "duration_ms": 160}}
+            ]
+        });
+        let input = write_result(dir.path(), &legacy_v1).await;
+        assert!(prepare(&input, &root).await.is_err());
+        assert!(!root.exists());
+
         for (pointer, invalid) in [
-            ("/schema_version", json!(2)),
+            ("/schema_version", json!(1)),
             ("/schema_version", json!(99)),
-            ("/job_id", json!("invalid/job")),
-            ("/steps", json!([])),
-            ("/steps/1/id", json!("start")),
-            ("/steps/0/result", json!({"status": "running"})),
-            ("/steps/0/result", json!({"status": "skipped"})),
+            ("/snapshot/status", json!("running")),
+            ("/snapshot/elapsed_ms", json!(42)),
             (
-                "/steps/0/result",
-                json!({"status": "failed", "kind": "unknown", "started_ms": 0, "duration_ms": 160}),
+                "/snapshot/jobs/smoke-example/steps/check",
+                json!({"status": "passed", "started_ms": 159, "duration_ms": 150}),
             ),
             (
-                "/steps/0/result",
-                json!({"status": "passed", "started_ms": 0, "duration_ms": 160, "details": "ineligible data"}),
+                "/snapshot/jobs/smoke-example/steps/check",
+                json!({"status": "skipped", "duration_ms": 3}),
             ),
-            (
-                "/steps/0/result",
-                json!({"status": "passed", "started_ms": 1, "duration_ms": u64::MAX}),
-            ),
-            ("/steps/1/result/started_ms", json!(159)),
-            ("/steps/1/result/duration_ms", json!(500)),
         ] {
-            let mut run = completed_run();
-            *run.pointer_mut(pointer).unwrap() = invalid;
-            let input = write_result(dir.path(), &run).await;
+            let mut doc = completed_v2_snapshot();
+            *doc.pointer_mut(pointer).unwrap() = invalid;
+            let input = write_result(dir.path(), &doc).await;
             assert!(prepare(&input, &root).await.is_err(), "accepted {pointer}");
             assert!(!root.exists(), "created report for invalid {pointer}");
         }
-    }
-
-    #[tokio::test]
-    async fn rejects_skipped_rows_with_timings_even_in_a_failed_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("reports");
-        let mut run = completed_run();
-        run["steps"][0]["result"] =
-            json!({"status": "failed", "kind": "startup", "started_ms": 0, "duration_ms": 160});
-        run["steps"][1]["result"] = json!({"status": "skipped", "duration_ms": 3});
-        let input = write_result(dir.path(), &run).await;
-        assert!(prepare(&input, &root).await.is_err());
-        assert!(!root.exists());
     }
 
     #[tokio::test]
@@ -487,13 +321,7 @@ mod tests {
         let input = dir.path().join("result.json");
         assert!(prepare(&input, &root).await.is_err());
         assert!(prepare(dir.path(), &root).await.is_err());
-        fs::write(&input, b"{\"schema_version\":1,").await.unwrap();
-        assert!(prepare(&input, &root).await.is_err());
-
-        // Oversized v1 payload (> 64 KiB) is rejected even though v2 accepts up to 512 KiB.
-        let mut oversized_v1 = serde_json::to_vec(&completed_run()).unwrap();
-        oversized_v1.resize(MAX_V1_BYTES + 1, b' ');
-        fs::write(&input, &oversized_v1).await.unwrap();
+        fs::write(&input, b"{\"schema_version\":2,").await.unwrap();
         assert!(prepare(&input, &root).await.is_err());
 
         // Oversized file beyond v2 limit (> 512 KiB) is rejected.
