@@ -941,4 +941,76 @@ mod tests {
         assert!(json.contains("[REDACTED]"));
         scrubbed[0].validate().unwrap();
     }
+
+    #[test]
+    fn adversarial_fuzz_corpus_never_panics_breaks_bounds_or_leaks_secrets() {
+        use crate::{
+            Condition, DynamicMatrixPayload, IngestFormat, IngestOptions, SandboxSpec, WorkflowDoc,
+            ingest_report, validate_output_entry,
+        };
+        use kat0_pipeline_protocol::{model::PreflightSummary, v2, v3::decode_line};
+
+        let secret = "FUZZ_CORPUS_SECRET_987654321";
+        let mut redactor = SecretRedactor::new();
+        redactor.register(&crate::SecretString::new(secret));
+
+        let long_utf8 = "🔥".repeat(400);
+        let deep_expr = format!("{}true{}", "(".repeat(64), ")".repeat(64));
+        let corpus: &[&str] = &[
+            "",
+            "\0\r\n\t",
+            &long_utf8,
+            &deep_expr,
+            "<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><testsuite/>",
+            r#"{"include":[{"pkg":"a"}],"run":"rm -rf /"}"#,
+            r#"{"schema_version":2,"extra":1}"#,
+            r#"{"type":"graph_expanded","parent_job_id":"../etc","payload_sha256":"bad","added_columns":[],"added_jobs":[]}"#,
+            "backend = \"podman\"\nimage = \"--privileged\"\n",
+            "schema_version = 1\ntitle = \"X\"\n[jobs.a]\ntitle = \"A\"\nsteps = [{ id = \"s\", title = \"S\", run = 'printf \"x=1\" >> \"$KAT0_PIPELINE_OUTPUT\"' }]\n",
+            "bad\nline=injected",
+            "key=val\0nul",
+        ];
+
+        for sample in corpus {
+            let bytes = sample.as_bytes();
+            let _ = v2::decode(bytes);
+            let _ = decode_line(sample);
+            let _ = PreflightSummary::decode_json(bytes);
+            let _ = Condition::parse(sample);
+            let _ = DynamicMatrixPayload::parse_json(sample);
+            let _ = toml::from_str::<SandboxSpec>(sample);
+            let _ = validate_output_entry(sample, sample);
+            for fmt in [
+                IngestFormat::JunitXml,
+                IngestFormat::NextestJson,
+                IngestFormat::PytestJson,
+                IngestFormat::VitestJson,
+            ] {
+                let _ = ingest_report(fmt, bytes, &IngestOptions::default());
+            }
+            if let Ok(doc) = WorkflowDoc::parse_toml(sample)
+                && let Ok(compiled) = doc.compile()
+            {
+                let _ = compiled.check_portability();
+            }
+
+            // Oversized + multi-byte + control-char + secret-bearing diagnostic hint must always
+            // sanitize cleanly to valid protocol bounds with zero leaked secret.
+            let raw_hint = DiagnosticHint {
+                job_id: "api".into(),
+                case_id: None,
+                step_id: Some("run".into()),
+                code: "execution_failed".into(),
+                origin: FailureOrigin::EnvironmentIssue,
+                summary: format!("{sample}\n{secret}\t{long_utf8}"),
+                probable_cause: format!("{long_utf8} {secret} \r\n {sample}"),
+                suggested_fixes: vec![format!("Fix {secret} {long_utf8}")],
+                rerun_command: Some(format!("TOKEN={secret} {long_utf8}")),
+            };
+            let scrubbed = redact_diagnostic_hint(&raw_hint, &redactor);
+            scrubbed.validate().unwrap();
+            let encoded = serde_json::to_string(&scrubbed).unwrap();
+            assert!(!encoded.contains(secret));
+        }
+    }
 }

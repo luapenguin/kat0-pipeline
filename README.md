@@ -13,31 +13,51 @@ This workspace contains twelve crates sharing a single `Cargo.lock` and producin
 - [`reporter`](reporter/src/lib.rs) (`kat0-pipeline-reporter`): async producer library (Tokio + private Unix socket / Windows Named Pipe IPC) with zero `axum`, `leptos`, or `playwright-rs` dependencies. Provides clonable `Send + Sync` `Reporter` + `ReporterBuilder` (secret redaction & `--fail-fast`), scoped `JobReporter`/`CaseReporter`, generic scoped fixtures (`FixtureRegistry` with `Run`/`Worker`/`Job`/`Case` scopes and guaranteed LIFO async teardown), `TypedFailure` constructors, orchestrator-aware `SnapshotSink`, DAG-powered `PipelineHarness` (`matrix_job`, `needs`, `when`/`when_fn`, `--retries`, `--shard`, `--rerun-failed`, `--filter`/`--list`/`--fail-fast`/`--workers`), and execution combinators (`execute::retry`, `execute::within`, `execute::with_cleanup`).
 - [`store`](store/src/lib.rs) (`kat0-pipeline-store`): local content-addressed artifact store (CAS, Layer 2) implementing `kat0_pipeline_engine::ArtifactStore` with SHA-256 deduplication and read-time integrity checks, atomic staging (`sync_all` + `persist_noclobber`), anti-symlink/anti-traversal workspace upload/download, per-artifact/per-run quotas, and TTL retention pruning with unreferenced blob GC.
 - [`playwright`](playwright/src/lib.rs) (`kat0-pipeline-playwright`): optional, independent adapter crate isolating `playwright-rs` error classification (`classify_error`, `assertion_error`, `startup_error`), `StepAdapter` integration (`PlaywrightAdapter`), browser-agnostic context/page lifecycle helpers (`with_context<T>`, `with_page<T>`), composable `Fixture` wrappers (`BrowserFixture`, `StorageStateFixture`, `ContextFixture`, `PageFixture`, `with_trace_on_failure`), and Firefox session/pinned-binary helpers (`FirefoxSession::launch`, `FirefoxSession::pinned_executable`).
-- [`server`](server/src/main.rs) (`kat0-pipeline`): host-only CLI binary (`run`, `exec`, `watch`, `merge`, `export`, `history`, `stats`, `vault`, `sample`, `import`, `serve`) with built-in (`exec`, `ndjson`, `http`) and SHA-256-pinned external adapters, reusable workflow lockfile verification, CAS artifact handoffs (`GET /artifacts/{sha256}/{filename}` with `Content-Disposition: attachment`), and embedded WASM/JS/CSS panel assets (no `leptos`, `playwright-rs`, or external webhook listener dependency; loopback-only `127.0.0.1`).
+- [`server`](server/src/main.rs) (`kat0-pipeline`): host-only CLI binary (`init`, `check`, `output`, `export-ci`, `ingest`, `run`, `exec`, `watch`, `merge`, `export`, `history`, `stats`, `vault`, `sample`, `import`, `serve`) with built-in (`exec`, `ndjson`, `http`) and SHA-256-pinned external adapters, opt-in ephemeral sandboxes (`podman`/`krun`, `docker`/`runsc`, `microsandbox`, `apptainer`), governed dynamic matrix expansion (`matrix.from_output`), reusable workflow lockfile verification, CAS artifact handoffs (`GET /artifacts/{sha256}/{filename}` with `Content-Disposition: attachment`), actionable redacted failure diagnostics, and embedded WASM/JS/CSS panel assets (no `leptos`, `playwright-rs`, or external webhook listener dependency; loopback-only `127.0.0.1`).
 - [`daemon`](daemon/src/lib.rs) (`kat0-pipeline-daemon`): opt-in Layer 3 cron scheduler and signed webhook ingestion service (Axum + Tokio + SQLite) verifying GitHub (`X-Hub-Signature-256`), GitLab (`X-Gitlab-Token`), and Generic (`X-Kat0-Timestamp` + `X-Kat0-Signature-256`) webhooks in constant time with SQLite anti-replay deduplication, rate limiting, bounded queue backpressure, persistent cron watermarks (`overlap`/`misfire`), and graceful shutdown draining.
 - [`hub`](hub/src/lib.rs) (`kat0-pipeline-hub`): opt-in Layer 3 distributed control plane with TLS 1.3 / mTLS (`rustls` + `ring`, zero OpenSSL), runner label matching (`runs_on`), heartbeats, expiring job leases with automatic re-dispatch, least-privilege CAS artifact and secret brokering, and real-time NDJSON v3 SSE aggregation.
 - [`agent`](agent/src/lib.rs) (`kat0-pipeline-agent`): opt-in Layer 3 outbound-only distributed worker (zero inbound ports) connecting over TLS/mTLS (`rustls`), executing leased jobs inside isolated ephemeral `0700` workspaces with Unix process groups, SHA-256 artifact verification, secret redaction, and graceful drain on `SIGTERM` or distributed cancellation.
-- [`client`](client/src/lib.rs) (`kat0-pipeline-client`, `publish = false`): Leptos CSR WASM panel rendering live SSE (`/events`, `/snapshot` resync), collapsible matrix job groups, matrix axis badges, `Cancelled` status, `Flaky` badges, prior retry attempts, structured skip reasons, evidence attachments, and standalone offline reports.
-- [`xtask`](xtask/src/main.rs) (`publish = false`): reproducible build and SHA-256 verification of the embedded panel assets under [`server/assets/`](server/assets/).
-- [`e2e`](e2e/README.md) (`kat0-pipeline-e2e`, `publish = false`): Firefox browser verification suite for the offline report, live SSE viewer, orchestrated `run`, and declarative `exec` workflows.
+- [`client`](client/src/lib.rs) (`kat0-pipeline-client`, `publish = false`): Leptos CSR WASM panel rendering live SSE (`/events`, `/snapshot` resync), live reactive graph redraw for governed dynamic expansions (`Dynamic` badges and `parent_job_id` / `payload_sha256` provenance), actionable diagnostic cards (`New regression`, `Known flaky`, `Persistent failure`, `Environment issue`), collapsible matrix job groups, matrix axis badges, `Cancelled` status, `Flaky` badges, prior retry attempts, structured skip reasons, evidence attachments, and standalone offline reports.
+- [`xtask`](xtask/src/main.rs) (`publish = false`): reproducible build and SHA-256 verification of the embedded panel assets under [`server/assets/`](server/assets/), workspace policy checks (`check-policy`), and local 6-stage CI mirror (`ci`).
+- [`e2e`](e2e/README.md) (`kat0-pipeline-e2e`, `publish = false`): Firefox browser verification suite (`pipeline_viewer`) for offline reports, live SSE updates, live dynamic expansion redraw, diagnostic cards, and orchestrated `run`, plus multi-agent mTLS distributed runner tests (`distributed_runners`).
 
 See also: [Wire Protocol Specification](docs/PROTOCOL.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
 
 ## Installing the CLI
 
-Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`) are published on [GitHub Releases](https://github.com/luapenguin/kat0-pipeline/releases) alongside `SHA256SUMS.txt` and `LICENSE`.
+Prebuilt binaries for **`kat0-pipeline`**, **`kat0-pipeline-daemon`**, **`kat0-pipeline-hub`**, and **`kat0-pipeline-agent`** across Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`) are published on [GitHub Releases](https://github.com/luapenguin/kat0-pipeline/releases) alongside `SHA256SUMS.txt` and `LICENSE`.
 
-From source:
+From `crates.io` or source:
 
 ```sh
+cargo install kat0-pipeline --locked
+# or from a local checkout:
 cargo install --path server --locked
 kat0-pipeline --version
 kat0-pipeline --help
 ```
 
-*(Once published to `crates.io`: `cargo install kat0-pipeline --locked` or `cargo binstall kat0-pipeline`.)*
-
 ## Usage
+
+### Scaffold, lint portability, export CI wrappers, and ingest external reports (`init`, `check`, `output`, `export-ci`, `ingest`)
+
+```sh
+# Generate a starter workflow (rust, playwright-e2e, monorepo-shard-merge, ephemeral-sandbox, hub-agent-mtls)
+kat0-pipeline init --template rust
+
+# Validate DAG, lockfile SHA-256, sandbox digests, and cross-platform shell portability
+kat0-pipeline check --strict-portable --strict-digests kat0-pipeline.toml
+
+# Generate or verify a thin GitHub Actions / GitLab CI wrapper synced with kat0-pipeline.toml
+kat0-pipeline export-ci --github --shards 2
+kat0-pipeline export-ci --github --shards 2 --check
+
+# Write validated job outputs portably on Linux/macOS/Windows without shell redirection
+kat0-pipeline output set matrix '{"include":[{"pkg":"protocol"},{"pkg":"engine"}]}'
+
+# Convert nextest, JUnit XML, pytest, or Vitest/Jest reports into NDJSON v3 or offline HTML
+kat0-pipeline ingest --format junit --report-dir target/report report.xml
+```
 
 ### Orchestrate a live run (`run`)
 
@@ -78,6 +98,8 @@ Run a declarative TOML (`kat0-pipeline.toml`, primary) or JSON workflow with int
 ```sh
 kat0-pipeline exec --ui terminal --workers 2 --var env=ci kat0-pipeline.toml
 kat0-pipeline exec --ui both --output-dir target/ci-report --junit target/junit.xml kat0-pipeline.toml
+kat0-pipeline exec --changed-since origin/main --json --no-html kat0-pipeline.toml
+kat0-pipeline exec --strict-digests --history-db .kat0/history.db kat0-pipeline.toml
 kat0-pipeline exec --shard 1/2 --shard-strategy duration --shard-timings prev/snapshot.json kat0-pipeline.toml
 kat0-pipeline exec --rerun-failed prev/snapshot.json kat0-pipeline.toml
 kat0-pipeline exec --artifact-store target/cas --lockfile .kat0/workflows.lock kat0-pipeline.toml

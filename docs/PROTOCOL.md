@@ -412,3 +412,26 @@ Step `result.status` accepts `"passed"`, `"failed"` (with `"kind": "startup" | "
   - `POST /v1/leases/{lease_id}/artifacts` & `GET /v1/leases/{lease_id}/artifacts/{sha256}`: CAS artifact broker enforcing `MAX_ARTIFACT_BYTES`, SHA-256 integrity, and upstream `needs`-only read authorization.
   - `POST /v1/leases/{lease_id}/complete`: finalizes a job attempt, advances `DagScheduler`, and persists finished runs into `HistoryStore` when configured.
   - Admin endpoints (`Authorization: Bearer <admin_token>`, fail closed `403` if unconfigured): `POST /v1/runs`, `GET /v1/runs/{run_id}`, `GET /v1/runs/{run_id}/snapshot`, `GET /v1/runs/{run_id}/events`, `POST /v1/runs/{run_id}/cancel`, `GET /v1/agents`.
+
+---
+
+## 11. Ephemeral Sandboxes, Portability & `1.0.0` Stability Contract
+
+- **Ephemeral Sandbox Profiles (`[sandbox]` / `[jobs.<id>.sandbox]`, `v0.10`):**
+  - `backend`: `"native"` (default) | `"podman"` | `"docker"` | `"microsandbox"` | `"apptainer"`.
+  - Optional `oci_runtime` (`"krun"` | `"runsc"`), `image` (`<= MAX_SANDBOX_IMAGE_BYTES = 256`), `image_digest` (`sha256:<64-hex>`, mandatory under `--strict-digests`), `network` (`"none"` default | `"host"`), `read_only_workspace` (`true` default), `ephemeral` (`true` default).
+- **Compact Pre-Flight Summary (`PreflightSummary`, `schema_version = 1`, `exec --json`):**
+  - Single-line JSON emitted on `stdout` (`MAX_PREFLIGHT_SUMMARY_FAILURES = 64`, `MAX_DIAGNOSTICS_PER_RUN = 64`), with child step stdout redirected to `stderr` and all secrets redacted.
+- **SQLite Migration v3 (`job_runs` provenance):**
+  - Adds `origin_kind`, `parent_job_id`, and `payload_sha256` to `job_runs` so dynamic expansions remain queryable in `HistoryStore` (`history show`).
+- **SemVer `1.0.0` Frozen Wire & Schema Versions:**
+  - Declarative workflow (`kat0-pipeline.toml` / `.json`): `schema_version = 1`
+  - External Smoke JSON (`import`): `schema_version = 1`
+  - Complete Snapshot JSON (`snapshot.json`, `GET /snapshot`, `serve`, `import`, `merge`, `export`): `schema_version = 2`
+  - Live Event Stream (NDJSON IPC & SSE): `schema_version = 3`
+  - Compact Pre-Flight Summary (`exec --json`): `schema_version = 1`
+  - Reusable Workflow Lockfile (`.kat0/workflows.lock`): `schema_version = 1`
+  - External Adapter RPC (`AdapterRequest` / `AdapterResponse`): `schema_version = 1`
+  - Distributed Hub HTTP/mTLS API: `/v1/...`
+  - SQLite `HistoryStore`: `HISTORY_SCHEMA_VERSION = 3` (forward-migrated automatically)
+  - Breaking changes to any frozen wire schema require a new major version (`2.x`) and an explicit `schema_version` bump; additive optional fields remain backward-compatible via `#[serde(default)]` and `#[non_exhaustive]` enums.
