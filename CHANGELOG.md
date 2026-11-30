@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-11-30
+
+### Added
+
+- Dynamic matrix expansion from validated job outputs, with bounded `graph_expanded` events and provenance for generated jobs in reports and run history.
+- `kat0-pipeline check` validates workflows and reports shell portability issues in native steps, with JSON output and strict checks for portability and sandbox image digests.
+- `kat0-pipeline output set` writes validated job outputs without shell redirection. `exec` handles the argv form directly without spawning a subprocess.
+
 ## [0.10.0] - 2026-11-29
 
 ### Added
