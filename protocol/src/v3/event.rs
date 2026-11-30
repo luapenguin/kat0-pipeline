@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    limits::{MAX_EVENT_LINE_BYTES, MAX_RUN_STARTED_LINE_BYTES},
-    model::{Definition, FailureKind, SkipReason, Status},
+    limits::{MAX_EVENT_LINE_BYTES, MAX_GRAPH_EXPANDED_LINE_BYTES, MAX_RUN_STARTED_LINE_BYTES},
+    model::{Column, Definition, FailureKind, Job, SkipReason, Status},
 };
 
 use super::ProtocolError;
@@ -197,6 +197,23 @@ pub enum Event {
         /// Monotonic timestamp in milliseconds since run start.
         at_ms: u64,
     },
+    /// Monotonically appends dynamically expanded stage columns and/or jobs to the active graph.
+    ///
+    /// Existing jobs and columns are never modified or removed; `parent_job_id` must be a static
+    /// job (`MAX_DYNAMIC_EXPANSION_DEPTH = 1`) and `payload_sha256` records the canonical SHA-256
+    /// digest of the expansion payload for auditability.
+    GraphExpanded {
+        /// Identifier of the static parent job whose output triggered this expansion.
+        parent_job_id: String,
+        /// Lowercase 64-hex SHA-256 digest of the canonical payload that produced this expansion.
+        payload_sha256: String,
+        /// Newly appended stage columns containing dynamic jobs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        added_columns: Vec<Column>,
+        /// Optional dynamic jobs appended directly after `parent_job_id`'s stage.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        added_jobs: Vec<Job>,
+    },
     /// Finalizes the entire run. No further events are accepted afterwards.
     RunFinished {
         /// Final run outcome.
@@ -210,6 +227,7 @@ impl Event {
     fn max_line_bytes(&self) -> usize {
         match self {
             Self::RunStarted { .. } => MAX_RUN_STARTED_LINE_BYTES,
+            Self::GraphExpanded { .. } => MAX_GRAPH_EXPANDED_LINE_BYTES,
             _ => MAX_EVENT_LINE_BYTES,
         }
     }
@@ -239,10 +257,11 @@ pub fn decode_line(line: &str) -> Result<Event, ProtocolError> {
             "Each NDJSON event must occupy a single line",
         ));
     }
-    if trimmed.len() > MAX_RUN_STARTED_LINE_BYTES {
+    let max_frame_bytes = MAX_RUN_STARTED_LINE_BYTES.max(MAX_GRAPH_EXPANDED_LINE_BYTES);
+    if trimmed.len() > max_frame_bytes {
         return Err(ProtocolError::new(format!(
             "NDJSON line exceeds the maximum of {} KiB",
-            MAX_RUN_STARTED_LINE_BYTES / 1024
+            max_frame_bytes / 1024
         )));
     }
     let event: Event = serde_json::from_str(trimmed)?;

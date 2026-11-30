@@ -23,6 +23,8 @@ use kat0_pipeline_playwright::{
 };
 use tokio::time::timeout;
 
+#[path = "pipeline_viewer/dynamic.rs"]
+mod dynamic;
 #[path = "pipeline_viewer/live.rs"]
 mod live;
 #[path = "pipeline_viewer/renderer.rs"]
@@ -65,6 +67,7 @@ async fn pipeline_viewer_renders_offline_and_observes_live_snapshots() -> TestRe
         )
         .await?;
         live::check(session.browser(), &renderer).await?;
+        dynamic::check(session.browser(), &renderer).await?;
         run::check(session.browser(), &renderer).await
     }
     .await;

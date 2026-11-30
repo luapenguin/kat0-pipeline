@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{Case, Column, Definition, DefinitionError, Job, Step};
+use crate::model::{Case, Column, Definition, DefinitionError, Job, JobOrigin, Step};
 
 /// Builder for a validated [`Definition`].
 ///
@@ -135,6 +135,7 @@ impl StageBuilder {
             cases: job.cases,
             matrix_group: job.matrix_group,
             matrix_values: job.matrix_values,
+            origin: JobOrigin::Static,
         });
         self
     }

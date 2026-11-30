@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use kat0_pipeline_protocol::model::{FailureKind, RunSummary, SkipReason, Status};
+use kat0_pipeline_protocol::model::{FailureKind, JobOrigin, RunSummary, SkipReason, Status};
 use serde::{Deserialize, Serialize};
 
 use crate::{ArtifactDescriptor, SecretAuditRecord};
@@ -71,6 +71,9 @@ pub struct JobRunRecord {
     /// Optional structured skip reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<SkipReason>,
+    /// Static or auditable dynamic expansion provenance for this job.
+    #[serde(default, skip_serializing_if = "JobOrigin::is_static")]
+    pub origin: JobOrigin,
 }
 
 /// Persisted execution record for a single test case within a job run.

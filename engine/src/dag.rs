@@ -9,14 +9,19 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kat0_pipeline_protocol::{
-    limits::{MAX_COLUMNS, MAX_JOB_OUTPUTS, MAX_JOBS, MAX_OUTPUT_VALUE_BYTES},
-    model::{Case, Column, Definition, FailureKind, Job, SkipReason, Status, Step},
+    limits::{
+        MAX_COLUMNS, MAX_DYNAMIC_EXPANSIONS_PER_RUN, MAX_JOB_OUTPUTS, MAX_JOBS,
+        MAX_OUTPUT_VALUE_BYTES,
+    },
+    model::{Case, Column, Definition, FailureKind, Job, JobOrigin, SkipReason, Status, Step},
+    v3::Event,
 };
 
 use crate::{
     EngineError,
     expr::{Condition, EvalContext},
     retry::{RetryBudget, RetryDecision, RetryPolicy},
+    workflow::{CompiledJob, DynamicJobTemplate},
 };
 
 /// Declarative specification of a single job node in a DAG.
@@ -48,6 +53,8 @@ pub struct DagJobSpec {
     pub matrix_max_parallel: Option<u16>,
     /// Optional group-scoped fail-fast override for this job's [`Self::matrix_group`].
     pub matrix_fail_fast: Option<bool>,
+    /// Provenance metadata (`Static` by default; `Dynamic` for runtime-expanded jobs).
+    pub origin: JobOrigin,
 }
 
 impl DagJobSpec {
@@ -67,6 +74,7 @@ impl DagJobSpec {
             matrix_values: BTreeMap::new(),
             matrix_max_parallel: None,
             matrix_fail_fast: None,
+            origin: JobOrigin::Static,
         }
     }
 }
@@ -213,6 +221,7 @@ impl DagPlan {
                 cases: job.cases.clone(),
                 matrix_group: job.matrix_group.clone(),
                 matrix_values: job.matrix_values.clone(),
+                origin: job.origin.clone(),
             });
         }
 
@@ -264,6 +273,123 @@ impl DagPlan {
     pub fn scheduler(&self, options: SchedulerOptions) -> DagScheduler {
         DagScheduler::new(self.clone(), options)
     }
+
+    /// Monotonically appends a new topological stage column of dynamically expanded jobs derived
+    /// from static `parent_job_id`, validating acyclicity, quotas, ID uniqueness, and depth `<= 1`.
+    pub fn append_dynamic_column(
+        &mut self,
+        parent_job_id: &str,
+        payload_sha256: &str,
+        column_title: String,
+        new_specs: Vec<DagJobSpec>,
+    ) -> Result<Event, EngineError> {
+        if new_specs.is_empty() {
+            return Err(EngineError::new(
+                "Dynamic graph expansion must append at least one job",
+            ));
+        }
+        let Some(parent_spec) = self.jobs.get(parent_job_id) else {
+            return Err(EngineError::new(format!(
+                "Dynamic expansion parent job {parent_job_id:?} does not exist in DAG"
+            )));
+        };
+        if !parent_spec.origin.is_static() {
+            return Err(EngineError::new(format!(
+                "Dynamic expansion parent job {parent_job_id:?} is already dynamic (maximum depth is 1)"
+            )));
+        }
+        if self.definition.columns.len() >= MAX_COLUMNS {
+            return Err(EngineError::new(format!(
+                "Dynamic expansion exceeds maximum of {MAX_COLUMNS} stage columns"
+            )));
+        }
+        if self.jobs.len().saturating_add(new_specs.len()) > MAX_JOBS {
+            return Err(EngineError::new(format!(
+                "Dynamic expansion exceeds maximum of {MAX_JOBS} total jobs"
+            )));
+        }
+
+        let expected_origin = JobOrigin::Dynamic {
+            parent_job_id: parent_job_id.to_owned(),
+            payload_sha256: payload_sha256.to_owned(),
+        };
+
+        let mut seen_new_ids = BTreeSet::new();
+        let mut protocol_jobs = Vec::with_capacity(new_specs.len());
+        for spec in &new_specs {
+            spec.retry.validate()?;
+            if self.jobs.contains_key(&spec.id) || !seen_new_ids.insert(spec.id.as_str()) {
+                return Err(EngineError::new(format!(
+                    "Duplicate or existing job ID in dynamic expansion: {:?}",
+                    spec.id
+                )));
+            }
+            if spec.origin != expected_origin {
+                return Err(EngineError::new(format!(
+                    "Dynamic job {:?} origin metadata does not match parent {parent_job_id:?} and payload SHA-256",
+                    spec.id
+                )));
+            }
+            let mut seen_needs = BTreeSet::new();
+            for dep in &spec.needs {
+                if !seen_needs.insert(dep.as_str()) {
+                    return Err(EngineError::new(format!(
+                        "Duplicate dependency {dep:?} on dynamic job {:?}",
+                        spec.id
+                    )));
+                }
+                if !self.jobs.contains_key(dep) {
+                    return Err(EngineError::new(format!(
+                        "Dynamic job {:?} depends on unknown or same-stage job {dep:?}",
+                        spec.id
+                    )));
+                }
+            }
+            protocol_jobs.push(Job {
+                id: spec.id.clone(),
+                title: spec.title.clone(),
+                is_test: spec.is_test,
+                dependencies: spec.needs.clone(),
+                steps: spec.steps.clone(),
+                cases: spec.cases.clone(),
+                matrix_group: spec.matrix_group.clone(),
+                matrix_values: spec.matrix_values.clone(),
+                origin: spec.origin.clone(),
+            });
+        }
+
+        let added_column = Column {
+            title: column_title,
+            jobs: protocol_jobs,
+        };
+        let mut candidate_def = self.definition.clone();
+        candidate_def.columns.push(added_column.clone());
+        candidate_def.validate()?;
+
+        self.definition = candidate_def;
+        for spec in new_specs {
+            self.topological_order.push(spec.id.clone());
+            self.jobs.insert(spec.id.clone(), spec);
+        }
+
+        Ok(Event::GraphExpanded {
+            parent_job_id: parent_job_id.to_owned(),
+            payload_sha256: payload_sha256.to_owned(),
+            added_columns: vec![added_column],
+            added_jobs: Vec::new(),
+        })
+    }
+}
+
+/// Auditable result of expanding a dynamic matrix template from a static parent job's output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicExpansionOutcome {
+    /// Monotonic [`Event::GraphExpanded`] ready for `RunState::apply` and live SSE broadcast.
+    pub event: Event,
+    /// Newly compiled concrete jobs ready to be executed by `server` or `hub`.
+    pub compiled_jobs: BTreeMap<String, CompiledJob>,
+    /// Lowercase 64-hex SHA-256 digest of the canonical payload that produced this expansion.
+    pub payload_sha256: String,
 }
 
 /// Configuration for [`DagScheduler`].
@@ -385,6 +511,7 @@ pub struct DagScheduler {
     states: BTreeMap<String, JobRuntimeState>,
     outputs: BTreeMap<String, BTreeMap<String, String>>,
     failed_matrix_groups: BTreeSet<String>,
+    dynamic_expansions: usize,
     cancelled: bool,
     any_failed: bool,
 }
@@ -404,9 +531,59 @@ impl DagScheduler {
             states,
             outputs: BTreeMap::new(),
             failed_matrix_groups: BTreeSet::new(),
+            dynamic_expansions: 0,
             cancelled: false,
             any_failed: false,
         }
+    }
+
+    /// Expands a validated [`DynamicJobTemplate`] using the JSON payload emitted by static
+    /// `parent_job_id`, monotonically appending the resulting jobs into the live DAG and
+    /// returning the auditable [`DynamicExpansionOutcome`].
+    pub fn expand_from_output(
+        &mut self,
+        parent_job_id: &str,
+        template: &DynamicJobTemplate,
+        raw_json: &str,
+    ) -> Result<DynamicExpansionOutcome, EngineError> {
+        if self.dynamic_expansions >= MAX_DYNAMIC_EXPANSIONS_PER_RUN {
+            return Err(EngineError::new(format!(
+                "Run exceeds maximum of {MAX_DYNAMIC_EXPANSIONS_PER_RUN} dynamic expansions"
+            )));
+        }
+        if parent_job_id != template.source_job_id {
+            return Err(EngineError::new(format!(
+                "Dynamic template {:?} expects parent job {:?}, got {parent_job_id:?}",
+                template.template_id, template.source_job_id
+            )));
+        }
+
+        let batch = template.expand_payload(raw_json)?;
+        let new_ids: Vec<String> = batch.dag_specs.iter().map(|s| s.id.clone()).collect();
+        let event = self.plan.append_dynamic_column(
+            parent_job_id,
+            &batch.payload_sha256,
+            batch.column_title,
+            batch.dag_specs,
+        )?;
+
+        for job_id in &new_ids {
+            self.states.insert(job_id.clone(), JobRuntimeState::Pending);
+        }
+        if let Some(selected) = self.options.selected_jobs.as_mut()
+            && selected.contains(parent_job_id)
+        {
+            for job_id in &new_ids {
+                selected.insert(job_id.clone());
+            }
+        }
+        self.dynamic_expansions += 1;
+
+        Ok(DynamicExpansionOutcome {
+            event,
+            compiled_jobs: batch.compiled_jobs,
+            payload_sha256: batch.payload_sha256,
+        })
     }
 
     /// Returns the underlying [`DagPlan`].

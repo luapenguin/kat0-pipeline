@@ -90,6 +90,7 @@ pub fn merge_snapshots(snapshots: &[Snapshot]) -> Result<Snapshot, EngineError> 
                 cases: merged_cases,
                 matrix_group: base_job.matrix_group.clone(),
                 matrix_values: base_job.matrix_values.clone(),
+                origin: base_job.origin.clone(),
             });
         }
         merged_columns.push(Column {

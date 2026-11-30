@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kat0_pipeline_protocol::limits::{
     MAX_ID_BYTES, MAX_MATRIX_AXES, MAX_MATRIX_COMBINATIONS, MAX_MATRIX_KEY_BYTES,
-    MAX_MATRIX_VALUE_BYTES, MAX_MATRIX_VALUES_PER_AXIS, MAX_TITLE_BYTES,
+    MAX_MATRIX_VALUE_BYTES, MAX_MATRIX_VALUES_PER_AXIS, MAX_TITLE_BYTES, MAX_WORKFLOW_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,12 +26,128 @@ pub struct MatrixSpec {
     /// Partial key/value filters removing any matching Cartesian product combination.
     #[serde(default)]
     pub exclude: Vec<BTreeMap<String, String>>,
+    /// Optional dynamic matrix source expression (`"needs.<job_id>.outputs.<key>"`).
+    ///
+    /// When set, the job acts as a governed dynamic template expanded once `<job_id>` completes.
+    /// Mutually exclusive with static [`Self::axes`] and [`Self::include`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_output: Option<String>,
     /// Optional concurrency limit scoped strictly to this matrix group (`>= 1`).
     #[serde(default)]
     pub max_parallel: Option<u16>,
     /// Optional group-scoped fail-fast override (`true` cancels remaining siblings on failure).
     #[serde(default)]
     pub fail_fast: Option<bool>,
+}
+
+/// Validated JSON payload emitted by a static generator job for `matrix.from_output`.
+///
+/// Strictly enforces `#[serde(deny_unknown_fields)]` so generator outputs can only supply flat
+/// parameter maps (`String -> String`) and can never inject arbitrary commands or step overrides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DynamicMatrixPayload {
+    /// Concrete matrix parameter maps (`1..=MAX_MATRIX_COMBINATIONS`).
+    pub include: Vec<BTreeMap<String, String>>,
+}
+
+impl DynamicMatrixPayload {
+    /// Parses and validates a dynamic matrix JSON payload.
+    ///
+    /// Accepts either `{ "include": [ { "k": "v" }, ... ] }` (with `deny_unknown_fields`) or a
+    /// top-level JSON array `[ { "k": "v" }, ... ]`. Rejects nested values, control characters,
+    /// unknown fields, empty arrays, and quota violations.
+    pub fn parse_json(raw: &str) -> Result<Self, EngineError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::new("Dynamic matrix payload cannot be empty"));
+        }
+        if trimmed.len() > MAX_WORKFLOW_BYTES {
+            return Err(EngineError::new(format!(
+                "Dynamic matrix payload exceeds maximum of {MAX_WORKFLOW_BYTES} bytes"
+            )));
+        }
+
+        let payload = if trimmed.starts_with('[') {
+            let include: Vec<BTreeMap<String, String>> =
+                serde_json::from_str(trimmed).map_err(|err| {
+                    EngineError::new(format!("Invalid dynamic matrix JSON array: {err}"))
+                })?;
+            Self { include }
+        } else {
+            serde_json::from_str::<Self>(trimmed).map_err(|err| {
+                EngineError::new(format!(
+                    "Invalid dynamic matrix JSON object (expected `{{\"include\": [...]}}` with no unknown fields): {err}"
+                ))
+            })?
+        };
+
+        payload.validate()?;
+        Ok(payload)
+    }
+
+    /// Validates all entries against matrix key/value/combination quotas.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        if self.include.is_empty() {
+            return Err(EngineError::new(
+                "Dynamic matrix payload must contain at least one parameter map",
+            ));
+        }
+        if self.include.len() > MAX_MATRIX_COMBINATIONS {
+            return Err(EngineError::new(format!(
+                "Dynamic matrix payload contains {} entries (maximum {MAX_MATRIX_COMBINATIONS})",
+                self.include.len()
+            )));
+        }
+        for entry in &self.include {
+            if entry.is_empty() {
+                return Err(EngineError::new(
+                    "Dynamic matrix entry cannot be an empty object",
+                ));
+            }
+            if entry.len() > MAX_MATRIX_AXES {
+                return Err(EngineError::new(format!(
+                    "Dynamic matrix entry exceeds maximum of {MAX_MATRIX_AXES} axes"
+                )));
+            }
+            for (k, v) in entry {
+                validate_ascii_id(k, MAX_MATRIX_KEY_BYTES, "dynamic matrix key")?;
+                validate_matrix_value(k, v)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Converts this validated dynamic payload into a static [`MatrixSpec`] inheriting `exclude`,
+    /// `max_parallel`, and `fail_fast` from `template_matrix`.
+    pub fn into_matrix_spec(self, template_matrix: &MatrixSpec) -> MatrixSpec {
+        MatrixSpec {
+            axes: BTreeMap::new(),
+            include: self.include,
+            exclude: template_matrix.exclude.clone(),
+            from_output: None,
+            max_parallel: template_matrix.max_parallel,
+            fail_fast: template_matrix.fail_fast,
+        }
+    }
+}
+
+/// Parses `"needs.<job_id>.outputs.<output_key>"` and validates both identifiers.
+pub fn parse_from_output_ref(raw: &str) -> Result<(String, String), EngineError> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("needs.") else {
+        return Err(EngineError::new(format!(
+            "Invalid matrix.from_output {raw:?}; expected \"needs.<job_id>.outputs.<key>\""
+        )));
+    };
+    let Some((job_id, output_key)) = rest.split_once(".outputs.") else {
+        return Err(EngineError::new(format!(
+            "Invalid matrix.from_output {raw:?}; expected \"needs.<job_id>.outputs.<key>\""
+        )));
+    };
+    validate_ascii_id(job_id, MAX_ID_BYTES, "matrix.from_output parent job ID")?;
+    validate_ascii_id(output_key, MAX_ID_BYTES, "matrix.from_output output key")?;
+    Ok((job_id.to_owned(), output_key.to_owned()))
 }
 
 /// One deterministic concrete job instance produced by [`MatrixSpec::expand`].
@@ -88,6 +204,11 @@ impl MatrixSpec {
         self
     }
 
+    /// Returns `true` when this matrix is expanded dynamically via `from_output`.
+    pub fn is_dynamic(&self) -> bool {
+        self.from_output.is_some()
+    }
+
     /// Validates all axes, bounds, and rules, then expands into deterministic concrete entries.
     pub fn expand(
         &self,
@@ -95,6 +216,11 @@ impl MatrixSpec {
         base_title: &str,
     ) -> Result<Vec<ExpandedMatrixEntry>, EngineError> {
         validate_ascii_id(base_job_id, MAX_ID_BYTES, "matrix base job ID")?;
+        if self.from_output.is_some() {
+            return Err(EngineError::new(format!(
+                "Matrix on job {base_job_id:?} uses `from_output` and must be expanded dynamically at runtime"
+            )));
+        }
         if let Some(0) = self.max_parallel {
             return Err(EngineError::new(format!(
                 "Matrix on job {base_job_id:?} requires max_parallel >= 1"

@@ -93,6 +93,35 @@ pub struct Column {
     pub jobs: Vec<Job>,
 }
 
+/// Provenance of a [`Job`] node within a pipeline [`Definition`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum JobOrigin {
+    /// Job declared statically before the pipeline run began (default).
+    #[default]
+    Static,
+    /// Job expanded dynamically at runtime from a static parent job's validated output.
+    Dynamic {
+        /// Identifier of the static parent job whose output triggered this expansion.
+        parent_job_id: String,
+        /// Lowercase 64-hex SHA-256 digest of the canonical payload that triggered this expansion.
+        payload_sha256: String,
+    },
+}
+
+impl JobOrigin {
+    /// Returns `true` when this job was declared statically.
+    pub fn is_static(&self) -> bool {
+        matches!(self, Self::Static)
+    }
+
+    /// Returns `true` when this job was expanded dynamically at runtime.
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic { .. })
+    }
+}
+
 /// A single node within a pipeline stage column.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,6 +146,9 @@ pub struct Job {
     /// Optional matrix axis key/value assignments for jobs expanded from a matrix.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub matrix_values: BTreeMap<String, String>,
+    /// Provenance metadata (`static` by default; `dynamic` for runtime-expanded branches).
+    #[serde(default, skip_serializing_if = "JobOrigin::is_static")]
+    pub origin: JobOrigin,
 }
 
 /// A nested test case belonging to a [`Job`].
@@ -180,6 +212,7 @@ impl Definition {
             )));
         }
         let mut job_columns = BTreeMap::new();
+        let mut job_is_static = BTreeMap::new();
         let mut total_cases = 0usize;
         let mut total_steps = 0usize;
         for (index, column) in self.columns.iter().enumerate() {
@@ -190,6 +223,7 @@ impl Definition {
                         job.id
                     )));
                 }
+                job_is_static.insert(job.id.as_str(), job.origin.is_static());
                 if job_columns.len() > MAX_JOBS {
                     return Err(DefinitionError(format!(
                         "Pipeline definition exceeds maximum of {MAX_JOBS} jobs"
@@ -235,6 +269,40 @@ impl Definition {
         }
         for (index, column) in self.columns.iter().enumerate() {
             for job in &column.jobs {
+                if let JobOrigin::Dynamic {
+                    parent_job_id,
+                    payload_sha256,
+                } = &job.origin
+                {
+                    if !valid_id(parent_job_id) || !valid_sha256_hex(payload_sha256) {
+                        return Err(DefinitionError(format!(
+                            "Invalid dynamic origin metadata on job {:?}",
+                            job.id
+                        )));
+                    }
+                    let Some(&parent_col) = job_columns.get(parent_job_id.as_str()) else {
+                        return Err(DefinitionError(format!(
+                            "Dynamic job {:?} references unknown parent_job_id {:?}",
+                            job.id, parent_job_id
+                        )));
+                    };
+                    if parent_col >= index {
+                        return Err(DefinitionError(format!(
+                            "Dynamic job {:?} must appear in a later stage than parent_job_id {:?}",
+                            job.id, parent_job_id
+                        )));
+                    }
+                    if !job_is_static
+                        .get(parent_job_id.as_str())
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        return Err(DefinitionError(format!(
+                            "Dynamic job {:?} exceeds maximum dynamic expansion depth (parent {:?} is itself dynamic)",
+                            job.id, parent_job_id
+                        )));
+                    }
+                }
                 let mut seen = BTreeSet::new();
                 for dependency in &job.dependencies {
                     if !seen.insert(dependency)
@@ -252,6 +320,41 @@ impl Definition {
         }
         Ok(())
     }
+
+    /// Returns `true` when `next` is identical to `self` or a strictly monotonic (append-only)
+    /// dynamic extension of `self` where all original columns and jobs remain unchanged.
+    pub fn is_monotonic_extension(&self, next: &Self) -> bool {
+        if self.title != next.title
+            || self.description != next.description
+            || next.columns.len() < self.columns.len()
+        {
+            return false;
+        }
+        for (orig_col, next_col) in self.columns.iter().zip(&next.columns) {
+            if orig_col.title != next_col.title || next_col.jobs.len() < orig_col.jobs.len() {
+                return false;
+            }
+            if next_col.jobs[..orig_col.jobs.len()] != orig_col.jobs[..] {
+                return false;
+            }
+            if next_col.jobs[orig_col.jobs.len()..]
+                .iter()
+                .any(|job| !job.origin.is_dynamic())
+            {
+                return false;
+            }
+        }
+        for extra_col in &next.columns[self.columns.len()..] {
+            if extra_col.jobs.iter().any(|job| !job.origin.is_dynamic()) {
+                return false;
+            }
+        }
+        next.validate().is_ok()
+    }
+}
+
+pub(crate) fn valid_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn validate_step_ids(owner: &str, steps: &[Step]) -> Result<(), DefinitionError> {
@@ -492,6 +595,39 @@ pub struct JobState {
     /// Nested case states keyed by case ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cases: BTreeMap<String, CaseState>,
+}
+
+impl JobState {
+    pub(crate) fn pending_for(job: &Job) -> Self {
+        let steps = job
+            .steps
+            .iter()
+            .map(|step| (step.id.clone(), Row::pending()))
+            .collect();
+        let cases = job
+            .cases
+            .iter()
+            .map(|case| {
+                let case_steps = case
+                    .steps
+                    .iter()
+                    .map(|step| (step.id.clone(), Row::pending()))
+                    .collect();
+                (
+                    case.id.clone(),
+                    CaseState {
+                        row: Row::pending(),
+                        steps: case_steps,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            row: Row::pending(),
+            steps,
+            cases,
+        }
+    }
 }
 
 /// Aggregate test counts derived from a [`Snapshot`], separating individual test cases from
@@ -999,6 +1135,7 @@ mod tests {
             cases: vec![],
             matrix_group: None,
             matrix_values: BTreeMap::new(),
+            origin: JobOrigin::Static,
         };
         Definition {
             title: "Sample flow".into(),
@@ -1075,6 +1212,7 @@ mod tests {
                     ],
                     matrix_group: None,
                     matrix_values: BTreeMap::new(),
+                    origin: JobOrigin::Static,
                 }],
             }],
         };
@@ -1150,6 +1288,7 @@ mod tests {
                         ],
                         matrix_group: None,
                         matrix_values: BTreeMap::new(),
+                        origin: JobOrigin::Static,
                     },
                     Job {
                         id: "performance".into(),
@@ -1160,6 +1299,7 @@ mod tests {
                         cases: vec![],
                         matrix_group: None,
                         matrix_values: BTreeMap::new(),
+                        origin: JobOrigin::Static,
                     },
                 ],
             }],
@@ -1283,6 +1423,7 @@ mod tests {
             cases: vec![],
             matrix_group: None,
             matrix_values: BTreeMap::new(),
+            origin: JobOrigin::Static,
         };
 
         // Exceeding MAX_COLUMNS.
@@ -1332,6 +1473,7 @@ mod tests {
                         .collect(),
                     matrix_group: None,
                     matrix_values: BTreeMap::new(),
+                    origin: JobOrigin::Static,
                 }],
             }],
         };
@@ -1357,6 +1499,7 @@ mod tests {
                     cases: vec![],
                     matrix_group: None,
                     matrix_values: BTreeMap::new(),
+                    origin: JobOrigin::Static,
                 }],
             }],
         };
@@ -1385,6 +1528,7 @@ mod tests {
                             .collect(),
                         matrix_group: None,
                         matrix_values: BTreeMap::new(),
+                        origin: JobOrigin::Static,
                     })
                     .collect(),
             }],
@@ -1413,6 +1557,7 @@ mod tests {
                         cases: vec![],
                         matrix_group: None,
                         matrix_values: BTreeMap::new(),
+                        origin: JobOrigin::Static,
                     })
                     .collect(),
             }],

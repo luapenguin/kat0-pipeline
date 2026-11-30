@@ -49,7 +49,7 @@ pub(crate) fn TabBar(
     active: RwSignal<Tab>,
     selected: RwSignal<Option<String>>,
     failed: Memo<usize>,
-    job_count: usize,
+    job_count: Memo<usize>,
     test_count: Memo<usize>,
 ) -> impl IntoView {
     let select = move |tab| {
@@ -81,7 +81,7 @@ pub(crate) fn TabBar(
                     {tab.label()}
                     {(tab != Tab::Pipeline).then(|| view! {
                         <span class="count">{move || match tab {
-                            Tab::Jobs => job_count,
+                            Tab::Jobs => job_count.get(),
                             Tab::Failed => failed.get(),
                             Tab::Tests => test_count.get(),
                             Tab::Pipeline => 0,
