@@ -457,6 +457,12 @@ fn resolve_recursive(
                     .paths_ignore
                     .extend(job.paths_ignore.iter().cloned());
             }
+            if materialized.sandbox.is_none() {
+                materialized.sandbox = job
+                    .sandbox
+                    .clone()
+                    .or_else(|| callee_resolved.sandbox.clone());
+            }
 
             expanded_jobs.insert(mapped_id, materialized);
             if expanded_jobs.len() > MAX_JOBS {
@@ -497,6 +503,7 @@ fn resolve_recursive(
         env: doc.env.clone(),
         adapters: merged_adapters,
         triggers: doc.triggers.clone(),
+        sandbox: doc.sandbox.clone(),
         jobs: expanded_jobs,
     })
 }
@@ -802,6 +809,16 @@ fn interpolate_job_inputs(
             .iter()
             .map(|pattern| interpolate_inputs(pattern, inputs))
             .collect(),
+        sandbox: job.sandbox.as_ref().map(|spec| {
+            let mut resolved = spec.clone();
+            if let Some(image) = resolved.image.as_mut() {
+                *image = interpolate_inputs(image, inputs);
+            }
+            if let Some(digest) = resolved.image_digest.as_mut() {
+                *digest = interpolate_inputs(digest, inputs);
+            }
+            resolved
+        }),
         artifacts,
         steps,
     }

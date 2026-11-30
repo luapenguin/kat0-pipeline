@@ -143,3 +143,11 @@ pub const MAX_CHANGED_PATHS: usize = 4_096;
 pub const MAX_INGEST_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of failed entries included in a compact [`crate::model::PreflightSummary`].
 pub const MAX_PREFLIGHT_SUMMARY_FAILURES: usize = 64;
+/// Maximum UTF-8 byte length for a sandbox image reference or `.sif` path.
+pub const MAX_SANDBOX_IMAGE_BYTES: usize = 256;
+/// Maximum UTF-8 byte length for a sandbox image digest string (e.g. `sha256:<64-hex>`).
+pub const MAX_SANDBOX_DIGEST_BYTES: usize = 128;
+/// Maximum number of environment variables forwarded into a sandbox invocation.
+pub const MAX_SANDBOX_ENV_KEYS: usize = 64;
+/// Maximum number of command arguments passed to a sandboxed step invocation.
+pub const MAX_SANDBOX_ARGS: usize = 64;
