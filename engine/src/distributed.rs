@@ -186,6 +186,9 @@ pub struct JobAssignment {
     /// Optional relative working directory inside the ephemeral workspace.
     #[serde(default)]
     pub working_dir: Option<String>,
+    /// Optional opt-in ephemeral sandbox specification (`native` by default).
+    #[serde(default)]
+    pub sandbox: crate::sandbox::SandboxSpec,
     /// Ordered executable steps for this job.
     pub steps: Vec<DistributedStepSpec>,
     /// Pre-authorized upstream artifacts readable with `lease_token`.
@@ -726,6 +729,7 @@ impl HubCoordinator {
             attempt: ready.attempt,
             lease_expires_at_ms: expires_at_ms,
             working_dir: compiled_job.working_dir,
+            sandbox: compiled_job.sandbox,
             steps,
             required_downloads,
             declared_uploads: compiled_job.artifacts.upload,

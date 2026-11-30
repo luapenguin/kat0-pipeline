@@ -60,6 +60,7 @@ pub mod merge;
 pub mod rerun;
 pub mod retry;
 pub mod reusable;
+pub mod sandbox;
 pub mod secret;
 pub mod sha256;
 pub mod shard;
@@ -119,6 +120,11 @@ pub use reusable::{
     MemoryWorkflowSource, WORKFLOW_LOCKFILE_SCHEMA_VERSION, WorkflowInputSpec, WorkflowLockEntry,
     WorkflowLockfile, WorkflowOutputSpec, WorkflowSource, interpolate_inputs,
     normalize_workflow_ref, resolve_workflow,
+};
+pub use sandbox::{
+    CONTAINER_ARTIFACTS_DIR, CONTAINER_OUTPUT_DIR, CONTAINER_OUTPUT_FILE, CONTAINER_WORKSPACE_DIR,
+    OciRuntime, SandboxBackend, SandboxInvocationPlan, SandboxMountRequest, SandboxNetwork,
+    SandboxSpec, validate_sandbox_digest,
 };
 pub use secret::{
     MemorySecretProvider, REDACTED_MARKER, SecretAuditRecord, SecretProvider, SecretRedactor,

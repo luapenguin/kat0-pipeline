@@ -20,6 +20,7 @@ use crate::{
     matrix::{MatrixSpec, interpolate_matrix},
     retry::{BackoffStrategy, RetryBudget, RetryPolicy},
     reusable::{WorkflowInputSpec, WorkflowOutputSpec},
+    sandbox::SandboxSpec,
     trigger::WorkflowTriggers,
 };
 
@@ -174,6 +175,9 @@ pub struct WorkflowJob {
     /// Optional repository-relative POSIX path globs ignored when evaluating `--changed-since`.
     #[serde(default)]
     pub paths_ignore: Vec<String>,
+    /// Optional per-job ephemeral sandbox profile overriding workflow-level `[sandbox]`.
+    #[serde(default)]
+    pub sandbox: Option<SandboxSpec>,
     /// Declarative artifact upload/download handoffs scoped to this job.
     #[serde(default)]
     pub artifacts: JobArtifactsSpec,
@@ -230,6 +234,9 @@ pub struct WorkflowDoc {
     /// Declarative cron schedules and inbound webhook routing rules.
     #[serde(default)]
     pub triggers: WorkflowTriggers,
+    /// Optional default ephemeral sandbox profile applied to jobs unless overridden per job.
+    #[serde(default)]
+    pub sandbox: Option<SandboxSpec>,
     /// Jobs keyed by unique ASCII job ID.
     pub jobs: BTreeMap<String, WorkflowJob>,
 }
@@ -289,6 +296,8 @@ pub struct CompiledJob {
     pub paths: Vec<String>,
     /// Validated repository-relative POSIX path globs ignored under `--changed-since`.
     pub paths_ignore: Vec<String>,
+    /// Effective validated sandbox profile for this job (`native` by default).
+    pub sandbox: SandboxSpec,
     /// Validated artifact upload/download specifications for this job.
     pub artifacts: JobArtifactsSpec,
     /// Ordered compiled steps.
@@ -375,6 +384,9 @@ impl WorkflowDoc {
             return Err(EngineError::new("Workflow must define at least one job"));
         }
         self.triggers.validate()?;
+        if let Some(default_sandbox) = &self.sandbox {
+            default_sandbox.validate(false)?;
+        }
         for (adapter_name, adapter_cfg) in &self.adapters {
             if builtin_adapter_manifest(adapter_name).is_some() {
                 return Err(EngineError::new(format!(
@@ -526,6 +538,18 @@ impl WorkflowDoc {
                 "paths_ignore",
                 &resolved_paths_ignore,
             )?;
+            let mut resolved_sandbox = job
+                .sandbox
+                .clone()
+                .or_else(|| self.sandbox.clone())
+                .unwrap_or_default();
+            if let Some(image) = resolved_sandbox.image.as_mut() {
+                *image = interpolate_matrix(image, matrix_vals);
+            }
+            if let Some(digest) = resolved_sandbox.image_digest.as_mut() {
+                *digest = interpolate_matrix(digest, matrix_vals);
+            }
+            resolved_sandbox.validate(false)?;
             for dl in &artifacts.download {
                 if !needs_set.contains(dl.from_job.as_str()) {
                     return Err(EngineError::new(format!(
@@ -625,6 +649,7 @@ impl WorkflowDoc {
                     runs_on: resolved_runs_on,
                     paths: resolved_paths,
                     paths_ignore: resolved_paths_ignore,
+                    sandbox: resolved_sandbox,
                     artifacts,
                     steps: compiled_steps,
                 },

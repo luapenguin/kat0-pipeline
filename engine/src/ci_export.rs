@@ -230,20 +230,31 @@ steps = [
 "#
         .to_owned(),
         InitTemplate::EphemeralSandbox => r#"# kat0-pipeline Ephemeral Sandbox workflow (zero host residue)
-# Runs verification inside a disposable rootless read-only container with --rm and --network=none.
-# Run locally: kat0-pipeline exec kat0-pipeline.toml
+# Runs verification inside a disposable rootless Podman/libkrun sandbox with --rm and --network=none.
+# Run locally:        kat0-pipeline exec kat0-pipeline.toml
+# Pin image digests:  kat0-pipeline exec --strict-digests kat0-pipeline.toml
 schema_version = 1
 title = "Ephemeral Sandbox Verification"
 description = "Isolated read-only execution leaving only reports and declared artifacts on the host"
 workers = 1
 default_timeout_ms = 600000
 
+[sandbox]
+backend = "podman"
+oci_runtime = "krun"
+image = "docker.io/library/rust:1.89-slim"
+network = "none"
+cpu = 2
+memory_mb = 2048
+read_only_workspace = true
+ephemeral = true
+
 [jobs.sandbox-verify]
 title = "Isolated verification"
 stage = "Sandbox"
 paths = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock"]
 steps = [
-  { id = "ephemeral-run", title = "Run inside ephemeral read-only container", run = "podman run --rm --read-only --tmpfs /tmp --network=none -v \"$PWD:/workspace:ro\" -w /workspace docker.io/library/rust:1.89-slim cargo test --offline --locked" },
+  { id = "ephemeral-run", title = "Run offline cargo test inside microVM sandbox", command = ["cargo", "test", "--offline", "--locked"] },
 ]
 "#
         .to_owned(),

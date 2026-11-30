@@ -14,6 +14,7 @@ mod ipc;
 mod junit;
 mod prepare;
 mod runner;
+mod sandbox;
 mod signal;
 mod sse;
 mod ui;

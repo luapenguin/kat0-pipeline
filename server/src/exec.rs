@@ -18,11 +18,11 @@ use std::{
 
 use kat0_pipeline_engine::{
     ArtifactDescriptor, ArtifactPutRequest, ArtifactQuota, CompiledJob, CompiledStep, EngineError,
-    EvalContext, ExternalAdapterConfig, JobOutcome, ScheduleAction, SchedulerOptions,
-    SecretAuditRecord, SecretRedactor, SecretString, ShardItem, ShardSpec, ShardStrategy,
-    StepCommand, WorkflowDoc, WorkflowLockfile, WorkflowSource, assign_shard,
-    compute_impact_selection, compute_rerun_plan_for_dag, durations_from_snapshot,
-    expand_transitive_needs, normalize_workflow_ref, resolve_workflow,
+    EvalContext, ExternalAdapterConfig, JobOutcome, SandboxInvocationPlan, SandboxMountRequest,
+    SandboxSpec, ScheduleAction, SchedulerOptions, SecretAuditRecord, SecretRedactor, SecretString,
+    ShardItem, ShardSpec, ShardStrategy, StepCommand, WorkflowDoc, WorkflowLockfile,
+    WorkflowSource, assign_shard, compute_impact_selection, compute_rerun_plan_for_dag,
+    durations_from_snapshot, expand_transitive_needs, normalize_workflow_ref, resolve_workflow,
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_CHANGED_PATHS, MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_WORKFLOW_BYTES},
@@ -49,6 +49,10 @@ use crate::{
     junit,
     prepare::{OutputTarget, prepare_output, validate_flat_output_dir},
     runner::{collect_failures, write_snapshot_atomic},
+    sandbox::{
+        ProcessSandboxRunner, SandboxExecContext, SandboxRunner, ephemeral_container_name,
+        restrict_dir_permissions,
+    },
     signal::{self, DEFAULT_SHUTDOWN_GRACE},
     ui::{
         UiMode,
@@ -73,8 +77,11 @@ pub struct ExecOptions {
     pub shard_timings: Option<PathBuf>,
     pub rerun_failed: Option<PathBuf>,
     pub changed_since: Option<String>,
+    pub strict_digests: bool,
     pub json_output: bool,
     pub artifact_store: Option<PathBuf>,
+    #[cfg(test)]
+    pub sandbox_runner: Option<Arc<dyn SandboxRunner>>,
     pub lockfile_path: Option<PathBuf>,
     pub history_db: Option<PathBuf>,
     pub vault_path: Option<PathBuf>,
@@ -106,8 +113,11 @@ impl ExecOptions {
             shard_timings: None,
             rerun_failed: None,
             changed_since: None,
+            strict_digests: false,
             json_output: false,
             artifact_store: None,
+            #[cfg(test)]
+            sandbox_runner: None,
             lockfile_path: None,
             history_db: None,
             vault_path: None,
@@ -179,6 +189,11 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         options.lockfile_path.as_deref(),
     )
     .await?;
+    if options.strict_digests {
+        for job in workflow.jobs.values() {
+            job.sandbox.validate(true)?;
+        }
+    }
     let needs_artifact_store = options.artifact_store.is_some()
         || workflow
             .jobs
@@ -335,12 +350,28 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         shard_excluded_jobs,
     });
 
+    let sandbox_runner: Arc<dyn SandboxRunner> = {
+        #[cfg(test)]
+        {
+            options
+                .sandbox_runner
+                .clone()
+                .unwrap_or_else(|| Arc::new(ProcessSandboxRunner::new()))
+        }
+        #[cfg(not(test))]
+        {
+            Arc::new(ProcessSandboxRunner::new())
+        }
+    };
+
     let job_runtime = Arc::new(JobRuntimeContext {
         run_id: run_id.clone(),
         workspace_root,
         started_at,
         shutdown_grace: options.shutdown_grace,
+        strict_digests: options.strict_digests,
         json_output: options.json_output,
+        sandbox_runner,
         external_adapters,
         artifact_store,
         secret_provider,
@@ -637,7 +668,9 @@ struct JobRuntimeContext {
     workspace_root: PathBuf,
     started_at: Instant,
     shutdown_grace: Duration,
+    strict_digests: bool,
     json_output: bool,
+    sandbox_runner: Arc<dyn SandboxRunner>,
     external_adapters: Arc<BTreeMap<String, ExternalAdapterConfig>>,
     artifact_store: Option<Arc<LocalCasStore>>,
     secret_provider: Arc<ChainedSecretProvider>,
@@ -678,7 +711,23 @@ async fn run_compiled_job(
         Ok(dir) => dir,
         Err(_) => return JobOutcome::failed(ProtocolFailureKind::Startup),
     };
-    let output_path = output_dir.path().join("outputs.env");
+    if restrict_dir_permissions(output_dir.path()).is_err() {
+        return JobOutcome::failed(ProtocolFailureKind::Startup);
+    }
+    let output_path = output_dir.path().join("output.env");
+
+    let artifacts_dir = if !job.sandbox.backend.is_native() {
+        let dir = match tempfile::Builder::new().prefix("kat0-art-").tempdir() {
+            Ok(dir) => dir,
+            Err(_) => return JobOutcome::failed(ProtocolFailureKind::Startup),
+        };
+        if restrict_dir_permissions(dir.path()).is_err() {
+            return JobOutcome::failed(ProtocolFailureKind::Startup);
+        }
+        Some(dir)
+    } else {
+        None
+    };
 
     let cwd = match &job.working_dir {
         Some(rel) => runtime.workspace_root.join(rel),
@@ -791,16 +840,35 @@ async fn run_compiled_job(
                 }))
                 .await;
 
-            let step_outcome = run_single_step(
-                &job.id,
-                step,
-                &cwd,
-                &output_path,
-                &job_secret_env,
-                runtime,
-                &mut cancel_rx,
-            )
-            .await;
+            let step_outcome = if !job.sandbox.backend.is_native() {
+                run_sandboxed_step(
+                    &job.id,
+                    &job.sandbox,
+                    job.working_dir.as_deref(),
+                    step,
+                    attempt,
+                    output_dir.path(),
+                    artifacts_dir
+                        .as_ref()
+                        .map(tempfile::TempDir::path)
+                        .unwrap_or(output_dir.path()),
+                    &job_secret_env,
+                    runtime,
+                    &mut cancel_rx,
+                )
+                .await
+            } else {
+                run_single_step(
+                    &job.id,
+                    step,
+                    &cwd,
+                    &output_path,
+                    &job_secret_env,
+                    runtime,
+                    &mut cancel_rx,
+                )
+                .await
+            };
             let finish_ms = elapsed_since(runtime.started_at);
 
             match step_outcome {
@@ -877,6 +945,11 @@ async fn run_compiled_job(
             let ttl_secs = up
                 .retention_days
                 .map(|days| u64::from(days).saturating_mul(86_400));
+            let upload_root = artifacts_dir
+                .as_ref()
+                .map(tempfile::TempDir::path)
+                .filter(|dir| dir.join(&up.path).exists())
+                .unwrap_or(cwd.as_path());
             match store.upload_from_workspace(
                 ArtifactPutRequest {
                     run_id: &runtime.run_id,
@@ -886,7 +959,7 @@ async fn run_compiled_job(
                     created_at_ms: now_ms,
                     ttl_secs,
                 },
-                &cwd,
+                upload_root,
             ) {
                 Ok(descriptor) => {
                     if let Ok(mut guard) = runtime.recorded_artifacts.lock() {
@@ -1049,7 +1122,92 @@ async fn run_single_step(
     outcome
 }
 
-async fn pump_redacted_stream<R: tokio::io::AsyncRead + Unpin>(
+#[allow(clippy::too_many_arguments)]
+async fn run_sandboxed_step(
+    job_id: &str,
+    sandbox: &SandboxSpec,
+    working_subdir: Option<&str>,
+    step: &CompiledStep,
+    attempt: u16,
+    output_host_dir: &Path,
+    artifacts_host_dir: &Path,
+    job_secret_env: &BTreeMap<String, String>,
+    runtime: &JobRuntimeContext,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> StepRunOutcome {
+    let command_argv = match &step.command {
+        StepCommand::Shell(script) => {
+            vec![
+                "sh".to_owned(),
+                "-e".to_owned(),
+                "-c".to_owned(),
+                script.clone(),
+            ]
+        }
+        StepCommand::Argv { program, args } => {
+            let mut argv = Vec::with_capacity(1 + args.len());
+            argv.push(program.clone());
+            argv.extend(args.iter().cloned());
+            argv
+        }
+        StepCommand::Adapter { name, .. } => {
+            eprintln!(
+                "[kat0-pipeline] Step adapter {name:?} in job {job_id:?} cannot run inside sandbox backend {:?}",
+                sandbox.backend.as_str()
+            );
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+
+    let canonical_ws = std_fs::canonicalize(&runtime.workspace_root)
+        .unwrap_or_else(|_| runtime.workspace_root.clone());
+    let (Some(ws_str), Some(out_str), Some(art_str)) = (
+        canonical_ws.to_str(),
+        output_host_dir.to_str(),
+        artifacts_host_dir.to_str(),
+    ) else {
+        eprintln!("[kat0-pipeline] Sandbox mount path is not valid UTF-8");
+        return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+    };
+
+    let mut merged_env = job_secret_env.clone();
+    merged_env.extend(step.env.clone());
+
+    let mount_req = SandboxMountRequest {
+        container_name: ephemeral_container_name(&runtime.run_id, job_id, &step.id, attempt),
+        workspace_host_path: ws_str.to_owned(),
+        output_host_dir: out_str.to_owned(),
+        artifacts_host_dir: art_str.to_owned(),
+        working_subdir: working_subdir.map(str::to_owned),
+        command_argv,
+        env: merged_env,
+        strict_digests: runtime.strict_digests,
+    };
+
+    let plan = match SandboxInvocationPlan::build(sandbox, &mount_req) {
+        Ok(plan) => plan,
+        Err(err) => {
+            let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
+            eprintln!("[kat0-pipeline] Invalid sandbox invocation plan for job {job_id:?}: {msg}");
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+
+    let ctx = SandboxExecContext {
+        workspace_root: &canonical_ws,
+        timeout_ms: step.timeout_ms,
+        shutdown_grace: runtime.shutdown_grace,
+        scrub_stdio: !job_secret_env.is_empty(),
+        route_stdout_to_stderr: runtime.json_output,
+        redactor: &runtime.redactor,
+    };
+    runtime
+        .sandbox_runner
+        .run_step(&plan, &ctx, cancel_rx)
+        .await
+}
+
+pub(crate) async fn pump_redacted_stream<R: tokio::io::AsyncRead + Unpin>(
     stream: R,
     redactor: Arc<Mutex<SecretRedactor>>,
     to_stderr: bool,
@@ -2245,5 +2403,130 @@ steps = [{ id = "docs-step", title = "Docs check", run = "echo docs" }]
                 .unwrap()
                 .contains("--rerun-failed latest")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_enforces_strict_digests_and_extracts_only_declared_sandbox_artifacts() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        let cas_dir = dir.path().join("cas");
+        let report_dir = dir.path().join("report");
+        std_fs::create_dir_all(&ws).unwrap();
+
+        // 1. Unpinned sandbox workflow must fail upfront under --strict-digests.
+        let unpinned_wf = ws.join("unpinned.toml");
+        std_fs::write(
+            &unpinned_wf,
+            r#"
+schema_version = 1
+title = "Strict Digest Check"
+
+[sandbox]
+backend = "podman"
+image = "docker.io/library/alpine:3.21"
+
+[jobs.verify]
+title = "Verify"
+steps = [{ id = "s1", title = "Step", command = ["echo", "ok"] }]
+"#,
+        )
+        .unwrap();
+        let mut strict_opts = ExecOptions::with_output(
+            unpinned_wf,
+            OutputTarget::FlatDir(dir.path().join("strict-out")),
+        );
+        strict_opts.write_html = false;
+        strict_opts.strict_digests = true;
+        let err = execute(strict_opts).await.unwrap_err();
+        assert!(
+            err.to_string().contains("--strict-digests"),
+            "unexpected strict_digests error: {err}"
+        );
+
+        // 2. Pinned sandbox workflow runs via ProcessSandboxRunner, stages only declared artifact
+        // into CAS and output.env, leaving workspace untouched (zero residue).
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let pinned_wf = ws.join("pinned.toml");
+        std_fs::write(
+            &pinned_wf,
+            format!(
+                r#"
+schema_version = 1
+title = "Pinned Ephemeral Sandbox"
+
+[sandbox]
+backend = "podman"
+oci_runtime = "krun"
+image = "docker.io/library/alpine:3.21"
+image_digest = "{digest}"
+network = "none"
+read_only_workspace = true
+ephemeral = true
+
+[jobs.build]
+title = "Sandboxed build"
+artifacts.upload = [{{ name = "dist-report", path = "out/result.txt" }}]
+steps = [{{ id = "run", title = "Build in sandbox", command = ["sh", "-c", "true"] }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        // Fake OCI runtime inspects `-v <host>:/kat0-out:rw` and `-v <host>:/kat0-artifacts:rw`
+        // mounts from argv and writes output + declared artifact there.
+        let fake_oci = dir.path().join("fake-oci.sh");
+        std_fs::write(
+            &fake_oci,
+            r#"#!/bin/sh
+set -eu
+out_host=""
+art_host=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-v" ]; then
+    shift
+    case "$1" in
+      *:/kat0-out:rw) out_host="${1%:/kat0-out:rw}" ;;
+      *:/kat0-artifacts:rw) art_host="${1%:/kat0-artifacts:rw}" ;;
+    esac
+  fi
+  shift
+done
+printf 'built=yes\n' > "${out_host}/output.env"
+mkdir -p "${art_host}/out"
+printf 'clean-artifact-payload\n' > "${art_host}/out/result.txt"
+"#,
+        )
+        .unwrap();
+        std_fs::set_permissions(&fake_oci, std_fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut opts =
+            ExecOptions::with_output(pinned_wf, OutputTarget::FlatDir(report_dir.clone()));
+        opts.write_html = false;
+        opts.strict_digests = true;
+        opts.artifact_store = Some(cas_dir.clone());
+        opts.sandbox_runner = Some(Arc::new(ProcessSandboxRunner::with_program_override(
+            fake_oci,
+        )));
+
+        execute(opts).await.unwrap();
+
+        // Verify snapshot passed, declared artifact landed in CAS, and workspace has zero residue.
+        let snap = v2::decode(&std_fs::read(report_dir.join("snapshot.json")).unwrap()).unwrap();
+        assert_eq!(snap.status, Status::Passed);
+        assert!(
+            !ws.join("out").exists(),
+            "workspace must remain residue-free"
+        );
+
+        let cas = LocalCasStore::open(&cas_dir, ArtifactQuota::default()).unwrap();
+        let expected_sha =
+            kat0_pipeline_engine::sha256::hex_prefix(b"clean-artifact-payload\n", 32);
+        let stored_bytes =
+            <LocalCasStore as kat0_pipeline_engine::ArtifactStore>::get_bytes(&cas, &expected_sha)
+                .unwrap();
+        assert_eq!(stored_bytes, b"clean-artifact-payload\n");
     }
 }

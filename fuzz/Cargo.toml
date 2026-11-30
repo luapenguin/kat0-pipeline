@@ -83,3 +83,10 @@ path = "fuzz_targets/ingest_and_ci_export.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sandbox_spec"
+path = "fuzz_targets/sandbox_spec.rs"
+test = false
+doc = false
+bench = false

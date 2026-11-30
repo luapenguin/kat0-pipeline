@@ -85,6 +85,79 @@ const ROUND_CONSTANTS: [u32; 64] = [
     0xc671_78f2,
 ];
 
+/// Incremental streaming SHA-256 hasher (RFC 6234, zero external dependencies).
+#[derive(Clone, Debug)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    /// Creates a new streaming SHA-256 hasher.
+    pub fn new() -> Self {
+        Self {
+            state: INITIAL_HASH,
+            buffer: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    /// Feeds `data` into the streaming hasher.
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buffer[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buffer[self.buf_len..64].copy_from_slice(&data[..need]);
+            let block = self.buffer;
+            compress(&mut self.state, &block);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+
+        let (blocks, remainder) = data.as_chunks::<64>();
+        for block in blocks {
+            compress(&mut self.state, block);
+        }
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buf_len = remainder.len();
+        }
+    }
+
+    /// Finalizes the streaming hasher and returns the 32-byte SHA-256 digest.
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        let mut tail = [0u8; 128];
+        tail[..self.buf_len].copy_from_slice(&self.buffer[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+        let padded_len = if self.buf_len < 56 { 64 } else { 128 };
+        tail[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
+        for block in tail[..padded_len].as_chunks::<64>().0 {
+            compress(&mut self.state, block);
+        }
+        let mut out = [0u8; 32];
+        for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *slot = word.to_be_bytes();
+        }
+        out
+    }
+}
+
 /// Computes the 32-byte SHA-256 digest of `data`.
 pub fn digest(data: &[u8]) -> [u8; 32] {
     let mut state = INITIAL_HASH;
@@ -289,5 +362,15 @@ mod tests {
         assert!(ct_eq(&dk1, &dk1));
         assert!(!ct_eq(&dk1, &dk2));
         assert!(!ct_eq(&dk1[..16], &dk1));
+
+        // Streaming Sha256 matches one-shot digest across arbitrary chunk boundaries.
+        let payload = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq-extra-payload-for-multi-block-streaming-sha256";
+        for chunk_size in [1usize, 7, 55, 56, 63, 64, 65] {
+            let mut hasher = Sha256::new();
+            for chunk in payload.chunks(chunk_size) {
+                hasher.update(chunk);
+            }
+            assert_eq!(hasher.finalize(), digest(payload));
+        }
     }
 }

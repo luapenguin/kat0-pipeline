@@ -38,6 +38,7 @@ OPTIONS:
     --shard-timings <SNAPSHOT>  Prior v2 snapshot JSON supplying durations for --shard-strategy duration
     --rerun-failed <SNAPSHOT>   Rerun only failed/cancelled jobs from a prior v2 snapshot (or `latest` with --history-db)
     --changed-since <GIT_REF>   Run only jobs impacted by files changed since <GIT_REF> (preserving transitive needs)
+    --strict-digests            Require explicit SHA-256 `image_digest` on all non-native sandbox profiles
     --json                      Emit compact pre-flight JSON summary to stdout (ideal for CI scripts and AI agents)
     --artifact-store <DIR>      Directory for the local content-addressed artifact store (CAS)
     --lockfile <FILE>           SHA-256 lockfile pinning reusable workflows (defaults to .kat0/workflows.lock if present)
@@ -70,6 +71,7 @@ pub(super) struct ExecCommand {
     pub(super) shard_timings: Option<PathBuf>,
     pub(super) rerun_failed: Option<PathBuf>,
     pub(super) changed_since: Option<String>,
+    pub(super) strict_digests: bool,
     pub(super) json_output: bool,
     pub(super) artifact_store: Option<PathBuf>,
     pub(super) lockfile_path: Option<PathBuf>,
@@ -98,6 +100,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
     let mut shard_timings: Option<PathBuf> = None;
     let mut rerun_failed: Option<PathBuf> = None;
     let mut changed_since: Option<String> = None;
+    let mut strict_digests = false;
     let mut json_output = false;
     let mut artifact_store: Option<PathBuf> = None;
     let mut lockfile_path: Option<PathBuf> = None;
@@ -201,6 +204,10 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
                 validate_git_ref(raw)?;
                 changed_since = Some(raw.to_owned());
                 index += 2;
+            }
+            Some("--strict-digests") => {
+                strict_digests = true;
+                index += 1;
             }
             Some("--json") => {
                 json_output = true;
@@ -386,6 +393,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
         shard_timings,
         rerun_failed,
         changed_since,
+        strict_digests,
         json_output,
         artifact_store,
         lockfile_path,
@@ -417,6 +425,7 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
     options.shard_timings = parsed.shard_timings;
     options.rerun_failed = parsed.rerun_failed;
     options.changed_since = parsed.changed_since;
+    options.strict_digests = parsed.strict_digests;
     options.json_output = parsed.json_output;
     options.artifact_store = parsed.artifact_store;
     options.lockfile_path = parsed.lockfile_path;
@@ -525,6 +534,7 @@ mod tests {
             "env=staging",
             "--changed-since",
             "origin/main",
+            "--strict-digests",
             "--json",
             "--output-dir",
             "/tmp/out",
@@ -538,6 +548,7 @@ mod tests {
         assert_eq!(parsed.workers, Some(3));
         assert!(parsed.fail_fast);
         assert_eq!(parsed.changed_since.as_deref(), Some("origin/main"));
+        assert!(parsed.strict_digests);
         assert!(parsed.json_output);
         assert_eq!(parsed.vars.get("env").map(String::as_str), Some("staging"));
         assert_eq!(parsed.workflow_path, PathBuf::from("kat0-pipeline.toml"));
