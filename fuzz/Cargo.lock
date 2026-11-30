@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline-engine"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "kat0-pipeline-protocol",
  "serde",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline-protocol"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "kat0-pipeline-store"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "chacha20poly1305",
  "getrandom",
