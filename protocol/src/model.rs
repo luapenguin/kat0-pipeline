@@ -13,9 +13,9 @@ use crate::{
     limits::{
         MAX_CASES_PER_JOB, MAX_COLUMNS, MAX_DIAGNOSTIC_CAUSE_BYTES, MAX_DIAGNOSTIC_FIX_BYTES,
         MAX_DIAGNOSTIC_RERUN_BYTES, MAX_DIAGNOSTIC_SUMMARY_BYTES, MAX_DIAGNOSTICS_PER_RUN,
-        MAX_ID_BYTES, MAX_JOBS, MAX_MATRIX_AXES, MAX_MATRIX_KEY_BYTES, MAX_MATRIX_VALUE_BYTES,
-        MAX_PREFLIGHT_SUMMARY_FAILURES, MAX_STEPS_PER_CONTAINER, MAX_SUGGESTED_FIXES,
-        MAX_TOTAL_CASES, MAX_TOTAL_STEPS,
+        MAX_GIT_SHA_BYTES, MAX_ID_BYTES, MAX_JOBS, MAX_MATRIX_AXES, MAX_MATRIX_KEY_BYTES,
+        MAX_MATRIX_VALUE_BYTES, MAX_PREFLIGHT_SUMMARY_FAILURES, MAX_SOURCE_FILE_BYTES,
+        MAX_STEPS_PER_CONTAINER, MAX_SUGGESTED_FIXES, MAX_TOTAL_CASES, MAX_TOTAL_STEPS,
     },
     v2::{WireError, validate_snapshot},
 };
@@ -742,10 +742,19 @@ pub struct DiagnosticHint {
     /// Optional exact command to re-run the failing scope (`1..=MAX_DIAGNOSTIC_RERUN_BYTES`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_command: Option<String>,
+    /// Optional Git commit SHA of the most recent passing run for this item (`1..=MAX_GIT_SHA_BYTES` ASCII hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_passed_git_sha: Option<String>,
+    /// Optional repository-relative POSIX source file where the failure originated (`1..=MAX_SOURCE_FILE_BYTES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    /// Optional 1-based line number within [`Self::source_file`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<u32>,
 }
 
 impl DiagnosticHint {
-    /// Validates identifiers, UTF-8 byte ceilings, control characters, and fix list bounds.
+    /// Validates identifiers, UTF-8 byte ceilings, control characters, source location, and fix list bounds.
     pub fn validate(&self) -> Result<(), WireError> {
         if !valid_id(&self.job_id) {
             return Err(WireError::new(format!(
@@ -790,8 +799,58 @@ impl DiagnosticHint {
         if let Some(cmd) = &self.rerun_command {
             validate_diagnostic_text("rerun_command", cmd, MAX_DIAGNOSTIC_RERUN_BYTES)?;
         }
+        if let Some(sha) = &self.last_passed_git_sha {
+            validate_diagnostic_git_sha(sha)?;
+        }
+        if let Some(path) = &self.source_file {
+            validate_diagnostic_source_file(path)?;
+        }
+        if let Some(line) = self.source_line {
+            if line == 0 {
+                return Err(WireError::new("Diagnostic source_line must be at least 1"));
+            }
+            if self.source_file.is_none() {
+                return Err(WireError::new(
+                    "Diagnostic source_line requires source_file to be set",
+                ));
+            }
+        }
         Ok(())
     }
+}
+
+fn validate_diagnostic_git_sha(sha: &str) -> Result<(), WireError> {
+    if sha.is_empty()
+        || sha.len() > MAX_GIT_SHA_BYTES
+        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(WireError::new(format!(
+            "Diagnostic last_passed_git_sha must be 1..={MAX_GIT_SHA_BYTES} ASCII hex characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_diagnostic_source_file(path: &str) -> Result<(), WireError> {
+    if path.is_empty()
+        || path.len() > MAX_SOURCE_FILE_BYTES
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains(':')
+        || path.chars().any(char::is_control)
+    {
+        return Err(WireError::new(format!(
+            "Diagnostic source_file must be a safe relative POSIX path up to {MAX_SOURCE_FILE_BYTES} bytes"
+        )));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(WireError::new(
+                "Diagnostic source_file must not contain empty, '.', or '..' segments",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_diagnostic_text(field: &str, text: &str, max_bytes: usize) -> Result<(), WireError> {
@@ -1821,6 +1880,9 @@ mod tests {
                     "kat0-pipeline exec --history-db .kat0/history.db --rerun-failed latest kat0-pipeline.toml"
                         .into(),
                 ),
+                last_passed_git_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+                source_file: Some("src/api/auth.rs".into()),
+                source_line: Some(42),
             }],
             rerun_command: Some(
                 "kat0-pipeline exec --history-db .kat0/history.db --rerun-failed latest kat0-pipeline.toml"
@@ -1897,10 +1959,54 @@ mod tests {
             probable_cause: "Step exceeded configured timeout.".into(),
             suggested_fixes: vec!["Increase timeout_ms or inspect deadlock.".into()],
             rerun_command: Some("kat0-pipeline exec kat0-pipeline.toml".into()),
+            last_passed_git_sha: Some("abcdef123456".into()),
+            source_file: Some("tests/integration/api.rs".into()),
+            source_line: Some(88),
         };
         snap.set_diagnostics(vec![valid_hint.clone()]).unwrap();
         assert_eq!(snap.diagnostics().len(), 1);
         assert_eq!(snap.diagnostics_for("unit").count(), 1);
+
+        // Backward-compatible deserialization omitting optional git_sha/source fields.
+        let legacy_json = serde_json::json!({
+            "job_id": "unit",
+            "code": "step_timeout",
+            "origin": "environment_issue",
+            "summary": "Timed out",
+            "probable_cause": "Timeout fired"
+        });
+        let parsed: DiagnosticHint = serde_json::from_value(legacy_json).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.last_passed_git_sha, None);
+        assert_eq!(parsed.source_file, None);
+        assert_eq!(parsed.source_line, None);
+
+        // Invalid git_sha, source_file traversal/absolute/URL, and invalid source_line rejected.
+        let mut bad_sha = valid_hint.clone();
+        bad_sha.last_passed_git_sha = Some("not-hex!".into());
+        assert!(bad_sha.validate().is_err());
+
+        for bad_file in [
+            "",
+            "/etc/passwd",
+            "../secret.rs",
+            "a/../b.rs",
+            "a\\b.rs",
+            "https://evil.example/a.rs",
+        ] {
+            let mut bad_src = valid_hint.clone();
+            bad_src.source_file = Some(bad_file.into());
+            assert!(bad_src.validate().is_err(), "accepted {bad_file}");
+        }
+
+        let mut zero_line = valid_hint.clone();
+        zero_line.source_line = Some(0);
+        assert!(zero_line.validate().is_err());
+
+        let mut line_without_file = valid_hint.clone();
+        line_without_file.source_file = None;
+        line_without_file.source_line = Some(10);
+        assert!(line_without_file.validate().is_err());
 
         // Unknown job rejected.
         let mut unknown_job = valid_hint.clone();

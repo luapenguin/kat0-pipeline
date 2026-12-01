@@ -585,10 +585,10 @@ impl HistoryStore {
         {
             let mut stmt = conn
                 .prepare(
-                    "SELECT j.run_id, j.job_id, j.status, j.flaky
+                    "SELECT j.run_id, j.job_id, j.status, j.flaky, r.git_sha
                      FROM job_runs j
                      JOIN (
-                         SELECT run_id, started_at_ms
+                         SELECT run_id, started_at_ms, git_sha
                          FROM runs
                          ORDER BY started_at_ms DESC, run_id DESC
                          LIMIT ?1
@@ -605,13 +605,14 @@ impl HistoryStore {
                         row.get::<_, String>(1)?,
                         str_to_status(&row.get::<_, String>(2)?),
                         row.get::<_, i64>(3)? != 0,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 })
                 .map_err(|err| {
                     EngineError::new(format!("Failed to query job diagnostics: {err}"))
                 })?;
             for row in rows {
-                let (run_id, job_id, status, flaky) = row.map_err(|err| {
+                let (run_id, job_id, status, flaky, git_sha) = row.map_err(|err| {
                     EngineError::new(format!("Decode job diagnostic row failed: {err}"))
                 })?;
                 let item = ctx.jobs.entry(job_id).or_default();
@@ -621,6 +622,7 @@ impl HistoryStore {
                 }
                 if status == Status::Passed && item.last_passed_run_id.is_none() {
                     item.last_passed_run_id = Some(run_id);
+                    item.last_passed_git_sha = git_sha;
                 }
             }
         }
@@ -628,10 +630,10 @@ impl HistoryStore {
         {
             let mut stmt = conn
                 .prepare(
-                    "SELECT c.run_id, c.job_id, c.case_id, c.status, c.flaky
+                    "SELECT c.run_id, c.job_id, c.case_id, c.status, c.flaky, r.git_sha
                      FROM case_runs c
                      JOIN (
-                         SELECT run_id, started_at_ms
+                         SELECT run_id, started_at_ms, git_sha
                          FROM runs
                          ORDER BY started_at_ms DESC, run_id DESC
                          LIMIT ?1
@@ -649,13 +651,14 @@ impl HistoryStore {
                         row.get::<_, String>(2)?,
                         str_to_status(&row.get::<_, String>(3)?),
                         row.get::<_, i64>(4)? != 0,
+                        row.get::<_, Option<String>>(5)?,
                     ))
                 })
                 .map_err(|err| {
                     EngineError::new(format!("Failed to query case diagnostics: {err}"))
                 })?;
             for row in rows {
-                let (run_id, job_id, case_id, status, flaky) = row.map_err(|err| {
+                let (run_id, job_id, case_id, status, flaky, git_sha) = row.map_err(|err| {
                     EngineError::new(format!("Decode case diagnostic row failed: {err}"))
                 })?;
                 let item = ctx.cases.entry((job_id, case_id)).or_default();
@@ -665,6 +668,7 @@ impl HistoryStore {
                 }
                 if status == Status::Passed && item.last_passed_run_id.is_none() {
                     item.last_passed_run_id = Some(run_id);
+                    item.last_passed_git_sha = git_sha;
                 }
             }
         }
@@ -1181,7 +1185,7 @@ mod tests {
             let meta = RunMetadata {
                 run_id: run_id.clone(),
                 started_at_ms: (idx as u64 + 1) * 10_000,
-                git_sha: Some("deadbeef".into()),
+                git_sha: Some(format!("deadbeef0{}", idx + 1)),
                 git_branch: Some("main".into()),
                 trigger: "exec".into(),
                 snapshot_path: Some(format!("/tmp/{run_id}/snapshot.json")),
@@ -1234,7 +1238,15 @@ mod tests {
             kat0_pipeline_protocol::model::FailureOrigin::KnownFlaky
         );
         assert_eq!(api_job_hist.last_passed_run_id.as_deref(), Some("run-3"));
-        assert!(diag_ctx.cases.contains_key(&("api".into(), "login".into())));
+        assert_eq!(
+            api_job_hist.last_passed_git_sha.as_deref(),
+            Some("deadbeef03")
+        );
+        let login_case_hist = diag_ctx.cases.get(&("api".into(), "login".into())).unwrap();
+        assert_eq!(
+            login_case_hist.last_passed_git_sha.as_deref(),
+            Some("deadbeef03")
+        );
 
         let pruned = store.prune(Some(2), None, 50_000).unwrap();
         assert_eq!(pruned.runs_deleted, 2);

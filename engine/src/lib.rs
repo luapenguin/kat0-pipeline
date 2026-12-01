@@ -86,7 +86,7 @@ pub use dag::{
 };
 pub use diagnostics::{
     DiagnosticContext, DiagnosticHistoryContext, DiagnosticHistoryItem, StepFailureMetadata,
-    diagnose_failures, redact_diagnostic_hint, redact_diagnostics,
+    diagnose_failures, extract_source_location, redact_diagnostic_hint, redact_diagnostics,
 };
 pub use error::EngineError;
 pub use expr::{Condition, EvalContext};
@@ -102,7 +102,10 @@ pub use impact::{
     ImpactSelection, compute_impact_selection, expand_transitive_needs, glob_matches,
     validate_changed_paths, validate_job_path_filters,
 };
-pub use ingest::{IngestFormat, IngestOptions, ingest_report, ingest_report_ndjson};
+pub use ingest::{
+    IngestFormat, IngestOptions, IngestedRun, ingest_report, ingest_report_ndjson,
+    ingest_report_with_diagnostics,
+};
 pub use kat0_pipeline_protocol as protocol;
 pub use matrix::{
     DynamicMatrixPayload, ExpandedMatrixEntry, MatrixSpec, interpolate_matrix,

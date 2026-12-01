@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! CAS artifact store initialization, upstream download materialization, and post-job upload
+//! handling for `kat0-pipeline exec`.
+
+use std::{path::Path, sync::Arc};
+
+use kat0_pipeline_engine::{ArtifactPutRequest, ArtifactQuota, CompiledJob, CompiledWorkflow};
+use kat0_pipeline_protocol::model::FailureKind as ProtocolFailureKind;
+use kat0_pipeline_store::LocalCasStore;
+
+use crate::RunResult;
+
+use super::{
+    JobRuntimeContext, current_unix_ms,
+    diagnostics::{record_step_error_note, scrub_with_redactor},
+};
+
+pub(super) fn init_artifact_store(
+    explicit_dir: Option<&Path>,
+    workflow: &CompiledWorkflow,
+) -> RunResult<(Option<tempfile::TempDir>, Option<Arc<LocalCasStore>>)> {
+    let needs_artifact_store = explicit_dir.is_some()
+        || workflow
+            .jobs
+            .values()
+            .any(|job| !job.artifacts.upload.is_empty() || !job.artifacts.download.is_empty())
+        || workflow.dynamic_templates.values().any(|tpl| {
+            !tpl.job.artifacts.upload.is_empty() || !tpl.job.artifacts.download.is_empty()
+        });
+    if let Some(dir) = explicit_dir {
+        let store = LocalCasStore::open(dir, ArtifactQuota::default())?;
+        Ok((None, Some(Arc::new(store))))
+    } else if needs_artifact_store {
+        let tmp = tempfile::Builder::new().prefix("kat0-cas-").tempdir()?;
+        let store = LocalCasStore::open(tmp.path(), ArtifactQuota::default())?;
+        Ok((Some(tmp), Some(Arc::new(store))))
+    } else {
+        Ok((None, None))
+    }
+}
+
+pub(super) fn download_job_artifacts(
+    job: &CompiledJob,
+    cwd: &Path,
+    runtime: &JobRuntimeContext,
+) -> Result<(), ProtocolFailureKind> {
+    if job.artifacts.download.is_empty() {
+        return Ok(());
+    }
+    let Some(store) = runtime.artifact_store.as_ref() else {
+        let msg = format!(
+            "Job {:?} requires artifacts but no CAS store is initialized",
+            job.id
+        );
+        eprintln!("[kat0-pipeline] {msg}");
+        record_step_error_note(
+            &runtime.step_error_notes,
+            &runtime.redactor,
+            &job.id,
+            None,
+            &msg,
+        );
+        return Err(ProtocolFailureKind::Startup);
+    };
+    for dl in &job.artifacts.download {
+        let desc = match store.find_artifact(&runtime.run_id, &dl.from_job, &dl.name) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let msg = format!(
+                    "Job {:?} missing upstream artifact {:?} from job {:?}",
+                    job.id, dl.name, dl.from_job
+                );
+                eprintln!("[kat0-pipeline] {msg}");
+                record_step_error_note(
+                    &runtime.step_error_notes,
+                    &runtime.redactor,
+                    &job.id,
+                    None,
+                    &msg,
+                );
+                return Err(ProtocolFailureKind::Startup);
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Failed to look up artifact {:?} for job {:?}: {err}",
+                    dl.name, job.id
+                );
+                eprintln!("[kat0-pipeline] {msg}");
+                record_step_error_note(
+                    &runtime.step_error_notes,
+                    &runtime.redactor,
+                    &job.id,
+                    None,
+                    &msg,
+                );
+                return Err(ProtocolFailureKind::Startup);
+            }
+        };
+        if let Err(err) = store.download_to_workspace(&desc, cwd, &dl.into) {
+            let msg = format!(
+                "Failed to download artifact {:?} into {:?} for job {:?}: {err}",
+                dl.name, dl.into, job.id
+            );
+            eprintln!("[kat0-pipeline] {msg}");
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                &job.id,
+                None,
+                &msg,
+            );
+            return Err(ProtocolFailureKind::Startup);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn upload_job_artifacts(
+    job: &CompiledJob,
+    cwd: &Path,
+    artifacts_dir: Option<&tempfile::TempDir>,
+    runtime: &JobRuntimeContext,
+) -> Result<(), ProtocolFailureKind> {
+    if job.artifacts.upload.is_empty() {
+        return Ok(());
+    }
+    let Some(store) = runtime.artifact_store.as_ref() else {
+        let msg = format!(
+            "Job {:?} declares artifact uploads but no CAS store is initialized",
+            job.id
+        );
+        eprintln!("[kat0-pipeline] {msg}");
+        record_step_error_note(
+            &runtime.step_error_notes,
+            &runtime.redactor,
+            &job.id,
+            None,
+            &msg,
+        );
+        return Err(ProtocolFailureKind::Execution);
+    };
+    let now_ms = current_unix_ms();
+    for up in &job.artifacts.upload {
+        let ttl_secs = up
+            .retention_days
+            .map(|days| u64::from(days).saturating_mul(86_400));
+        let upload_root = artifacts_dir
+            .map(tempfile::TempDir::path)
+            .filter(|dir| dir.join(&up.path).exists())
+            .unwrap_or(cwd);
+        match store.upload_from_workspace(
+            ArtifactPutRequest {
+                run_id: &runtime.run_id,
+                job_id: &job.id,
+                name: &up.name,
+                original_rel_path: &up.path,
+                created_at_ms: now_ms,
+                ttl_secs,
+            },
+            upload_root,
+        ) {
+            Ok(descriptor) => {
+                if let Ok(mut guard) = runtime.recorded_artifacts.lock() {
+                    guard.push(descriptor);
+                }
+            }
+            Err(err) => {
+                let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
+                eprintln!(
+                    "[kat0-pipeline] Failed to upload artifact {:?} from {:?} in job {:?}: {msg}",
+                    up.name, up.path, job.id
+                );
+                record_step_error_note(
+                    &runtime.step_error_notes,
+                    &runtime.redactor,
+                    &job.id,
+                    None,
+                    &msg,
+                );
+                return Err(ProtocolFailureKind::Execution);
+            }
+        }
+    }
+    Ok(())
+}

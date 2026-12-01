@@ -23,7 +23,9 @@ use kat0_pipeline_protocol::model::FailureKind as ProtocolFailureKind;
 use tokio::{process::Command, sync::watch, time::timeout};
 
 use crate::{
-    exec::{StepRunOutcome, pump_redacted_stream, terminate_child},
+    exec::{
+        StepRunOutcome, pump_redacted_stream, pump_redacted_stream_with_capture, terminate_child,
+    },
     signal,
 };
 
@@ -38,6 +40,7 @@ pub(crate) struct SandboxExecContext<'a> {
     pub(crate) scrub_stdio: bool,
     pub(crate) route_stdout_to_stderr: bool,
     pub(crate) redactor: &'a Arc<Mutex<SecretRedactor>>,
+    pub(crate) stderr_capture: Option<&'a Mutex<Option<String>>>,
 }
 
 /// Pluggable execution surface for invoking a validated [`SandboxInvocationPlan`].
@@ -101,10 +104,12 @@ impl SandboxRunner for ProcessSandboxRunner {
                 ) {
                     Ok(canonical_sif) => {
                         let Some(sif_utf8) = canonical_sif.to_str() else {
-                            eprintln!(
-                                "[kat0-pipeline] Apptainer .sif path is not valid UTF-8: {}",
+                            let msg = format!(
+                                "Apptainer .sif path is not valid UTF-8: {}",
                                 canonical_sif.display()
                             );
+                            eprintln!("[kat0-pipeline] {msg}");
+                            store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
                             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
                         };
                         if let Some(slot) = effective_args
@@ -115,7 +120,9 @@ impl SandboxRunner for ProcessSandboxRunner {
                         }
                     }
                     Err(err) => {
-                        eprintln!("[kat0-pipeline] Sandbox .sif verification failed: {err}");
+                        let msg = format!("Sandbox .sif verification failed: {err}");
+                        eprintln!("[kat0-pipeline] {msg}");
+                        store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
                         return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
                     }
                 }
@@ -131,22 +138,20 @@ impl SandboxRunner for ProcessSandboxRunner {
                 } else {
                     Stdio::inherit()
                 })
-                .stderr(if ctx.scrub_stdio {
-                    Stdio::piped()
-                } else {
-                    Stdio::inherit()
-                })
+                .stderr(Stdio::piped())
                 .kill_on_drop(true);
             signal::configure_child_command(&mut cmd);
 
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(err) => {
-                    eprintln!(
-                        "[kat0-pipeline] Failed to spawn sandbox backend {:?} ({}): {err}",
+                    let msg = format!(
+                        "Failed to spawn sandbox backend {:?} ({}): {err}",
                         plan.backend.as_str(),
                         program.display()
                     );
+                    eprintln!("[kat0-pipeline] {msg}");
+                    store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
                     return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
                 }
             };
@@ -160,9 +165,7 @@ impl SandboxRunner for ProcessSandboxRunner {
             });
             let stderr_pump = child.stderr.take().map(|err| {
                 let redactor = Arc::clone(ctx.redactor);
-                tokio::spawn(async move {
-                    pump_redacted_stream(err, redactor, true).await;
-                })
+                tokio::spawn(async move { pump_redacted_stream_with_capture(err, redactor).await })
             });
 
             let wait_step = async {
@@ -201,8 +204,16 @@ impl SandboxRunner for ProcessSandboxRunner {
             if let Some(handle) = stdout_pump {
                 let _ = handle.await;
             }
-            if let Some(handle) = stderr_pump {
-                let _ = handle.await;
+            let captured_stderr = match stderr_pump {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            if !matches!(outcome, StepRunOutcome::Passed)
+                && !captured_stderr.trim().is_empty()
+                && let Some(slot) = ctx.stderr_capture
+                && let Ok(mut guard) = slot.lock()
+            {
+                *guard = Some(captured_stderr);
             }
 
             // Guarantee zero leftover containers/microVMs on failure, timeout, or cancellation.
@@ -215,6 +226,27 @@ impl SandboxRunner for ProcessSandboxRunner {
 
             outcome
         })
+    }
+}
+
+fn store_captured_stderr(
+    target: Option<&Mutex<Option<String>>>,
+    redactor: &Arc<Mutex<SecretRedactor>>,
+    raw: &str,
+) {
+    let Some(slot) = target else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let scrubbed = redactor
+        .lock()
+        .map(|guard| guard.redact(trimmed))
+        .unwrap_or_else(|_| trimmed.to_owned());
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(scrubbed);
     }
 }
 
@@ -456,7 +488,10 @@ mod tests {
              printf '%s\\n' \"$*\" >> '{}'\n\
              if [ \"$1\" = \"rm\" ]; then exit 0; fi\n\
              if [ \"$FAKE_MODE\" = \"sleep\" ]; then sleep 30; exit 0; fi\n\
-             if [ \"$FAKE_MODE\" = \"fail\" ]; then exit 1; fi\n\
+             if [ \"$FAKE_MODE\" = \"fail\" ]; then\n\
+               printf 'cannot connect to podman daemon token=top-secret-99\\n' >&2\n\
+               exit 1\n\
+             fi\n\
              printf 'ok=1\\n' > '{}/output.env'\n\
              exit 0\n",
             log_file.display(),
@@ -500,6 +535,7 @@ mod tests {
         };
         let plan_ok = SandboxInvocationPlan::build(&spec, &req_ok).unwrap();
         let (_tx, mut rx) = watch::channel(false);
+        let stderr_capture = Mutex::new(None);
         let ctx = SandboxExecContext {
             workspace_root: &ws,
             timeout_ms: Some(10_000),
@@ -507,15 +543,17 @@ mod tests {
             scrub_stdio: true,
             route_stdout_to_stderr: false,
             redactor: &redactor,
+            stderr_capture: Some(&stderr_capture),
         };
         let outcome = runner.run_step(&plan_ok, &ctx, &mut rx).await;
         assert!(matches!(outcome, StepRunOutcome::Passed));
+        assert!(stderr_capture.lock().unwrap().is_none());
         assert_eq!(
             fs::read_to_string(out_dir.join("output.env")).unwrap(),
             "ok=1\n"
         );
 
-        // 2. Failure path: triggers forced cleanup (`rm -f kat0-test-fail`).
+        // 2. Failure path: triggers forced cleanup (`rm -f kat0-test-fail`) and captures redacted stderr.
         let mut req_fail = req_ok.clone();
         req_fail.container_name = "kat0-test-fail".to_owned();
         req_fail
@@ -527,6 +565,15 @@ mod tests {
             outcome_fail,
             StepRunOutcome::Failed(ProtocolFailureKind::Execution)
         ));
+        let captured = stderr_capture.lock().unwrap().clone().unwrap_or_default();
+        assert!(
+            captured.contains("cannot connect to podman daemon"),
+            "expected captured sandbox stderr, got: {captured:?}"
+        );
+        assert!(
+            !captured.contains("top-secret-99"),
+            "secret leaked in captured sandbox stderr: {captured:?}"
+        );
 
         // 3. Cancellation path (`SIGINT`/cancel signal): terminates child AND invokes `rm -f`.
         let mut req_cancel = req_ok;
@@ -632,6 +679,7 @@ mod tests {
             scrub_stdio: false,
             route_stdout_to_stderr: false,
             redactor: &redactor,
+            stderr_capture: None,
         };
         let outcome = runner.run_step(&plan, &ctx, &mut rx).await;
         assert!(matches!(outcome, StepRunOutcome::Passed));
@@ -677,6 +725,7 @@ mod tests {
             scrub_stdio: false,
             route_stdout_to_stderr: false,
             redactor: &redactor,
+            stderr_capture: None,
         };
         let outcome = runner.run_step(&plan, &ctx, &mut rx).await;
         assert!(matches!(outcome, StepRunOutcome::Passed));

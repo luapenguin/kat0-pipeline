@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use kat0_pipeline_engine::{
     DiagnosticContext, SecretRedactor, SecretString, StepFailureMetadata, WorkflowDoc,
-    diagnose_failures, redact_diagnostics, validate_output_entry,
+    diagnose_failures, extract_source_location, redact_diagnostics, validate_output_entry,
 };
 use kat0_pipeline_protocol::{
     model::{DiagnosticHint, FailureKind, PreflightSummary, Snapshot},
@@ -23,6 +23,8 @@ fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
     };
+
+    let extracted_loc = extract_source_location(text);
 
     if let Some((key, value)) = text.split_once('=') {
         let _ = validate_output_entry(key, value);
@@ -56,6 +58,7 @@ fuzz_target!(|data: &[u8]| {
                         sandbox_backend: None,
                         timeout_ms: Some(1_000),
                         portability_issue: issues.into_iter().next(),
+                        source_location: extracted_loc,
                     },
                 );
             }

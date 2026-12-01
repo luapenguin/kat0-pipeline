@@ -343,6 +343,17 @@ impl<W: Write> TerminalPresenter<W> {
                         hint.summary, hint.code
                     );
                 }
+                if let Some(file) = &hint.source_file {
+                    if let Some(line) = hint.source_line {
+                        let _ = writeln!(self.writer, "      Location: {file}:{line}");
+                    } else {
+                        let _ = writeln!(self.writer, "      Location: {file}");
+                    }
+                }
+                if let Some(sha) = &hint.last_passed_git_sha {
+                    let short: String = sha.chars().take(8).collect();
+                    let _ = writeln!(self.writer, "      Last green: {short}");
+                }
                 let _ = writeln!(self.writer, "      Cause: {}", hint.probable_cause);
                 if !hint.suggested_fixes.is_empty() {
                     let _ = writeln!(self.writer, "      Fix:");

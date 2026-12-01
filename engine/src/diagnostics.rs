@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use kat0_pipeline_protocol::{
     limits::{
         MAX_DIAGNOSTIC_CAUSE_BYTES, MAX_DIAGNOSTIC_FIX_BYTES, MAX_DIAGNOSTIC_RERUN_BYTES,
-        MAX_DIAGNOSTIC_SUMMARY_BYTES, MAX_DIAGNOSTICS_PER_RUN, MAX_SUGGESTED_FIXES,
+        MAX_DIAGNOSTIC_SUMMARY_BYTES, MAX_DIAGNOSTICS_PER_RUN, MAX_GIT_SHA_BYTES,
+        MAX_SOURCE_FILE_BYTES, MAX_SUGGESTED_FIXES,
     },
     model::{DiagnosticHint, FailureKind, FailureOrigin, Snapshot, Status},
     v3::RecordedFailure,
@@ -28,6 +29,8 @@ pub struct DiagnosticHistoryItem {
     pub flaky_passes: usize,
     /// Run ID of the most recent passing execution, when known.
     pub last_passed_run_id: Option<String>,
+    /// Git commit SHA of the most recent passing execution, when known.
+    pub last_passed_git_sha: Option<String>,
 }
 
 impl DiagnosticHistoryItem {
@@ -106,6 +109,8 @@ pub struct StepFailureMetadata {
     pub timeout_ms: Option<u64>,
     /// Portability lint finding attached to this step, if any.
     pub portability_issue: Option<PortabilityIssue>,
+    /// Optional explicit `(relative_source_file, 1_based_line)` location (e.g. from ingested reports).
+    pub source_location: Option<(String, u32)>,
 }
 
 /// Complete pure context passed into [`diagnose_failures`].
@@ -115,8 +120,12 @@ pub struct DiagnosticContext {
     pub history: DiagnosticHistoryContext,
     /// Per-target metadata keyed by `(job_id, step_id)`.
     pub step_meta: BTreeMap<(String, Option<String>), StepFailureMetadata>,
+    /// Optional per-case metadata keyed by `(job_id, case_id)` (e.g. from ingested test reports).
+    pub case_meta: BTreeMap<(String, String), StepFailureMetadata>,
     /// Default exact command to re-run failed jobs (e.g. `kat0-pipeline exec --rerun-failed ...`).
     pub rerun_command: Option<String>,
+    /// Optional active Git commit SHA for the current run (used in regression correlation notes).
+    pub current_git_sha: Option<String>,
 }
 
 /// Generates bounded, deterministic, actionable [`DiagnosticHint`] entries for every failed item
@@ -234,6 +243,19 @@ pub fn redact_diagnostic_hint(hint: &DiagnosticHint, redactor: &SecretRedactor) 
             "kat0-pipeline exec kat0-pipeline.toml",
         )
     });
+    let last_passed_git_sha = hint
+        .last_passed_git_sha
+        .as_deref()
+        .map(|sha| redactor.redact(sha))
+        .and_then(|sha| normalize_git_sha(&sha));
+    let source_file = hint
+        .source_file
+        .as_deref()
+        .map(|path| redactor.redact(path))
+        .and_then(|path| normalize_safe_source_file(&path));
+    let source_line = source_file
+        .as_ref()
+        .and_then(|_| hint.source_line.filter(|&line| line >= 1));
 
     DiagnosticHint {
         job_id: hint.job_id.clone(),
@@ -245,6 +267,9 @@ pub fn redact_diagnostic_hint(hint: &DiagnosticHint, redactor: &SecretRedactor) 
         probable_cause,
         suggested_fixes,
         rerun_command,
+        last_passed_git_sha,
+        source_file,
+        source_line,
     }
 }
 
@@ -272,6 +297,7 @@ fn build_hint(
     let meta = ctx
         .step_meta
         .get(&(job_id.to_owned(), step_id.map(str::to_owned)))
+        .or_else(|| case_id.and_then(|cid| ctx.case_meta.get(&(job_id.to_owned(), cid.to_owned()))))
         .or_else(|| ctx.step_meta.get(&(job_id.to_owned(), None)));
     let history_item = case_id
         .and_then(|cid| ctx.history.cases.get(&(job_id.to_owned(), cid.to_owned())))
@@ -290,6 +316,7 @@ fn build_hint(
         &excerpt_lower,
         snapshot,
         job_id,
+        ctx.current_git_sha.as_deref(),
     );
 
     let suggested_fixes = fixes
@@ -312,6 +339,25 @@ fn build_hint(
         )
     });
 
+    let last_passed_git_sha = history_item
+        .and_then(|h| h.last_passed_git_sha.as_deref())
+        .and_then(normalize_git_sha);
+
+    let extracted_loc = meta.and_then(|m| {
+        m.source_location
+            .as_ref()
+            .and_then(|(file, line)| {
+                (*line >= 1)
+                    .then(|| normalize_safe_source_file(file).map(|safe| (safe, *line)))
+                    .flatten()
+            })
+            .or_else(|| m.error_excerpt.as_deref().and_then(extract_source_location))
+    });
+    let (source_file, source_line) = match extracted_loc {
+        Some((file, line)) => (Some(file), Some(line)),
+        None => (None, None),
+    };
+
     DiagnosticHint {
         job_id: job_id.to_owned(),
         case_id: case_id.map(str::to_owned),
@@ -326,9 +372,13 @@ fn build_hint(
         ),
         suggested_fixes,
         rerun_command,
+        last_passed_git_sha,
+        source_file,
+        source_line,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_rule(
     label: &str,
     kind: FailureKind,
@@ -337,6 +387,7 @@ fn classify_rule(
     excerpt_lower: &str,
     snapshot: &Snapshot,
     job_id: &str,
+    current_git_sha: Option<&str>,
 ) -> (&'static str, FailureOrigin, String, String, Vec<String>) {
     // 1. Port / address already in use.
     if contains_any(
@@ -546,7 +597,7 @@ fn classify_rule(
     let origin = history
         .map(DiagnosticHistoryItem::classify_history)
         .unwrap_or(FailureOrigin::PersistentFailure);
-    let history_note = format_history_note(origin, history, snapshot, job_id);
+    let history_note = format_history_note(origin, history, snapshot, job_id, current_git_sha);
 
     // 8. Assertion failure.
     if kind == FailureKind::Assertion {
@@ -617,14 +668,41 @@ fn format_history_note(
     history: Option<&DiagnosticHistoryItem>,
     snapshot: &Snapshot,
     job_id: &str,
+    current_git_sha: Option<&str>,
 ) -> String {
     let origin_note = match origin {
         FailureOrigin::NewRegression => {
-            if let Some(run_id) = history.and_then(|h| h.last_passed_run_id.as_deref()) {
-                format!("Previously passed in run `{run_id}`; likely introduced by recent changes.")
-            } else {
-                "Previously passed in the last recorded run; likely introduced by recent changes."
-                    .to_owned()
+            let run_id = history.and_then(|h| h.last_passed_run_id.as_deref());
+            let prev_sha = history
+                .and_then(|h| h.last_passed_git_sha.as_deref())
+                .and_then(normalize_git_sha);
+            let curr_sha = current_git_sha.and_then(normalize_git_sha);
+            match (prev_sha.as_deref(), curr_sha.as_deref(), run_id) {
+                (Some(prev), Some(curr), Some(rid)) if prev != curr => format!(
+                    "Previously passed at commit `{}` (run `{rid}`), failed at `{}`; likely introduced by recent changes.",
+                    short_sha(prev),
+                    short_sha(curr)
+                ),
+                (Some(prev), Some(curr), None) if prev != curr => format!(
+                    "Previously passed at commit `{}`, failed at `{}`; likely introduced by recent changes.",
+                    short_sha(prev),
+                    short_sha(curr)
+                ),
+                (Some(prev), _, Some(rid)) => format!(
+                    "Previously passed at commit `{}` (run `{rid}`); likely introduced by recent changes.",
+                    short_sha(prev)
+                ),
+                (Some(prev), _, None) => format!(
+                    "Previously passed at commit `{}`; likely introduced by recent changes.",
+                    short_sha(prev)
+                ),
+                (None, _, Some(rid)) => {
+                    format!("Previously passed in run `{rid}`; likely introduced by recent changes.")
+                }
+                (None, _, None) => {
+                    "Previously passed in the last recorded run; likely introduced by recent changes."
+                        .to_owned()
+                }
             }
         }
         FailureOrigin::KnownFlaky => {
@@ -702,6 +780,169 @@ fn describe_target(
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn short_sha(sha: &str) -> &str {
+    let len = sha.len().min(8);
+    &sha[..len]
+}
+
+fn normalize_git_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_GIT_SHA_BYTES
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Validates and normalizes a repository-relative POSIX source path for [`DiagnosticHint::source_file`].
+pub(crate) fn normalize_safe_source_file(raw: &str) -> Option<String> {
+    let mut trimmed = raw.trim();
+    while let Some(rest) = trimmed
+        .strip_prefix("./")
+        .or_else(|| trimmed.strip_prefix(".\\"))
+    {
+        trimmed = rest;
+    }
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SOURCE_FILE_BYTES
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let normalized = if trimmed.contains('\\') {
+        trimmed.replace('\\', "/")
+    } else {
+        trimmed.to_owned()
+    };
+    if normalized.len() > MAX_SOURCE_FILE_BYTES {
+        return None;
+    }
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
+fn has_known_source_extension(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "py"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "sh"
+            | "toml"
+            | "json"
+            | "yml"
+            | "yaml"
+            | "sql"
+            | "html"
+            | "css"
+            | "svelte"
+            | "vue"
+    )
+}
+
+/// Pure, linear-time extractor finding the first safe repository-relative `file:line` location
+/// inside bounded error output from Rust (`rustc`/`cargo test`), `pytest`, `vitest`/`jest`, or JUnit.
+///
+/// Rejects absolute paths, URLs, parent-directory traversal (`..`), and non-source tokens such as
+/// `127.0.0.1:8080`.
+pub fn extract_source_location(excerpt: &str) -> Option<(String, u32)> {
+    for line in excerpt.lines() {
+        // 1. Python traceback format: `File "tests/test_api.py", line 42`
+        if let Some(loc) = extract_python_traceback_location(line) {
+            return Some(loc);
+        }
+        // 2. Token-level `path:line` or `path:line:col` (rustc `-->`, Rust panic, pytest, vitest/jest, JUnit).
+        for raw_token in line.split_whitespace() {
+            if let Some(loc) = parse_colon_location_token(raw_token) {
+                return Some(loc);
+            }
+        }
+    }
+    None
+}
+
+fn extract_python_traceback_location(line: &str) -> Option<(String, u32)> {
+    let marker = "File \"";
+    let start = line.find(marker)?;
+    let rest = &line[start + marker.len()..];
+    let quote_end = rest.find('"')?;
+    let raw_path = &rest[..quote_end];
+    let after_quote = &rest[quote_end + 1..];
+    let line_marker = ", line ";
+    let line_pos = after_quote.find(line_marker)?;
+    let digits_str = &after_quote[line_pos + line_marker.len()..];
+    let digits_len = digits_str.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let line_num = digits_str[..digits_len].parse::<u32>().ok()?;
+    if line_num == 0 {
+        return None;
+    }
+    let safe_path = normalize_safe_source_file(raw_path)?;
+    has_known_source_extension(&safe_path).then_some((safe_path, line_num))
+}
+
+fn parse_colon_location_token(raw: &str) -> Option<(String, u32)> {
+    let trimmed = raw.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '(' | ')' | '[' | ']' | '<' | '>' | '\'' | '"' | ',' | ';' | ':' | '`'
+        )
+    });
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return None;
+    }
+    let (before_last, last) = trimmed.rsplit_once(':')?;
+    let last_num = last.parse::<u32>().ok()?;
+    if last_num == 0 {
+        return None;
+    }
+    // Check `path:line:col` first, then `path:line`.
+    if let Some((path_part, line_part)) = before_last.rsplit_once(':')
+        && !line_part.is_empty()
+        && line_part.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(line_num) = line_part.parse::<u32>()
+        && line_num >= 1
+        && let Some(safe) = normalize_safe_source_file(path_part)
+        && has_known_source_extension(&safe)
+    {
+        return Some((safe, line_num));
+    }
+    let safe = normalize_safe_source_file(before_last)?;
+    has_known_source_extension(&safe).then_some((safe, last_num))
 }
 
 fn sanitize_bounded(raw: &str, max_bytes: usize, fallback: &str) -> String {
@@ -815,9 +1056,10 @@ mod tests {
     fn classifies_all_failure_origins_and_deterministic_rules() {
         let state = failed_run_state(FailureKind::Assertion);
 
-        // 1. NewRegression when previous run passed.
+        // 1. NewRegression when previous run passed (with git_sha correlation & source location).
         let mut reg_ctx = DiagnosticContext {
             rerun_command: Some("kat0-pipeline exec --rerun-failed latest ci.toml".into()),
+            current_git_sha: Some("deadbeef1234567890abcdef1234567890abcdef".into()),
             ..DiagnosticContext::default()
         };
         reg_ctx.history.jobs.insert(
@@ -826,6 +1068,17 @@ mod tests {
                 recent_statuses: vec![Status::Passed, Status::Passed],
                 flaky_passes: 0,
                 last_passed_run_id: Some("run-41".into()),
+                last_passed_git_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            },
+        );
+        reg_ctx.step_meta.insert(
+            ("api".into(), Some("run".into())),
+            StepFailureMetadata {
+                error_excerpt: Some(
+                    "thread 'api::login' panicked at src/api/auth.rs:42:9:\nassertion failed"
+                        .into(),
+                ),
+                ..StepFailureMetadata::default()
             },
         );
         let reg_hints = diagnose_failures(state.snapshot(), state.failures(), &reg_ctx);
@@ -833,6 +1086,14 @@ mod tests {
         assert_eq!(reg_hints[0].origin, FailureOrigin::NewRegression);
         assert_eq!(reg_hints[0].code, "assertion_failed");
         assert!(reg_hints[0].probable_cause.contains("run-41"));
+        assert!(reg_hints[0].probable_cause.contains("01234567"));
+        assert!(reg_hints[0].probable_cause.contains("deadbeef"));
+        assert_eq!(
+            reg_hints[0].last_passed_git_sha.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(reg_hints[0].source_file.as_deref(), Some("src/api/auth.rs"));
+        assert_eq!(reg_hints[0].source_line, Some(42));
         reg_hints[0].validate().unwrap();
 
         // 2. KnownFlaky when history shows oscillations or flaky retry passes.
@@ -843,6 +1104,7 @@ mod tests {
                 recent_statuses: vec![Status::Passed, Status::Failed, Status::Passed],
                 flaky_passes: 1,
                 last_passed_run_id: Some("run-40".into()),
+                last_passed_git_sha: None,
             },
         );
         let flaky_hints = diagnose_failures(state.snapshot(), state.failures(), &flaky_ctx);
@@ -856,6 +1118,7 @@ mod tests {
                 recent_statuses: vec![Status::Failed, Status::Failed],
                 flaky_passes: 0,
                 last_passed_run_id: None,
+                last_passed_git_sha: None,
             },
         );
         let persist_hints = diagnose_failures(state.snapshot(), state.failures(), &persist_ctx);
@@ -932,6 +1195,9 @@ mod tests {
             probable_cause: "Header Bearer super-secret-token-999 was rejected".into(),
             suggested_fixes: vec!["Rotate super-secret-token-999 in vault".into()],
             rerun_command: Some("TOKEN=super-secret-token-999 kat0-pipeline exec ci.toml".into()),
+            last_passed_git_sha: Some("abcdef0123456789".into()),
+            source_file: Some("src/secret-super-secret-token-999/mod.rs".into()),
+            source_line: Some(12),
         };
 
         let scrubbed = redact_diagnostics(&[raw], &redactor);
@@ -940,6 +1206,46 @@ mod tests {
         assert!(!json.contains("super-secret-token-999"));
         assert!(json.contains("[REDACTED]"));
         scrubbed[0].validate().unwrap();
+    }
+
+    #[test]
+    fn extracts_source_locations_across_ecosystems_and_rejects_unsafe_paths() {
+        assert_eq!(
+            extract_source_location(
+                "error[E0308]: mismatched types\n  --> crates/core/src/lib.rs:88:14"
+            ),
+            Some(("crates/core/src/lib.rs".into(), 88))
+        );
+        assert_eq!(
+            extract_source_location("thread 't' panicked at ./src/main.rs:19:5:\nboom"),
+            Some(("src/main.rs".into(), 19))
+        );
+        assert_eq!(
+            extract_source_location("  File \"tests/test_auth.py\", line 104, in test_login"),
+            Some(("tests/test_auth.py".into(), 104))
+        );
+        assert_eq!(
+            extract_source_location("❯ tests/login.test.ts:27:11"),
+            Some(("tests/login.test.ts".into(), 27))
+        );
+        assert_eq!(
+            extract_source_location("    at Object.<anonymous> (src/ui/app.spec.tsx:63:4)"),
+            Some(("src/ui/app.spec.tsx".into(), 63))
+        );
+        // Rejects absolute paths, traversal, URLs, and IP:port pairs.
+        assert_eq!(
+            extract_source_location("Error: listen EADDRINUSE 127.0.0.1:8080"),
+            None
+        );
+        assert_eq!(extract_source_location("--> /etc/passwd:12:1"), None);
+        assert_eq!(
+            extract_source_location("--> ../escape/src/lib.rs:12:1"),
+            None
+        );
+        assert_eq!(
+            extract_source_location("see https://example.com/src/app.ts:44"),
+            None
+        );
     }
 
     #[test]
@@ -1006,6 +1312,9 @@ mod tests {
                 probable_cause: format!("{long_utf8} {secret} \r\n {sample}"),
                 suggested_fixes: vec![format!("Fix {secret} {long_utf8}")],
                 rerun_command: Some(format!("TOKEN={secret} {long_utf8}")),
+                last_passed_git_sha: Some(format!("{sample}{secret}")),
+                source_file: Some(format!("src/{secret}/test.rs")),
+                source_line: Some(7),
             };
             let scrubbed = redact_diagnostic_hint(&raw_hint, &redactor);
             scrubbed.validate().unwrap();
