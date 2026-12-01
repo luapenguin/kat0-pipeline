@@ -25,6 +25,7 @@
 
 mod drivers;
 mod manifest;
+mod services;
 
 use std::{collections::BTreeMap, fmt};
 
@@ -42,6 +43,11 @@ pub use self::{
         ExternalSandboxDriverConfig, SANDBOX_DRIVER_MANIFEST_SCHEMA_VERSION,
         SANDBOX_DRIVER_PROTOCOL_SCHEMA_VERSION, SandboxDriverAction, SandboxDriverManifest,
         SandboxDriverRequest, SandboxDriverResponse,
+    },
+    services::{
+        DEFAULT_SERVICE_ENGINE_CLI, PlannedService, ServiceCommandPlan, ServiceContainerSpec,
+        ServiceLifecyclePlan, ServiceReadyCheck, service_env_prefix, validate_job_services,
+        validate_service_name,
     },
 };
 
@@ -496,6 +502,9 @@ pub struct SandboxMountRequest {
     pub env: BTreeMap<String, String>,
     /// Enforce mandatory SHA-256 `image_digest` pinning (`--strict-digests`).
     pub strict_digests: bool,
+    /// Optional ephemeral per-job OCI network name (set when declarative service containers are
+    /// active for this job so the sandboxed step joins the same isolated network).
+    pub network_override: Option<String>,
 }
 
 /// Pure, validated process invocation plan ready for execution by `server`.
@@ -652,7 +661,10 @@ pub(super) fn validate_sandbox_driver_name(name: &str) -> Result<(), EngineError
     Ok(())
 }
 
-fn validate_sandbox_image(backend: SandboxBackend, image: &str) -> Result<(), EngineError> {
+pub(super) fn validate_sandbox_image(
+    backend: SandboxBackend,
+    image: &str,
+) -> Result<(), EngineError> {
     if image.is_empty() || image.len() > MAX_SANDBOX_IMAGE_BYTES {
         return Err(EngineError::new(format!(
             "Sandbox `image` must be 1..={MAX_SANDBOX_IMAGE_BYTES} bytes"

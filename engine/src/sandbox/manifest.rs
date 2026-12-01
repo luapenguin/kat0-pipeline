@@ -442,6 +442,7 @@ mod tests {
             command_argv: vec!["cargo".to_owned(), "test".to_owned()],
             env: BTreeMap::from([("VAULT_TOKEN".to_owned(), "super-secret-value".to_owned())]),
             strict_digests: true,
+            network_override: None,
         };
         let req = SandboxDriverRequest::from_mount_request(SandboxDriverAction::Run, &spec, &mount)
             .unwrap();

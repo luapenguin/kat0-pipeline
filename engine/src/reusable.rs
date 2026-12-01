@@ -851,6 +851,26 @@ fn interpolate_job_inputs(
             }
             resolved
         }),
+        services: job
+            .services
+            .iter()
+            .map(|(svc_name, spec)| {
+                let mut resolved = spec.clone();
+                resolved.image = interpolate_inputs(&resolved.image, inputs);
+                if let Some(digest) = resolved.image_digest.as_mut() {
+                    *digest = interpolate_inputs(digest, inputs);
+                }
+                for val in resolved.env.values_mut() {
+                    *val = interpolate_inputs(val, inputs);
+                }
+                if let Some(cmd) = resolved.command.as_mut() {
+                    for arg in cmd.iter_mut() {
+                        *arg = interpolate_inputs(arg, inputs);
+                    }
+                }
+                (svc_name.clone(), resolved)
+            })
+            .collect(),
         artifacts,
         steps,
     }

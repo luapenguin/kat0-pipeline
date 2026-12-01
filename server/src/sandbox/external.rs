@@ -505,6 +505,7 @@ mod tests {
                 ("SECRET_TOKEN".to_owned(), "vault-secret-42".to_owned()),
             ]),
             strict_digests: true,
+            network_override: None,
         };
 
         let redactor = Arc::new(Mutex::new({

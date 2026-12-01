@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- `kat0-pipeline-protocol`:
+  - Added `MAX_SERVICES_PER_JOB` (`8`), `MAX_SERVICE_PORTS` (`16`), `MAX_SERVICE_ENV_KEYS` (`64`), and `MAX_SERVICE_STARTUP_TIMEOUT_MS` (`300,000`) to `limits.rs`.
+- `kat0-pipeline-engine`:
+  - Added declarative ephemeral service container specifications (`ServiceContainerSpec`, `ServiceReadyCheck`) under `[jobs.<id>.services.<name>]`, pure lifecycle planner `ServiceLifecyclePlan` (`network create`, `--rm --cap-drop=ALL --security-opt=no-new-privileges`, loopback-only `-p 127.0.0.1::<port>`, secret-safe `-e KEY`, and reverse-order teardown), `SandboxMountRequest.network_override` for OCI sandbox network sharing, and `CompiledWorkflow::validate_strict_digests` enforcing `image_digest` across sandboxes and services.
+- `kat0-pipeline` CLI (`server`) & CI:
+  - Added `server/src/sandbox/services.rs` managing ephemeral per-job service startup, reactive readiness probing (`tcp_port` / `exec` with timeout and `SIGINT`/`SIGTERM` cancellation), automatic `KAT0_SERVICE_<NAME>_HOST` and `KAT0_SERVICE_<NAME>_PORT_<P>` injection for both native and OCI-sandboxed jobs, and guaranteed async + `Drop` reverse-order teardown.
+  - Added real OCI service container parity tests (`real_oci_service_containers_parity_and_zero_residue`) in `server/tests/sandbox_oci_real.rs` running in the CI `sandbox-oci-real` Docker job, proving native + OCI service parity, `--strict-digests` enforcement, and zero leftover containers or networks.
+
+### Changed
+
+- Expanded `fuzz/fuzz_targets/sandbox_spec.rs` to also fuzz `ServiceContainerSpec`, `validate_service_name`, and `ServiceLifecyclePlan::build` (asserting zero secret leakage into service `argv`).
+
 ## [0.15.0] - 2026-11-30
 
 ### Added

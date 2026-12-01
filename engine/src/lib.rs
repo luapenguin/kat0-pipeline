@@ -123,12 +123,14 @@ pub use reusable::{
 };
 pub use sandbox::{
     ApptainerDriver, CONTAINER_ARTIFACTS_DIR, CONTAINER_OUTPUT_DIR, CONTAINER_OUTPUT_FILE,
-    CONTAINER_WORKSPACE_DIR, ExternalSandboxDriverConfig, KNOWN_OCI_ENGINE_CLIS,
-    MicrosandboxDriver, OciDriver, OciRuntimeName, SANDBOX_DRIVER_MANIFEST_SCHEMA_VERSION,
-    SANDBOX_DRIVER_PROTOCOL_SCHEMA_VERSION, SandboxBackend, SandboxDriver, SandboxDriverAction,
-    SandboxDriverManifest, SandboxDriverRequest, SandboxDriverResponse, SandboxInvocationPlan,
-    SandboxMountRequest, SandboxNetwork, SandboxSpec, builtin_sandbox_driver, validate_sandbox_cli,
-    validate_sandbox_digest,
+    CONTAINER_WORKSPACE_DIR, DEFAULT_SERVICE_ENGINE_CLI, ExternalSandboxDriverConfig,
+    KNOWN_OCI_ENGINE_CLIS, MicrosandboxDriver, OciDriver, OciRuntimeName, PlannedService,
+    SANDBOX_DRIVER_MANIFEST_SCHEMA_VERSION, SANDBOX_DRIVER_PROTOCOL_SCHEMA_VERSION, SandboxBackend,
+    SandboxDriver, SandboxDriverAction, SandboxDriverManifest, SandboxDriverRequest,
+    SandboxDriverResponse, SandboxInvocationPlan, SandboxMountRequest, SandboxNetwork, SandboxSpec,
+    ServiceCommandPlan, ServiceContainerSpec, ServiceLifecyclePlan, ServiceReadyCheck,
+    builtin_sandbox_driver, service_env_prefix, validate_job_services, validate_sandbox_cli,
+    validate_sandbox_digest, validate_service_name,
 };
 pub use secret::{
     MemorySecretProvider, REDACTED_MARKER, SecretAuditRecord, SecretProvider, SecretRedactor,

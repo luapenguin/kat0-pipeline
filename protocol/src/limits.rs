@@ -125,6 +125,14 @@ pub const MAX_OCI_RUNTIME_BYTES: usize = 32;
 pub const MAX_SANDBOX_CLI_BYTES: usize = 64;
 /// Maximum byte size accepted for a sandbox driver manifest or external driver RPC JSON line (64 KiB).
 pub const MAX_SANDBOX_DRIVER_MANIFEST_BYTES: usize = 64 * 1024;
+/// Maximum number of ephemeral service containers declared on a single job.
+pub const MAX_SERVICES_PER_JOB: usize = 8;
+/// Maximum number of exposed TCP ports declared on a single service container.
+pub const MAX_SERVICE_PORTS: usize = 16;
+/// Maximum number of environment variables declared on a single service container.
+pub const MAX_SERVICE_ENV_KEYS: usize = 64;
+/// Maximum readiness startup timeout in milliseconds for a service container (5 minutes).
+pub const MAX_SERVICE_STARTUP_TIMEOUT_MS: u64 = 300_000;
 /// Maximum number of dynamic `GraphExpanded` operations allowed within a single pipeline run.
 pub const MAX_DYNAMIC_EXPANSIONS_PER_RUN: usize = 16;
 /// Maximum dynamic graph expansion nesting depth (`1` means only static jobs may expand dynamic branches).

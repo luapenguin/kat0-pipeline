@@ -90,6 +90,10 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_OCI_RUNTIME_BYTES` | `32` | Maximum ASCII byte length for a validated `OciRuntimeName` (`[a-z0-9][a-z0-9._-]*`) |
 | `MAX_SANDBOX_CLI_BYTES` | `64` | Maximum ASCII byte length for a validated OCI `engine_cli` binary name |
 | `MAX_SANDBOX_DRIVER_MANIFEST_BYTES` | `64 KiB` | Maximum byte size for a `SandboxDriverManifest` or external sandbox driver JSON-line RPC message |
+| `MAX_SERVICES_PER_JOB` | `8` | Maximum ephemeral service containers declared on a single job (`[jobs.<id>.services.<name>]`) |
+| `MAX_SERVICE_PORTS` | `16` | Maximum exposed TCP ports per service container |
+| `MAX_SERVICE_ENV_KEYS` | `64` | Maximum environment variable keys per service container |
+| `MAX_SERVICE_STARTUP_TIMEOUT_MS` | `300,000` | Maximum readiness startup timeout in milliseconds for a service container (5 minutes) |
 
 ---
 
@@ -378,6 +382,9 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
   - Generic OCI engines (`backend = "oci"` + validated `engine_cli` such as `podman`, `docker`, `nerdctl`, `finch`, `lima-nerdctl`) and extensible validated `oci_runtime` (`OciRuntimeName`: `[a-z0-9][a-z0-9._-]{0,31}`, e.g. `default`, `krun`, `runsc`, `kata`, `youki`, `crun`, `runc`).
   - `image` (`<= MAX_SANDBOX_IMAGE_BYTES = 256`), `image_digest` (`sha256:<64-hex>`, mandatory under `--strict-digests`), `network` (`"none"` default | `"host"` | `"restricted"`), `read_only_workspace` (`true` default), `ephemeral` (`true` default).
   - External sandbox drivers (`backend = "external"` + `driver = "<name>"` declared under `[sandbox_drivers.<name>]`): mandatory SHA-256 verification of the driver binary (and optional `SandboxDriverManifest`, `schema_version = 1`), bounded JSON-line RPC (`SandboxDriverRequest` / `SandboxDriverResponse`, `schema_version = 1`, `<= 64 KiB`, `env_keys` only — never secret values), and forced `cleanup` RPC on non-passed outcomes.
+- **Declarative Ephemeral Service Containers (`[jobs.<id>.services.<name>]`):**
+  - Built on `OciDriver` (`image`, optional `image_digest` mandatory under `--strict-digests`, inherited or explicit `engine_cli`, `oci_runtime`, `ports`, `env` via `-e KEY`, `command`, `ready_check` via `tcp_port` or `command`, `startup_timeout_ms`).
+  - Launches an isolated ephemeral per-job network (`network create`) and hardened containers (`--rm --cap-drop=ALL --security-opt=no-new-privileges -p 127.0.0.1::<port>`), injects `KAT0_SERVICE_<NAME>_HOST` and `KAT0_SERVICE_<NAME>_PORT_<P>` into both native jobs (loopback ephemeral port) and OCI sandboxed jobs (shared job network alias), and guarantees reverse-order teardown (`rm -f`, then `network rm`) on completion, failure, timeout, or cancellation.
 - **Compact Pre-Flight Summary (`PreflightSummary`, `schema_version = 1`, `exec --json`):**
   - Single-line JSON emitted on `stdout` (`MAX_PREFLIGHT_SUMMARY_FAILURES = 64`, `MAX_DIAGNOSTICS_PER_RUN = 64`), with child step stdout redirected to `stderr` and all secrets redacted.
 - **SQLite Migration v3 (`job_runs` provenance):**

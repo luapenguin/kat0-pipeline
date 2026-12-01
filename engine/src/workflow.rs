@@ -19,7 +19,10 @@ use crate::{
     matrix::{DynamicMatrixPayload, MatrixSpec, interpolate_matrix, parse_from_output_ref},
     retry::{BackoffStrategy, RetryBudget, RetryPolicy},
     reusable::{WorkflowInputSpec, WorkflowOutputSpec},
-    sandbox::{ExternalSandboxDriverConfig, SandboxBackend, SandboxSpec},
+    sandbox::{
+        ExternalSandboxDriverConfig, SandboxBackend, SandboxSpec, ServiceContainerSpec,
+        validate_job_services,
+    },
     sha256,
 };
 
@@ -174,6 +177,10 @@ pub struct WorkflowJob {
     /// Optional per-job ephemeral sandbox profile overriding workflow-level `[sandbox]`.
     #[serde(default)]
     pub sandbox: Option<SandboxSpec>,
+    /// Declarative ephemeral service containers started before this job's steps and torn down
+    /// automatically upon completion, failure, or cancellation.
+    #[serde(default)]
+    pub services: BTreeMap<String, ServiceContainerSpec>,
     /// Declarative artifact upload/download handoffs scoped to this job.
     #[serde(default)]
     pub artifacts: JobArtifactsSpec,
@@ -292,6 +299,8 @@ pub struct CompiledJob {
     pub paths_ignore: Vec<String>,
     /// Effective validated sandbox profile for this job (`native` by default).
     pub sandbox: SandboxSpec,
+    /// Validated ephemeral service containers attached to this job.
+    pub services: BTreeMap<String, ServiceContainerSpec>,
     /// Validated artifact upload/download specifications for this job.
     pub artifacts: JobArtifactsSpec,
     /// Ordered compiled steps.
@@ -470,6 +479,29 @@ pub struct CompiledWorkflow {
 }
 
 impl CompiledWorkflow {
+    /// Validates `--strict-digests` requirements across every static job, dynamic template, and
+    /// declared ephemeral service container.
+    pub fn validate_strict_digests(&self) -> Result<(), EngineError> {
+        for job in self.jobs.values() {
+            job.sandbox.validate(true)?;
+            validate_job_services(&job.id, &job.services, &job.sandbox, true)?;
+        }
+        for tpl in self.dynamic_templates.values() {
+            let effective_sb = tpl
+                .job
+                .sandbox
+                .as_ref()
+                .or(tpl.default_sandbox.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            if !effective_sb.backend.is_native() {
+                effective_sb.validate(true)?;
+            }
+            validate_job_services(&tpl.template_id, &tpl.job.services, &effective_sb, true)?;
+        }
+        Ok(())
+    }
+
     /// Audits all native (non-sandboxed) jobs and dynamic templates for OS-specific shell syntax
     /// that can diverge between desktop and CI runners.
     ///
@@ -1018,6 +1050,24 @@ fn compile_concrete_job(
     }
     resolved_sandbox.validate(false)?;
     validate_external_sandbox_driver_ref(job_id, &resolved_sandbox, sandbox_drivers)?;
+    let mut resolved_services = BTreeMap::new();
+    for (svc_name, svc_spec) in &job.services {
+        let mut interpolated = svc_spec.clone();
+        interpolated.image = interpolate_matrix(&interpolated.image, matrix_vals);
+        if let Some(digest) = interpolated.image_digest.as_mut() {
+            *digest = interpolate_matrix(digest, matrix_vals);
+        }
+        for val in interpolated.env.values_mut() {
+            *val = interpolate_matrix(val, matrix_vals);
+        }
+        if let Some(cmd) = interpolated.command.as_mut() {
+            for arg in cmd.iter_mut() {
+                *arg = interpolate_matrix(arg, matrix_vals);
+            }
+        }
+        resolved_services.insert(svc_name.clone(), interpolated);
+    }
+    validate_job_services(job_id, &resolved_services, &resolved_sandbox, false)?;
     for dl in &artifacts.download {
         if !needs_set.contains(dl.from_job.as_str()) {
             return Err(EngineError::new(format!(
@@ -1116,6 +1166,7 @@ fn compile_concrete_job(
         paths: resolved_paths,
         paths_ignore: resolved_paths_ignore,
         sandbox: resolved_sandbox,
+        services: resolved_services,
         artifacts,
         steps: compiled_steps,
     };

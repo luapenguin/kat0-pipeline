@@ -10,7 +10,7 @@ use crate::EngineError;
 use super::{
     CONTAINER_ARTIFACTS_DIR, CONTAINER_OUTPUT_DIR, CONTAINER_OUTPUT_FILE, CONTAINER_WORKSPACE_DIR,
     SandboxBackend, SandboxDriver, SandboxInvocationPlan, SandboxMountRequest, SandboxNetwork,
-    SandboxSpec, validate_mount_context,
+    SandboxSpec, validate_container_name, validate_mount_context,
 };
 
 /// Pure OCI-compatible container engine driver supporting `podman`, `docker`, `nerdctl`, `finch`,
@@ -54,12 +54,17 @@ impl SandboxDriver for OciDriver {
             args.push(format!("--runtime={rt}"));
         }
 
-        match spec.network {
-            SandboxNetwork::None | SandboxNetwork::Restricted => {
-                args.push("--network=none".to_owned());
-            }
-            SandboxNetwork::Host => {
-                args.push("--network=host".to_owned());
+        if let Some(net_name) = request.network_override.as_deref() {
+            validate_container_name(net_name)?;
+            args.push(format!("--network={net_name}"));
+        } else {
+            match spec.network {
+                SandboxNetwork::None | SandboxNetwork::Restricted => {
+                    args.push("--network=none".to_owned());
+                }
+                SandboxNetwork::Host => {
+                    args.push("--network=host".to_owned());
+                }
             }
         }
 
@@ -353,7 +358,7 @@ impl SandboxDriver for ApptainerDriver {
     }
 }
 
-fn pinned_oci_image_ref(image: &str, pinned_hex: Option<&str>) -> String {
+pub(super) fn pinned_oci_image_ref(image: &str, pinned_hex: Option<&str>) -> String {
     if image.contains('@') {
         return image.to_owned();
     }
@@ -382,6 +387,7 @@ mod tests {
             command_argv: vec!["cargo".to_owned(), "test".to_owned()],
             env: BTreeMap::from([("API_TOKEN".to_owned(), "super-secret-value".to_owned())]),
             strict_digests: false,
+            network_override: None,
         }
     }
 

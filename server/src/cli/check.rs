@@ -119,14 +119,7 @@ pub(super) async fn execute(command: CheckCommand) -> RunResult {
     .await?;
 
     if command.strict_digests {
-        for job in workflow.jobs.values() {
-            job.sandbox.validate(true)?;
-        }
-        for tpl in workflow.dynamic_templates.values() {
-            if let Some(sb) = tpl.job.sandbox.as_ref().or(tpl.default_sandbox.as_ref()) {
-                sb.validate(true)?;
-            }
-        }
+        workflow.validate_strict_digests()?;
     }
 
     let issues = workflow.check_portability();
