@@ -1,0 +1,9 @@
+# Enforce LF line endings across platforms for reproducible builds, rustfmt, and fixtures.
+* text=auto eol=lf
+
+# Embedded panel assets are SHA-256 verified against server/assets/manifest.json; never rewrite bytes.
+server/assets/* -text -eol
+*.wasm binary -eol
+*.png binary -eol
+*.webp binary -eol
+*.jpg binary -eol
