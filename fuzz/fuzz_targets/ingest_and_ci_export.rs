@@ -3,8 +3,9 @@
 #![no_main]
 
 use kat0_pipeline_engine::{
-    CiExportOptions, CiProvider, IngestFormat, IngestOptions, WorkflowDoc,
+    CiExportOptions, CiProvider, CiTargetOs, IngestFormat, IngestOptions, WorkflowDoc,
     compute_impact_selection, export_ci_yaml, glob_matches, ingest_report,
+    workflow_has_pinned_digests,
 };
 use kat0_pipeline_protocol::v3::RunState;
 use libfuzzer_sys::fuzz_target;
@@ -30,17 +31,30 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(text) = std::str::from_utf8(data) {
+        let _ = CiTargetOs::parse(text);
         if let Some((pat, candidate)) = text.split_once('\n') {
             let _ = glob_matches(pat, candidate);
         }
         if let Ok(doc) = WorkflowDoc::parse_toml(text) {
-            let export_opts = CiExportOptions::new("kat0-pipeline.toml", "0.9.0");
+            let _ = workflow_has_pinned_digests(&doc);
+            let export_opts = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
             if let Ok(gh_a) = export_ci_yaml(&doc, CiProvider::Github, &export_opts)
                 && let Ok(gh_b) = export_ci_yaml(&doc, CiProvider::Github, &export_opts)
             {
                 assert_eq!(gh_a, gh_b);
             }
             let _ = export_ci_yaml(&doc, CiProvider::Gitlab, &export_opts);
+
+            let mut multi_opts = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+            multi_opts.target_os = vec![CiTargetOs::Linux, CiTargetOs::Macos, CiTargetOs::Windows];
+            multi_opts.check_portable = true;
+            multi_opts.strict_digests = true;
+            if let Ok(gh_a) = export_ci_yaml(&doc, CiProvider::Github, &multi_opts)
+                && let Ok(gh_b) = export_ci_yaml(&doc, CiProvider::Github, &multi_opts)
+            {
+                assert_eq!(gh_a, gh_b);
+            }
+            let _ = export_ci_yaml(&doc, CiProvider::Gitlab, &multi_opts);
 
             if let Ok(compiled) = doc.compile() {
                 let changed: Vec<String> = text

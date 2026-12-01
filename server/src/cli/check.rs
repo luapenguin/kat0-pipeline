@@ -18,7 +18,7 @@ adapters, dynamic templates) and audits native steps for cross-platform shell po
 
 OPTIONS:
     --lockfile <FILE>     SHA-256 lockfile pinning reusable workflows (defaults to .kat0/workflows.lock if present)
-    --strict-digests      Require explicit SHA-256 `image_digest` on all non-native sandbox profiles
+    --strict-digests      Require explicit SHA-256 `image_digest` on all sandbox profiles and service containers
     --strict-portable     Fail if any native (non-sandboxed) step uses OS-specific shell syntax
     --json                Emit compact machine-readable JSON validation report to stdout
     -h, --help            Print help information";

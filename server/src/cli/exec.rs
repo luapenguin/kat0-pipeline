@@ -38,7 +38,7 @@ OPTIONS:
     --shard-timings <SNAPSHOT>  Prior v2 snapshot JSON supplying durations for --shard-strategy duration
     --rerun-failed <SNAPSHOT>   Rerun only failed/cancelled jobs from a prior v2 snapshot (or `latest` with --history-db)
     --changed-since <GIT_REF>   Run only jobs impacted by files changed since <GIT_REF> (preserving transitive needs)
-    --strict-digests            Require explicit SHA-256 `image_digest` on all non-native sandbox profiles
+    --strict-digests            Require explicit SHA-256 `image_digest` on all sandbox profiles and service containers
     --json                      Emit compact pre-flight JSON summary to stdout (ideal for CI scripts and AI agents)
     --artifact-store <DIR>      Directory for the local content-addressed artifact store (CAS)
     --lockfile <FILE>           SHA-256 lockfile pinning reusable workflows (defaults to .kat0/workflows.lock if present)

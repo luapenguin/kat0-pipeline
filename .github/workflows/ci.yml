@@ -332,3 +332,74 @@ jobs:
           KAT0_REAL_OCI_TEST: docker
           KAT0_REAL_OCI_IMAGE: docker.io/library/alpine:3.21
         run: cargo test --locked -p kat0-pipeline --test sandbox_oci_real -- --nocapture
+
+  dogfood:
+    name: Dogfood kat0-pipeline.toml (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dogfood-${{ matrix.os }}
+
+      - name: Build kat0-pipeline binary
+        run: cargo build --locked -p kat0-pipeline --bin kat0-pipeline
+
+      - name: Verify kat0-pipeline.toml portability (Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/debug/kat0-pipeline check --strict-portable kat0-pipeline.toml
+
+      - name: Verify kat0-pipeline.toml portability (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\target\debug\kat0-pipeline.exe check --strict-portable kat0-pipeline.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Execute kat0-pipeline.toml and verify artifacts (Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/kat0-dogfood-report"
+          rm -rf "${out_dir}"
+          summary="$(./target/debug/kat0-pipeline exec --json --output-dir "${out_dir}" --junit "${out_dir}/junit.xml" kat0-pipeline.toml)"
+          echo "${summary}"
+          grep -q '"status":"passed"' <<< "${summary}"
+          test -s "${out_dir}/index.html"
+          test -s "${out_dir}/snapshot.json"
+          test -s "${out_dir}/junit.xml"
+
+      - name: Execute kat0-pipeline.toml and verify artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $env:RUNNER_TEMP "kat0-dogfood-report"
+          if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+          $summary = .\target\debug\kat0-pipeline.exe exec --json --output-dir $outDir --junit (Join-Path $outDir "junit.xml") kat0-pipeline.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output $summary
+          $parsed = $summary | ConvertFrom-Json
+          if ($parsed.status -ne "passed") { throw "Dogfood workflow did not pass: $($parsed.status)" }
+          foreach ($file in @("index.html", "snapshot.json", "junit.xml")) {
+            $p = Join-Path $outDir $file
+            if (-not (Test-Path $p) -or (Get-Item $p).Length -eq 0) {
+              throw "Missing or empty dogfood artifact: $p"
+            }
+          }
