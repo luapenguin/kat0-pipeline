@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.15.0] - 2026-11-30
 
 ### Added
 
@@ -23,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Replaced the closed `OciRuntime` enum with the validated `OciRuntimeName` newtype (`[a-z0-9][a-z0-9._-]{0,31}`, no leading `-`) so OCI runtimes including `krun`, `runsc`, `kata`, `youki`, `crun`, and `runc` work without recompiling.
 - Modularized `engine/src/sandbox.rs` into `engine/src/sandbox/{mod,drivers,manifest}.rs` and expanded `fuzz/fuzz_targets/sandbox_spec.rs` to cover `OciRuntimeName`, `validate_sandbox_cli`, `SandboxDriverManifest`, and external driver RPC envelopes.
+
+### Fixed
+
+- Corrected permissions for non-native sandbox jobs so container users can write job outputs and artifacts and read downloaded artifacts, while host staging remains private.
 
 ## [0.14.0] - 2026-11-30
 
