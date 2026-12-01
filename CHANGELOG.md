@@ -6,12 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.14.0] - 2026-11-30
 
 ### Added
 
 - `kat0-pipeline-protocol`:
   - Added `MAX_STEP_STDERR_EXCERPT_BYTES` (`4 KiB`), `MAX_SOURCE_FILE_BYTES` (`256`), and `MAX_GIT_SHA_BYTES` (`64`) to `limits.rs`.
-  - Extended `DiagnosticHint` with backward-compatible optional fields `last_passed_git_sha`, `source_file`, and `source_line`, with strict ASCII hex SHA and safe relative POSIX path validation.
+  - Extended `DiagnosticHint` with optional fields `last_passed_git_sha`, `source_file`, and `source_line`, with strict ASCII hex SHA and safe relative POSIX path validation.
 - `kat0-pipeline-engine`:
   - Added linear-time `extract_source_location` parsing for `rustc`/`cargo test`, `pytest`, `vitest`/`jest`, and JUnit XML failures, plus `NewRegression` Git SHA correlation (`last_passed_git_sha` vs `current_git_sha`).
   - Added `IngestedRun` and `ingest_report_with_diagnostics` extracting bounded failure excerpts and source locations from Nextest, JUnit XML, Pytest, and Vitest/Jest reports.
