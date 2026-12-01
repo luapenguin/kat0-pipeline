@@ -212,11 +212,11 @@ kat0-pipeline run --ui browser -- cargo run --locked -p kat0-pipeline-playwright
 
 ## Rebuilding and verifying embedded panel assets (`xtask`)
 
-Whenever [`client/`](client/) or [`client/report.css`](client/report.css) changes, rebuild and verify the embedded assets using `cargo-leptos 0.3.12`:
+Whenever [`client/`](client/) or [`client/report.css`](client/report.css) changes, rebuild and verify the embedded assets using the same versions as CI: Rust `1.100.1` and `cargo-leptos 0.3.13`.
 
 ```sh
-cargo run --locked -p xtask -- build-panel
-cargo run --locked -p xtask -- verify-panel
+cargo +1.100.1 run --locked -p xtask -- build-panel
+cargo +1.100.1 run --locked -p xtask -- verify-panel
 ```
 
 ## Verification
