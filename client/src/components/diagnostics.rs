@@ -24,12 +24,37 @@ pub(crate) fn render_diagnostics(diagnostics: Vec<DiagnosticHint>) -> impl IntoV
                         let origin_label = hint.origin.label();
                         let has_fixes = !hint.suggested_fixes.is_empty();
                         let code_attr = hint.code.clone();
+                        let location = hint.source_file.map(|file| match hint.source_line {
+                            Some(line) => format!("{file}:{line}"),
+                            None => file,
+                        });
+                        let commit = hint.last_passed_git_sha.map(|full| {
+                            let short: String = full.chars().take(8).collect();
+                            (short, full)
+                        });
+                        let has_meta = location.is_some() || commit.is_some();
                         view! {
                             <li class="diagnostic-card" data-diagnostic-code=code_attr data-diagnostic-origin=slug>
                                 <div class="diagnostic-header">
                                     <span class=badge_class>{origin_label}</span>
                                     <code class="diagnostic-code">{hint.code}</code>
                                 </div>
+                                {has_meta.then(|| view! {
+                                    <div class="diagnostic-meta">
+                                        {location.map(|loc| view! {
+                                            <span class="diagnostic-chip diagnostic-location">
+                                                <span class="diagnostic-chip-label">"Location"</span>
+                                                <code>{loc}</code>
+                                            </span>
+                                        })}
+                                        {commit.map(|(short, full)| view! {
+                                            <span class="diagnostic-chip diagnostic-commit" title=full>
+                                                <span class="diagnostic-chip-label">"Last green"</span>
+                                                <code>{short}</code>
+                                            </span>
+                                        })}
+                                    </div>
+                                })}
                                 <p class="diagnostic-summary">{hint.summary}</p>
                                 <p class="diagnostic-cause">
                                     <strong>"Probable cause: "</strong>

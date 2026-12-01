@@ -6,8 +6,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use kat0_pipeline_engine::{IngestFormat, IngestOptions, ingest_report, ingest_report_ndjson};
-use kat0_pipeline_protocol::{limits::MAX_INGEST_BYTES, v3::RunState};
+use kat0_pipeline_engine::{
+    DiagnosticContext, IngestFormat, IngestOptions, diagnose_failures, ingest_report_ndjson,
+    ingest_report_with_diagnostics,
+};
+use kat0_pipeline_protocol::{limits::MAX_INGEST_BYTES, model::Status, v3::RunState};
 
 use crate::{
     RunResult,
@@ -242,14 +245,25 @@ pub(super) async fn execute(command: IngestCommand) -> RunResult {
             if let Some(junit_file) = &junit_path {
                 junit::validate_target(junit_file).await?;
             }
-            let events = ingest_report(command.format, &bytes, &command.options)?;
-            let mut iter = events.into_iter();
+            let ingested =
+                ingest_report_with_diagnostics(command.format, &bytes, &command.options)?;
+            let mut iter = ingested.events.into_iter();
             let first = iter
                 .next()
                 .ok_or("Ingest produced an empty NDJSON v3 event stream")?;
             let mut state = RunState::start(first)?;
             for event in iter {
                 state.apply(event)?;
+            }
+            if state.snapshot().status != Status::Passed {
+                let diag_ctx = DiagnosticContext {
+                    case_meta: ingested.case_meta,
+                    ..DiagnosticContext::default()
+                };
+                let hints = diagnose_failures(state.snapshot(), state.failures(), &diag_ctx);
+                if !hints.is_empty() {
+                    let _ = state.attach_diagnostics(hints);
+                }
             }
 
             let html_target = prepare_output(&output).await?;
@@ -404,5 +418,42 @@ mod tests {
         .await
         .unwrap();
         assert!(report_dir.join("snapshot.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn ingests_failed_junit_xml_with_diagnostics_and_source_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let junit_in = dir.path().join("failed.xml");
+        std::fs::write(
+            &junit_in,
+            r#"<testsuite name="api">
+                 <testcase classname="api" name="checks_auth" file="src/auth.rs" line="88" time="0.12">
+                   <failure message="assertion failed: expected 200">panicked at src/auth.rs:88:9: expected 200</failure>
+                 </testcase>
+               </testsuite>"#,
+        )
+        .unwrap();
+
+        let report_dir = dir.path().join("report-failed");
+        execute(IngestCommand {
+            format: IngestFormat::JunitXml,
+            input_path: junit_in,
+            options: IngestOptions::default(),
+            destination: IngestDestination::Report {
+                output: OutputTarget::FlatDir(report_dir.clone()),
+                write_html: false,
+                junit_path: None,
+            },
+        })
+        .await
+        .unwrap();
+
+        let snapshot_raw = std::fs::read(report_dir.join("snapshot.json")).unwrap();
+        let snapshot = kat0_pipeline_protocol::v2::decode(&snapshot_raw).unwrap();
+        assert_eq!(snapshot.status, Status::Failed);
+        assert_eq!(snapshot.diagnostics().len(), 1);
+        let hint = &snapshot.diagnostics()[0];
+        assert_eq!(hint.source_file.as_deref(), Some("src/auth.rs"));
+        assert_eq!(hint.source_line, Some(88));
     }
 }

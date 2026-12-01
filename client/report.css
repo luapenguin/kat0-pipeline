@@ -294,6 +294,35 @@ button { color: inherit; font: inherit; cursor: pointer; }
   font-family: ui-monospace, monospace;
   font-size: .78rem;
 }
+.diagnostic-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem .5rem;
+}
+.diagnostic-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  padding: .12rem .45rem;
+  border: 1px solid var(--line);
+  border-radius: .3rem;
+  background: var(--surface);
+  font-size: .78rem;
+  color: var(--text);
+}
+.diagnostic-chip-label {
+  color: var(--muted);
+  font-size: .72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .02em;
+}
+.diagnostic-chip code {
+  font-family: ui-monospace, monospace;
+  font-size: .78rem;
+  overflow-wrap: anywhere;
+}
 .diagnostic-summary { margin: 0; font-weight: 600; color: var(--text); }
 .diagnostic-cause { margin: 0; color: var(--muted); }
 .diagnostic-cause strong { color: var(--text); }

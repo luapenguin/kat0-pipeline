@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Step execution (shell, argv, built-in `output set`, adapters, and sandboxes), bounded
+//! redacted `stderr` tee capture, graceful process-group termination, and `KAT0_PIPELINE_OUTPUT`
+//! parsing.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs as std_fs,
+    path::Path,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use kat0_pipeline_engine::{
+    CompiledStep, SandboxInvocationPlan, SandboxMountRequest, SandboxSpec, SecretRedactor,
+    StepCommand,
+};
+use kat0_pipeline_protocol::{
+    limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_STEP_STDERR_EXCERPT_BYTES},
+    model::FailureKind as ProtocolFailureKind,
+};
+use tokio::{
+    fs,
+    io::{AsyncBufReadExt as _, BufReader},
+    process::Command,
+    sync::watch,
+    time::timeout,
+};
+
+use crate::{
+    adapters::{AdapterRunContext, run_adapter_step},
+    sandbox::{SandboxExecContext, ephemeral_container_name},
+    signal,
+};
+
+use super::{
+    JOB_OUTPUT_ENV, JobRuntimeContext,
+    diagnostics::{record_step_error_note, scrub_with_redactor, truncate_tail_utf8},
+};
+
+pub(crate) enum StepRunOutcome {
+    Passed,
+    Failed(ProtocolFailureKind),
+    Cancelled,
+}
+
+/// Bounded tail buffer holding the most recent secret-redacted `stderr` lines up to
+/// [`MAX_STEP_STDERR_EXCERPT_BYTES`] bytes.
+#[derive(Default)]
+struct BoundedStderrBuffer {
+    lines: VecDeque<String>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl BoundedStderrBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn push_line(&mut self, line: String) {
+        if self.max_bytes == 0 || line.is_empty() {
+            return;
+        }
+        let clipped = if line.len() > self.max_bytes {
+            truncate_tail_utf8(&line, self.max_bytes)
+        } else {
+            line
+        };
+        while self.total_bytes.saturating_add(clipped.len()) > self.max_bytes {
+            let Some(oldest) = self.lines.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(oldest.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(clipped.len());
+        self.lines.push_back(clipped);
+    }
+
+    fn into_string(self) -> String {
+        let mut out = String::with_capacity(self.total_bytes);
+        for line in self.lines {
+            out.push_str(&line);
+        }
+        out
+    }
+}
+
+pub(crate) fn build_shell_command(script: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        let mut std_cmd = std::process::Command::new("cmd");
+        std_cmd.arg("/C").raw_arg(script);
+        Command::from(std_cmd)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.args(["-e", "-c", script]);
+        c
+    }
+}
+
+pub(super) async fn run_single_step(
+    job_id: &str,
+    step: &CompiledStep,
+    cwd: &Path,
+    output_path: &Path,
+    job_secret_env: &BTreeMap<String, String>,
+    runtime: &JobRuntimeContext,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> StepRunOutcome {
+    let mut merged_env = job_secret_env.clone();
+    merged_env.extend(step.env.clone());
+
+    let mut cmd = match &step.command {
+        StepCommand::Shell(script) => build_shell_command(script),
+        StepCommand::Argv { program, args } => {
+            if program == "kat0-pipeline"
+                && args.len() == 4
+                && args[0] == "output"
+                && args[1] == "set"
+            {
+                return match crate::cli::output::write_output_entry(output_path, &args[2], &args[3])
+                {
+                    Ok(()) => StepRunOutcome::Passed,
+                    Err(err) => {
+                        let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
+                        eprintln!(
+                            "[kat0-pipeline] Failed to write job output for {job_id:?}: {msg}"
+                        );
+                        record_step_error_note(
+                            &runtime.step_error_notes,
+                            &runtime.redactor,
+                            job_id,
+                            Some(&step.id),
+                            &msg,
+                        );
+                        StepRunOutcome::Failed(ProtocolFailureKind::Execution)
+                    }
+                };
+            }
+            let mut command = Command::new(program);
+            command.args(args);
+            command
+        }
+        StepCommand::Adapter { name, inputs } => {
+            let adapter_ctx = AdapterRunContext {
+                job_id,
+                step_id: &step.id,
+                cwd,
+                workspace_root: &runtime.workspace_root,
+                output_path,
+                env: &merged_env,
+                timeout_ms: step.timeout_ms,
+                shutdown_grace: runtime.shutdown_grace,
+                external_adapters: &runtime.external_adapters,
+            };
+            return run_adapter_step(name, inputs, &adapter_ctx, cancel_rx).await;
+        }
+    };
+
+    let scrub_stdio = !job_secret_env.is_empty();
+    let pipe_stdout = scrub_stdio || runtime.json_output;
+    // Always pipe stderr through the bounded redacted tee so live stderr remains visible to the
+    // user while failed steps retain up to MAX_STEP_STDERR_EXCERPT_BYTES for diagnostics.
+    cmd.current_dir(cwd)
+        .env(JOB_OUTPUT_ENV, output_path)
+        .envs(&merged_env)
+        .stdin(Stdio::null())
+        .stdout(if pipe_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    signal::configure_child_command(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                job_id,
+                Some(&step.id),
+                &format!("failed to spawn step command: {err}"),
+            );
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+
+    let route_stdout_to_stderr = runtime.json_output;
+    let stdout_pump = child.stdout.take().map(|out| {
+        let redactor = Arc::clone(&runtime.redactor);
+        tokio::spawn(async move {
+            pump_redacted_stream(out, redactor, route_stdout_to_stderr).await;
+        })
+    });
+    let stderr_pump = child.stderr.take().map(|err| {
+        let redactor = Arc::clone(&runtime.redactor);
+        tokio::spawn(async move { pump_redacted_stream_with_capture(err, redactor).await })
+    });
+
+    let wait_step = async {
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    terminate_child(&mut child, runtime.shutdown_grace).await;
+                    return StepRunOutcome::Cancelled;
+                }
+                match child.wait().await {
+                    Ok(status) if status.success() => StepRunOutcome::Passed,
+                    _ => StepRunOutcome::Failed(ProtocolFailureKind::Execution),
+                }
+            }
+            waited = child.wait() => {
+                match waited {
+                    Ok(status) if status.success() => StepRunOutcome::Passed,
+                    _ => StepRunOutcome::Failed(ProtocolFailureKind::Execution),
+                }
+            }
+        }
+    };
+
+    let outcome = match step.timeout_ms {
+        Some(limit_ms) => match timeout(Duration::from_millis(limit_ms), wait_step).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                terminate_child(&mut child, Duration::from_secs(2)).await;
+                StepRunOutcome::Failed(ProtocolFailureKind::Timeout)
+            }
+        },
+        None => wait_step.await,
+    };
+    if let Some(handle) = stdout_pump {
+        let _ = handle.await;
+    }
+    let captured_stderr = match stderr_pump {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    if !matches!(outcome, StepRunOutcome::Passed) && !captured_stderr.trim().is_empty() {
+        record_step_error_note(
+            &runtime.step_error_notes,
+            &runtime.redactor,
+            job_id,
+            Some(&step.id),
+            &captured_stderr,
+        );
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_sandboxed_step(
+    job_id: &str,
+    sandbox: &SandboxSpec,
+    working_subdir: Option<&str>,
+    step: &CompiledStep,
+    attempt: u16,
+    output_host_dir: &Path,
+    artifacts_host_dir: &Path,
+    job_secret_env: &BTreeMap<String, String>,
+    runtime: &JobRuntimeContext,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> StepRunOutcome {
+    let command_argv = match &step.command {
+        StepCommand::Shell(script) => {
+            vec![
+                "sh".to_owned(),
+                "-e".to_owned(),
+                "-c".to_owned(),
+                script.clone(),
+            ]
+        }
+        StepCommand::Argv { program, args } => {
+            let mut argv = Vec::with_capacity(1 + args.len());
+            argv.push(program.clone());
+            argv.extend(args.iter().cloned());
+            argv
+        }
+        StepCommand::Adapter { name, .. } => {
+            let msg = format!(
+                "Step adapter {name:?} in job {job_id:?} cannot run inside sandbox backend {:?}",
+                sandbox.backend.as_str()
+            );
+            eprintln!("[kat0-pipeline] {msg}");
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                job_id,
+                Some(&step.id),
+                &msg,
+            );
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+
+    let canonical_ws = std_fs::canonicalize(&runtime.workspace_root)
+        .unwrap_or_else(|_| runtime.workspace_root.clone());
+    let (Some(ws_str), Some(out_str), Some(art_str)) = (
+        canonical_ws.to_str(),
+        output_host_dir.to_str(),
+        artifacts_host_dir.to_str(),
+    ) else {
+        let msg = "Sandbox mount path is not valid UTF-8";
+        eprintln!("[kat0-pipeline] {msg}");
+        record_step_error_note(
+            &runtime.step_error_notes,
+            &runtime.redactor,
+            job_id,
+            Some(&step.id),
+            msg,
+        );
+        return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+    };
+
+    let mut merged_env = job_secret_env.clone();
+    merged_env.extend(step.env.clone());
+
+    let mount_req = SandboxMountRequest {
+        container_name: ephemeral_container_name(&runtime.run_id, job_id, &step.id, attempt),
+        workspace_host_path: ws_str.to_owned(),
+        output_host_dir: out_str.to_owned(),
+        artifacts_host_dir: art_str.to_owned(),
+        working_subdir: working_subdir.map(str::to_owned),
+        command_argv,
+        env: merged_env,
+        strict_digests: runtime.strict_digests,
+    };
+
+    let plan = match SandboxInvocationPlan::build(sandbox, &mount_req) {
+        Ok(plan) => plan,
+        Err(err) => {
+            let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
+            eprintln!("[kat0-pipeline] Invalid sandbox invocation plan for job {job_id:?}: {msg}");
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                job_id,
+                Some(&step.id),
+                &format!("sandbox invocation plan error: {msg}"),
+            );
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+    };
+
+    let stderr_capture: Mutex<Option<String>> = Mutex::new(None);
+    let ctx = SandboxExecContext {
+        workspace_root: &canonical_ws,
+        timeout_ms: step.timeout_ms,
+        shutdown_grace: runtime.shutdown_grace,
+        scrub_stdio: !job_secret_env.is_empty(),
+        route_stdout_to_stderr: runtime.json_output,
+        redactor: &runtime.redactor,
+        stderr_capture: Some(&stderr_capture),
+    };
+    let outcome = runtime
+        .sandbox_runner
+        .run_step(&plan, &ctx, cancel_rx)
+        .await;
+    if !matches!(outcome, StepRunOutcome::Passed)
+        && let Ok(mut guard) = stderr_capture.lock()
+        && let Some(excerpt) = guard.take()
+        && !excerpt.trim().is_empty()
+    {
+        record_step_error_note(
+            &runtime.step_error_notes,
+            &runtime.redactor,
+            job_id,
+            Some(&step.id),
+            &excerpt,
+        );
+    }
+    outcome
+}
+
+pub(crate) async fn pump_redacted_stream<R: tokio::io::AsyncRead + Unpin>(
+    stream: R,
+    redactor: Arc<Mutex<SecretRedactor>>,
+    to_stderr: bool,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut raw = Vec::new();
+    while let Ok(read) = reader.read_until(b'\n', &mut raw).await {
+        if read == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let scrubbed = scrub_with_redactor(&redactor, &text);
+        if to_stderr {
+            eprint!("{scrubbed}");
+        } else {
+            print!("{scrubbed}");
+        }
+        raw.clear();
+    }
+}
+
+/// Tees a child `stderr` stream to host `stderr` with secret redaction while retaining a bounded
+/// tail of at most [`MAX_STEP_STDERR_EXCERPT_BYTES`] bytes for failure diagnostics.
+pub(crate) async fn pump_redacted_stream_with_capture<R: tokio::io::AsyncRead + Unpin>(
+    stream: R,
+    redactor: Arc<Mutex<SecretRedactor>>,
+) -> String {
+    let mut reader = BufReader::new(stream);
+    let mut raw = Vec::new();
+    let mut buffer = BoundedStderrBuffer::new(MAX_STEP_STDERR_EXCERPT_BYTES);
+    while let Ok(read) = reader.read_until(b'\n', &mut raw).await {
+        if read == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let scrubbed = scrub_with_redactor(&redactor, &text);
+        eprint!("{scrubbed}");
+        buffer.push_line(scrubbed);
+        raw.clear();
+    }
+    buffer.into_string()
+}
+
+pub(crate) async fn terminate_child(child: &mut tokio::process::Child, grace: Duration) {
+    if !grace.is_zero()
+        && signal::send_graceful_terminate(child)
+        && timeout(grace, child.wait()).await.is_ok()
+    {
+        return;
+    }
+    signal::force_kill_tree(child).await;
+    let _ = child.wait().await;
+}
+
+pub(super) async fn read_job_outputs(
+    path: &Path,
+) -> Result<BTreeMap<String, String>, std::io::Error> {
+    let max_bytes = MAX_JOB_OUTPUTS.saturating_mul(MAX_OUTPUT_VALUE_BYTES + 128);
+    let raw = fs::read_to_string(path).await?;
+    if raw.len() > max_bytes {
+        return Ok(BTreeMap::new());
+    }
+    let mut outputs = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if outputs.len() >= MAX_JOB_OUTPUTS {
+            break;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            if !key.is_empty()
+                && key.len() <= 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && value.len() <= MAX_OUTPUT_VALUE_BYTES
+            {
+                outputs.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
+    Ok(outputs)
+}

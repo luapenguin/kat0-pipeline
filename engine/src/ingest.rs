@@ -14,14 +14,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use kat0_pipeline_protocol::{
     limits::{
         MAX_CASES_PER_JOB, MAX_DESCRIPTION_BYTES, MAX_ID_BYTES, MAX_INGEST_BYTES, MAX_JOBS,
-        MAX_STEPS_PER_CONTAINER, MAX_TITLE_BYTES, MAX_TOTAL_CASES, MAX_TOTAL_STEPS,
+        MAX_STEP_STDERR_EXCERPT_BYTES, MAX_STEPS_PER_CONTAINER, MAX_TITLE_BYTES, MAX_TOTAL_CASES,
+        MAX_TOTAL_STEPS,
     },
     model::{Case, Column, Definition, FailureKind, Job, SkipReason, Step},
     v3::{Event, RunOutcome, SCHEMA_VERSION, TerminalStatus, encode_line},
 };
 use serde_json::Value;
 
-use crate::EngineError;
+use crate::{
+    EngineError, StepFailureMetadata,
+    diagnostics::{extract_source_location, normalize_safe_source_file},
+};
 
 /// Supported external test runner report formats convertible into NDJSON v3 events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +108,8 @@ struct ParsedCase {
     failure_kind: Option<FailureKind>,
     skip_reason: Option<SkipReason>,
     steps: Vec<ParsedStep>,
+    error_excerpt: Option<String>,
+    source_location: Option<(String, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +117,16 @@ struct ParsedSuite {
     raw_id: String,
     title: String,
     cases: Vec<ParsedCase>,
+}
+
+/// Complete result of ingesting an external test runner report, including both NDJSON v3 events
+/// and per-case failure excerpts / source locations for [`crate::diagnose_failures`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IngestedRun {
+    /// Validated NDJSON v3 event stream starting with `run_started` and ending with `run_finished`.
+    pub events: Vec<Event>,
+    /// Per-case failure metadata keyed by normalized `(job_id, case_id)`.
+    pub case_meta: BTreeMap<(String, String), StepFailureMetadata>,
 }
 
 /// Parses an external test runner report (bounded by [`MAX_INGEST_BYTES`]) and emits a validated,
@@ -121,6 +137,17 @@ pub fn ingest_report(
     input: &[u8],
     options: &IngestOptions,
 ) -> Result<Vec<Event>, EngineError> {
+    ingest_report_with_diagnostics(format, input, options).map(|run| run.events)
+}
+
+/// Parses an external test runner report (bounded by [`MAX_INGEST_BYTES`]) and returns both the
+/// validated NDJSON v3 event stream and extracted per-case failure metadata (`error_excerpt` and
+/// `source_file:source_line`) for [`crate::diagnose_failures`].
+pub fn ingest_report_with_diagnostics(
+    format: IngestFormat,
+    input: &[u8],
+    options: &IngestOptions,
+) -> Result<IngestedRun, EngineError> {
     if input.is_empty() {
         return Err(EngineError::new("Ingest report input cannot be empty"));
     }
@@ -219,6 +246,17 @@ fn parse_nextest_json(
             (options.default_job_title.clone(), full_name.to_owned())
         };
 
+        let error_excerpt = (status == TerminalStatus::Failed)
+            .then(|| {
+                value
+                    .get("stdout")
+                    .and_then(Value::as_str)
+                    .or_else(|| value.get("stderr").and_then(Value::as_str))
+                    .map(bound_excerpt)
+            })
+            .flatten();
+        let source_location = error_excerpt.as_deref().and_then(extract_source_location);
+
         suites.entry(suite_name).or_default().push(ParsedCase {
             raw_id: full_name.to_owned(),
             title: case_name,
@@ -227,6 +265,8 @@ fn parse_nextest_json(
             failure_kind,
             skip_reason,
             steps: Vec::new(),
+            error_excerpt,
+            source_location,
         });
     }
 
@@ -316,6 +356,25 @@ fn parse_pytest_json(text: &str, options: &IngestOptions) -> Result<Vec<ParsedSu
             None => (options.default_job_title.clone(), nodeid.to_owned()),
         };
 
+        let error_excerpt = (status == TerminalStatus::Failed)
+            .then(|| extract_pytest_longrepr(entry).map(|raw| bound_excerpt(&raw)))
+            .flatten();
+        let explicit_loc = entry
+            .get("lineno")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&line| line >= 1)
+            .and_then(|line| {
+                nodeid
+                    .split_once("::")
+                    .and_then(|(file, _)| normalize_safe_source_file(file))
+                    .map(|safe| (safe, line))
+            });
+        let source_location = error_excerpt
+            .as_deref()
+            .and_then(extract_source_location)
+            .or(explicit_loc);
+
         suites.entry(suite_title).or_default().push(ParsedCase {
             raw_id: nodeid.to_owned(),
             title: case_title,
@@ -324,6 +383,8 @@ fn parse_pytest_json(text: &str, options: &IngestOptions) -> Result<Vec<ParsedSu
             failure_kind,
             skip_reason,
             steps,
+            error_excerpt,
+            source_location,
         });
     }
 
@@ -402,6 +463,31 @@ fn parse_vitest_json(text: &str, options: &IngestOptions) -> Result<Vec<ParsedSu
                     }
                 })
                 .unwrap_or(0);
+            let error_excerpt = (status == TerminalStatus::Failed)
+                .then(|| {
+                    assertion
+                        .get("failureMessages")
+                        .and_then(Value::as_array)
+                        .map(|msgs| {
+                            msgs.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| bound_excerpt(&s))
+                })
+                .flatten();
+            let explicit_loc = assertion
+                .get("location")
+                .and_then(|loc| loc.get("line"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&line| line >= 1)
+                .and_then(|line| normalize_safe_source_file(suite_name).map(|safe| (safe, line)));
+            let source_location =
+                explicit_loc.or_else(|| error_excerpt.as_deref().and_then(extract_source_location));
+
             cases.push(ParsedCase {
                 raw_id: full_name.to_owned(),
                 title: full_name.to_owned(),
@@ -410,6 +496,8 @@ fn parse_vitest_json(text: &str, options: &IngestOptions) -> Result<Vec<ParsedSu
                 failure_kind,
                 skip_reason,
                 steps: Vec::new(),
+                error_excerpt,
+                source_location,
             });
         }
 
@@ -426,6 +514,16 @@ fn parse_vitest_json(text: &str, options: &IngestOptions) -> Result<Vec<ParsedSu
                 }
                 _ => (TerminalStatus::Failed, Some(FailureKind::Startup), None),
             };
+            let error_excerpt = (status == TerminalStatus::Failed)
+                .then(|| {
+                    suite_val
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(bound_excerpt)
+                })
+                .flatten();
+            let source_location = error_excerpt.as_deref().and_then(extract_source_location);
             cases.push(ParsedCase {
                 raw_id: "suite".to_owned(),
                 title: suite_name.to_owned(),
@@ -434,6 +532,8 @@ fn parse_vitest_json(text: &str, options: &IngestOptions) -> Result<Vec<ParsedSu
                 failure_kind,
                 skip_reason,
                 steps: Vec::new(),
+                error_excerpt,
+                source_location,
             });
         }
 
@@ -581,6 +681,16 @@ fn parse_junit_xml(text: &str, options: &IngestOptions) -> Result<Vec<ParsedSuit
                     .and_then(|raw| raw.parse::<f64>().ok())
                     .map(seconds_to_ms)
                     .unwrap_or(0);
+                let explicit_loc = attrs
+                    .get("file")
+                    .and_then(|f| normalize_safe_source_file(f))
+                    .and_then(|safe| {
+                        attrs
+                            .get("line")
+                            .and_then(|raw| raw.parse::<u32>().ok())
+                            .filter(|&line| line >= 1)
+                            .map(|line| (safe, line))
+                    });
                 let case = ParsedCase {
                     raw_id,
                     title: name,
@@ -589,6 +699,8 @@ fn parse_junit_xml(text: &str, options: &IngestOptions) -> Result<Vec<ParsedSuit
                     failure_kind: None,
                     skip_reason: None,
                     steps: Vec::new(),
+                    error_excerpt: None,
+                    source_location: explicit_loc,
                 };
                 if self_closing {
                     push_junit_case(&mut current_suite, case, options);
@@ -605,6 +717,16 @@ fn parse_junit_xml(text: &str, options: &IngestOptions) -> Result<Vec<ParsedSuit
                     case.status = TerminalStatus::Failed;
                     case.failure_kind = Some(kind);
                     case.skip_reason = None;
+                    let inner_text = if self_closing {
+                        String::new()
+                    } else {
+                        extract_junit_element_text(trimmed, pos, "failure")
+                    };
+                    record_junit_failure_excerpt(
+                        case,
+                        attrs.get("message").map(String::as_str),
+                        &inner_text,
+                    );
                 }
             }
             "error" => {
@@ -616,6 +738,16 @@ fn parse_junit_xml(text: &str, options: &IngestOptions) -> Result<Vec<ParsedSuit
                     case.status = TerminalStatus::Failed;
                     case.failure_kind = Some(kind);
                     case.skip_reason = None;
+                    let inner_text = if self_closing {
+                        String::new()
+                    } else {
+                        extract_junit_element_text(trimmed, pos, "error")
+                    };
+                    record_junit_failure_excerpt(
+                        case,
+                        attrs.get("message").map(String::as_str),
+                        &inner_text,
+                    );
                 }
             }
             "skipped" => {
@@ -803,7 +935,7 @@ struct NormalizedSuite {
 fn build_v3_events(
     suites: Vec<ParsedSuite>,
     options: &IngestOptions,
-) -> Result<Vec<Event>, EngineError> {
+) -> Result<IngestedRun, EngineError> {
     if suites.len() > MAX_JOBS {
         return Err(EngineError::new(format!(
             "Ingest report contains {} suites (maximum {MAX_JOBS} jobs)",
@@ -929,6 +1061,7 @@ fn build_v3_events(
 
     let mut clock_ms = 0u64;
     let mut any_failed = false;
+    let mut case_meta: BTreeMap<(String, String), StepFailureMetadata> = BTreeMap::new();
 
     for NormalizedSuite { job_id, cases } in normalized_suites {
         let all_skipped = !cases.is_empty()
@@ -1021,6 +1154,16 @@ fn build_v3_events(
                 any_failed = true;
                 let kind = case.failure_kind.unwrap_or(FailureKind::Assertion);
                 job_failed_kind.get_or_insert(kind);
+                if case.error_excerpt.is_some() || case.source_location.is_some() {
+                    case_meta.insert(
+                        (job_id.clone(), case_id.clone()),
+                        StepFailureMetadata {
+                            error_excerpt: case.error_excerpt,
+                            source_location: case.source_location,
+                            ..StepFailureMetadata::default()
+                        },
+                    );
+                }
                 events.push(Event::CaseFinished {
                     job_id: job_id.clone(),
                     case_id,
@@ -1063,7 +1206,80 @@ fn build_v3_events(
         elapsed_ms: clock_ms,
     });
 
-    Ok(events)
+    Ok(IngestedRun { events, case_meta })
+}
+
+fn bound_excerpt(raw: &str) -> String {
+    if raw.len() <= MAX_STEP_STDERR_EXCERPT_BYTES {
+        return raw.to_owned();
+    }
+    let mut end = MAX_STEP_STDERR_EXCERPT_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_owned()
+}
+
+fn extract_pytest_longrepr(entry: &Value) -> Option<String> {
+    for phase in ["call", "setup", "teardown"] {
+        if let Some(phase_obj) = entry.get(phase) {
+            if let Some(crash) = phase_obj.get("crash").and_then(crash_obj_text) {
+                return Some(crash);
+            }
+            if let Some(longrepr) = phase_obj.get("longrepr").and_then(longrepr_text) {
+                return Some(longrepr);
+            }
+        }
+    }
+    entry.get("longrepr").and_then(longrepr_text)
+}
+
+fn crash_obj_text(crash: &Value) -> Option<String> {
+    let path = crash.get("path").and_then(Value::as_str)?;
+    let line = crash.get("lineno").and_then(Value::as_u64)?;
+    let msg = crash.get("message").and_then(Value::as_str).unwrap_or("");
+    let formatted = format!("{path}:{line}: {msg}");
+    (!formatted.trim().is_empty()).then_some(formatted)
+}
+
+fn longrepr_text(value: &Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_owned());
+    }
+    value.get("reprcrash").and_then(crash_obj_text)
+}
+
+fn extract_junit_element_text(xml: &str, start_pos: usize, tag_name: &str) -> String {
+    let close_tag = format!("</{tag_name}>");
+    let Some(rel_end) = xml[start_pos..].find(&close_tag) else {
+        return String::new();
+    };
+    let raw = &xml[start_pos..start_pos + rel_end];
+    let stripped = raw
+        .trim()
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw);
+    decode_xml_entities(stripped)
+}
+
+fn record_junit_failure_excerpt(case: &mut ParsedCase, message: Option<&str>, inner_text: &str) {
+    let mut parts = Vec::new();
+    if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(msg);
+    }
+    let trimmed_body = inner_text.trim();
+    if !trimmed_body.is_empty() {
+        parts.push(trimmed_body);
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let combined = bound_excerpt(&parts.join("\n"));
+    if case.source_location.is_none() {
+        case.source_location = extract_source_location(&combined);
+    }
+    case.error_excerpt = Some(combined);
 }
 
 fn seconds_to_ms(secs: f64) -> u64 {
@@ -1285,5 +1501,138 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ingest_with_diagnostics_extracts_source_locations_across_formats() {
+        use crate::diagnostics::{DiagnosticContext, diagnose_failures};
+
+        // 1. JUnit XML with explicit file/line attributes.
+        let junit = r#"<testsuite name="api">
+            <testcase classname="api" name="auth" file="src/auth.rs" line="42" time="0.1">
+                <failure message="assertion failed">expected 200</failure>
+            </testcase>
+        </testsuite>"#;
+        let ing_junit = ingest_report_with_diagnostics(
+            IngestFormat::JunitXml,
+            junit.as_bytes(),
+            &IngestOptions::default(),
+        )
+        .unwrap();
+        let state_junit = replay_events(ing_junit.events);
+        let hints_junit = diagnose_failures(
+            state_junit.snapshot(),
+            state_junit.failures(),
+            &DiagnosticContext {
+                case_meta: ing_junit.case_meta,
+                ..DiagnosticContext::default()
+            },
+        );
+        assert_eq!(hints_junit.len(), 1);
+        assert_eq!(hints_junit[0].source_file.as_deref(), Some("src/auth.rs"));
+        assert_eq!(hints_junit[0].source_line, Some(42));
+
+        // 2. Nextest JSON with rustc panic location in stdout.
+        let nextest = concat!(
+            "{\"type\":\"test\",\"event\":\"started\",\"name\":\"api::tests::login\"}\n",
+            "{\"type\":\"test\",\"event\":\"failed\",\"name\":\"api::tests::login\",\"exec_time\":0.02,\"stdout\":\"thread 'api::tests::login' panicked at crates/api/src/login.rs:91:5:\\nassertion failed\"}\n"
+        );
+        let ing_nextest = ingest_report_with_diagnostics(
+            IngestFormat::NextestJson,
+            nextest.as_bytes(),
+            &IngestOptions::default(),
+        )
+        .unwrap();
+        let state_nextest = replay_events(ing_nextest.events);
+        let hints_nextest = diagnose_failures(
+            state_nextest.snapshot(),
+            state_nextest.failures(),
+            &DiagnosticContext {
+                case_meta: ing_nextest.case_meta,
+                ..DiagnosticContext::default()
+            },
+        );
+        assert_eq!(hints_nextest.len(), 1);
+        assert_eq!(
+            hints_nextest[0].source_file.as_deref(),
+            Some("crates/api/src/login.rs")
+        );
+        assert_eq!(hints_nextest[0].source_line, Some(91));
+
+        // 3. Pytest JSON with crash path/lineno.
+        let pytest = r#"{
+            "tests": [
+                {
+                    "nodeid": "tests/test_api.py::test_login",
+                    "outcome": "failed",
+                    "lineno": 20,
+                    "call": {
+                        "duration": 0.05,
+                        "outcome": "failed",
+                        "crash": {"path": "tests/test_api.py", "lineno": 27, "message": "AssertionError: 401 != 200"}
+                    }
+                }
+            ]
+        }"#;
+        let ing_pytest = ingest_report_with_diagnostics(
+            IngestFormat::PytestJson,
+            pytest.as_bytes(),
+            &IngestOptions::default(),
+        )
+        .unwrap();
+        let state_pytest = replay_events(ing_pytest.events);
+        let hints_pytest = diagnose_failures(
+            state_pytest.snapshot(),
+            state_pytest.failures(),
+            &DiagnosticContext {
+                case_meta: ing_pytest.case_meta,
+                ..DiagnosticContext::default()
+            },
+        );
+        assert_eq!(hints_pytest.len(), 1);
+        assert_eq!(
+            hints_pytest[0].source_file.as_deref(),
+            Some("tests/test_api.py")
+        );
+        assert_eq!(hints_pytest[0].source_line, Some(27));
+
+        // 4. Vitest/Jest JSON with failureMessages stack trace.
+        let vitest = r#"{
+            "testResults": [
+                {
+                    "name": "web/button.test.ts",
+                    "status": "failed",
+                    "assertionResults": [
+                        {
+                            "fullName": "Button submits form",
+                            "status": "failed",
+                            "duration": 15.0,
+                            "failureMessages": ["Error: expect(received).toBe(expected)\n    at web/button.test.ts:53:12"]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let ing_vitest = ingest_report_with_diagnostics(
+            IngestFormat::VitestJson,
+            vitest.as_bytes(),
+            &IngestOptions::default(),
+        )
+        .unwrap();
+        let state_vitest = replay_events(ing_vitest.events);
+        let hints_vitest = diagnose_failures(
+            state_vitest.snapshot(),
+            state_vitest.failures(),
+            &DiagnosticContext {
+                case_meta: ing_vitest.case_meta,
+                ..DiagnosticContext::default()
+            },
+        );
+        assert_eq!(hints_vitest.len(), 1);
+        assert_eq!(
+            hints_vitest[0].source_file.as_deref(),
+            Some("web/button.test.ts")
+        );
+        assert_eq!(hints_vitest[0].source_line, Some(53));
     }
 }

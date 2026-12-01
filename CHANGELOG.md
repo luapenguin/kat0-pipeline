@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- `kat0-pipeline-protocol`:
+  - Added `MAX_STEP_STDERR_EXCERPT_BYTES` (`4 KiB`), `MAX_SOURCE_FILE_BYTES` (`256`), and `MAX_GIT_SHA_BYTES` (`64`) to `limits.rs`.
+  - Extended `DiagnosticHint` with backward-compatible optional fields `last_passed_git_sha`, `source_file`, and `source_line`, with strict ASCII hex SHA and safe relative POSIX path validation.
+- `kat0-pipeline-engine`:
+  - Added linear-time `extract_source_location` parsing for `rustc`/`cargo test`, `pytest`, `vitest`/`jest`, and JUnit XML failures, plus `NewRegression` Git SHA correlation (`last_passed_git_sha` vs `current_git_sha`).
+  - Added `IngestedRun` and `ingest_report_with_diagnostics` extracting bounded failure excerpts and source locations from Nextest, JUnit XML, Pytest, and Vitest/Jest reports.
+- `kat0-pipeline-store`:
+  - Populated `DiagnosticHistoryItem.last_passed_git_sha` in `HistoryStore::recent_diagnostic_context` from the existing `runs.git_sha` column.
+- `kat0-pipeline` CLI (`server`) & WASM panel (`client`):
+  - Added bounded (`<= 4 KiB`), secret-redacted `stderr` tee capture for both native and sandboxed steps so `missing_binary`, `sandbox_runtime_error`, and source-location diagnostics fire automatically on real execution failures while keeping live `stderr` intact.
+  - Wired `kat0-pipeline ingest` report publication to attach actionable `DiagnosticHint` entries automatically on failed ingested reports.
+  - Rendered `Location` (`source_file:source_line`) and `Last green` (`last_passed_git_sha`) in terminal summaries and WASM live/offline diagnostic cards (rebuilt and verified reproducible panel assets).
+
+### Changed
+
+- Modularized `server/src/exec.rs` into focused submodules under `server/src/exec/` (`mod.rs`, `workflow.rs`, `job.rs`, `step.rs`, `diagnostics.rs`, `artifacts.rs`, `report.rs`, `tests_core.rs`, `tests_diagnostics.rs`) so every file stays concise and maintainable.
+- Updated `fuzz/fuzz_targets/diagnostics_and_portability.rs` to also fuzz `extract_source_location` and `StepFailureMetadata.source_location`.
+
 ## [0.13.0] - 2026-11-30
 
 ### Added

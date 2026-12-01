@@ -137,3 +137,9 @@ pub const MAX_DIAGNOSTIC_FIX_BYTES: usize = 512;
 pub const MAX_DIAGNOSTIC_RERUN_BYTES: usize = 512;
 /// Maximum number of suggested fix steps included in a single [`crate::model::DiagnosticHint`].
 pub const MAX_SUGGESTED_FIXES: usize = 5;
+/// Maximum byte length of the redacted `stderr` excerpt retained in memory per failed step.
+pub const MAX_STEP_STDERR_EXCERPT_BYTES: usize = 4 * 1024;
+/// Maximum UTF-8 byte length for a validated relative POSIX [`crate::model::DiagnosticHint::source_file`].
+pub const MAX_SOURCE_FILE_BYTES: usize = 256;
+/// Maximum UTF-8 byte length for an ASCII hex [`crate::model::DiagnosticHint::last_passed_git_sha`].
+pub const MAX_GIT_SHA_BYTES: usize = 64;

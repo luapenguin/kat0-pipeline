@@ -55,6 +55,9 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_DIAGNOSTIC_FIX_BYTES` | `512` | Maximum UTF-8 byte length per entry in `DiagnosticHint.suggested_fixes` |
 | `MAX_DIAGNOSTIC_RERUN_BYTES` | `512` | Maximum UTF-8 byte length for `DiagnosticHint.rerun_command` |
 | `MAX_SUGGESTED_FIXES` | `5` | Maximum suggested remediation entries per `DiagnosticHint` |
+| `MAX_STEP_STDERR_EXCERPT_BYTES` | `4 KiB` | Maximum bounded, secret-redacted `stderr` excerpt retained per failed step for diagnostics |
+| `MAX_SOURCE_FILE_BYTES` | `256` | Maximum UTF-8 byte length for a validated relative POSIX `DiagnosticHint.source_file` |
+| `MAX_GIT_SHA_BYTES` | `64` | Maximum ASCII hex length for `DiagnosticHint.last_passed_git_sha` |
 | `MAX_COLUMNS` | `64` | Stage columns per pipeline definition |
 | `MAX_JOBS` | `256` | Total jobs across all columns |
 | `MAX_CASES_PER_JOB` | `512` | Nested cases per job (static + dynamic) |
@@ -334,7 +337,7 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
   - `pending` / `skipped`: `started_ms` and `duration_ms` must be omitted (`None`).
   - `running`: `started_ms <= elapsed_ms`, `duration_ms` omitted.
   - `passed` / `failed` / `cancelled`: `started_ms + duration_ms <= elapsed_ms`.
-- Optional `snapshot.diagnostics` (and `PreflightSummary.diagnostics`) carries bounded, secret-redacted `DiagnosticHint` entries (`job_id`, optional `case_id`/`step_id`, `code`, `origin: "new_regression" | "known_flaky" | "persistent_failure" | "environment_issue"`, `summary`, `probable_cause`, `suggested_fixes[]`, optional `rerun_command`), validated against `MAX_DIAGNOSTICS_PER_RUN` and `MAX_SUGGESTED_FIXES`.
+- Optional `snapshot.diagnostics` (and `PreflightSummary.diagnostics`) carries bounded, secret-redacted `DiagnosticHint` entries (`job_id`, optional `case_id`/`step_id`, `code`, `origin: "new_regression" | "known_flaky" | "persistent_failure" | "environment_issue"`, `summary`, `probable_cause`, `suggested_fixes[]`, optional `rerun_command`, optional `last_passed_git_sha`, optional `source_file` + `source_line`), validated against `MAX_DIAGNOSTICS_PER_RUN`, `MAX_SUGGESTED_FIXES`, `MAX_GIT_SHA_BYTES`, and `MAX_SOURCE_FILE_BYTES`.
 
 ---
 
