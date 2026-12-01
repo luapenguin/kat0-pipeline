@@ -47,7 +47,7 @@ kat0-pipeline check --strict-portable --strict-digests kat0-pipeline.toml
 
 # Generate or verify a thin GitHub Actions / GitLab CI wrapper synced with kat0-pipeline.toml
 kat0-pipeline export-ci --github --shards 2
-kat0-pipeline export-ci --github --shards 2 --check
+kat0-pipeline export-ci --github --os linux,windows,macos --check
 
 # Write validated job outputs portably on Linux/macOS/Windows without shell redirection
 kat0-pipeline output set matrix '{"include":[{"pkg":"protocol"},{"pkg":"engine"}]}'

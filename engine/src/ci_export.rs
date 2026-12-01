@@ -6,11 +6,14 @@
 //! Keeps `kat0-pipeline.toml` as the single source of truth while generating minimal,
 //! SHA-256-verified CI wrappers for GitHub Actions and GitLab CI.
 
-use std::fmt::Write as _;
+use std::{collections::BTreeSet, fmt::Write as _};
 
 use kat0_pipeline_protocol::limits::MAX_SHARDS;
 
-use crate::{EngineError, ShardStrategy, WorkflowDoc, validate_safe_rel_path, validate_sha256_hex};
+use crate::{
+    EngineError, SandboxSpec, ShardStrategy, WorkflowDoc, validate_safe_rel_path,
+    validate_sha256_hex,
+};
 
 /// Stable first-line marker emitted on generated CI YAML files so `export-ci` can detect
 /// generated wrappers and refuse to clobber hand-written CI files without `--force`.
@@ -43,6 +46,52 @@ impl CiProvider {
         match self {
             Self::Github => "--github",
             Self::Gitlab => "--gitlab",
+        }
+    }
+}
+
+/// Target operating system runner for generated CI wrappers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CiTargetOs {
+    /// Linux runner (`ubuntu-latest` on GitHub Actions; `.tar.gz` verified with `sha256sum`).
+    Linux,
+    /// macOS runner (`macos-latest` on GitHub Actions; `.tar.gz` verified with `shasum -a 256`).
+    Macos,
+    /// Windows runner (`windows-latest` on GitHub Actions; `.zip` verified with `Get-FileHash`).
+    Windows,
+}
+
+impl CiTargetOs {
+    /// All supported CI target operating systems in canonical display order.
+    pub const ALL: [Self; 3] = [Self::Linux, Self::Macos, Self::Windows];
+
+    /// Parses a target operating system identifier (`linux`, `macos`/`darwin`, `windows`).
+    pub fn parse(raw: &str) -> Result<Self, EngineError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" => Ok(Self::Linux),
+            "macos" | "darwin" => Ok(Self::Macos),
+            "windows" => Ok(Self::Windows),
+            other => Err(EngineError::new(format!(
+                "Unknown CI target OS {other:?}. Valid values: linux, macos, windows"
+            ))),
+        }
+    }
+
+    /// Canonical lowercase identifier (`linux`, `macos`, or `windows`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Macos => "macos",
+            Self::Windows => "windows",
+        }
+    }
+
+    /// Default GitHub Actions hosted runner label for this OS.
+    pub fn github_runner(self) -> &'static str {
+        match self {
+            Self::Linux => "ubuntu-latest",
+            Self::Macos => "macos-latest",
+            Self::Windows => "windows-latest",
         }
     }
 }
@@ -264,17 +313,27 @@ pub struct CiExportOptions {
     pub shards: u16,
     /// Sharding strategy used when `shards > 1`.
     pub shard_strategy: ShardStrategy,
-    /// Pinned `kat0-pipeline` release version (without leading `v`, e.g. `"0.8.0"`).
+    /// Pinned `kat0-pipeline` release version (without leading `v`, e.g. `"0.16.0"`).
     pub kat0_version: String,
-    /// Optional 64-hex SHA-256 digest pinning the Linux x86_64 release tarball.
-    /// When `None`, the generated wrapper verifies the tarball against the release's `SHA256SUMS.txt`.
+    /// Optional 64-hex SHA-256 digest pinning a single-OS release archive.
+    /// Must be `None` when targeting multiple operating systems (each OS archive is then verified
+    /// against the release's `SHA256SUMS.txt`).
     pub binary_sha256: Option<String>,
     /// GitHub `owner/repo` slug hosting release archives.
     pub release_repo: String,
+    /// Target operating system runners (non-empty, unique; defaults to `[CiTargetOs::Linux]`).
+    pub target_os: Vec<CiTargetOs>,
+    /// Enforce `--strict-digests` in generated `kat0-pipeline exec` commands.
+    /// Also propagated automatically when the workflow pins an `image_digest` (or `@sha256:`) on
+    /// any `[sandbox]` or `[jobs.<id>.services.<name>]`.
+    pub strict_digests: bool,
+    /// Emit a `kat0-pipeline check --strict-portable` pre-check step before executing the workflow.
+    pub check_portable: bool,
 }
 
 impl CiExportOptions {
-    /// Creates default export options targeting `workflow_path` and `kat0_version` with 1 shard.
+    /// Creates default export options targeting `workflow_path` and `kat0_version` with 1 Linux
+    /// shard.
     pub fn new(workflow_path: impl Into<String>, kat0_version: impl Into<String>) -> Self {
         Self {
             workflow_path: workflow_path.into(),
@@ -283,6 +342,9 @@ impl CiExportOptions {
             kat0_version: kat0_version.into(),
             binary_sha256: None,
             release_repo: DEFAULT_RELEASE_REPO.to_owned(),
+            target_os: vec![CiTargetOs::Linux],
+            strict_digests: false,
+            check_portable: false,
         }
     }
 
@@ -317,13 +379,59 @@ impl CiExportOptions {
                 self.shards
             )));
         }
+        if self.target_os.is_empty() {
+            return Err(EngineError::new(
+                "CI export requires at least one target operating system",
+            ));
+        }
+        let mut seen_os = BTreeSet::new();
+        for &os in &self.target_os {
+            if !seen_os.insert(os) {
+                return Err(EngineError::new(format!(
+                    "Duplicate target operating system {:?} in CI export options",
+                    os.as_str()
+                )));
+            }
+        }
         validate_semver_tag(&self.kat0_version)?;
         validate_repo_slug(&self.release_repo)?;
         if let Some(digest) = &self.binary_sha256 {
+            if self.target_os.len() > 1 {
+                return Err(EngineError::new(
+                    "Pinned --sha256 cannot be combined with multiple --os targets; omit --sha256 so each OS verifies against SHA256SUMS.txt",
+                ));
+            }
             validate_sha256_hex(digest)?;
         }
         Ok(())
     }
+}
+
+/// Returns `true` when `workflow` declares at least one pinned SHA-256 digest (`image_digest` or
+/// `@sha256:` image reference) on workflow/job `[sandbox]` or `[jobs.<id>.services.<name>]`.
+pub fn workflow_has_pinned_digests(workflow: &WorkflowDoc) -> bool {
+    if workflow
+        .sandbox
+        .as_ref()
+        .is_some_and(sandbox_has_pinned_digest)
+    {
+        return true;
+    }
+    workflow.jobs.values().any(|job| {
+        job.sandbox.as_ref().is_some_and(sandbox_has_pinned_digest)
+            || job
+                .services
+                .values()
+                .any(|svc| svc.image_digest.is_some() || svc.image.contains("@sha256:"))
+    })
+}
+
+fn sandbox_has_pinned_digest(spec: &SandboxSpec) -> bool {
+    spec.image_digest.is_some()
+        || spec
+            .image
+            .as_deref()
+            .is_some_and(|image| image.contains("@sha256:"))
 }
 
 /// Generates a minimal, deterministic GitHub Actions or GitLab CI wrapper synchronized with
@@ -340,24 +448,37 @@ pub fn export_ci_yaml(
     if workflow.jobs.is_empty() {
         return Err(EngineError::new("Workflow must define at least one job"));
     }
+    let strict_digests = options.strict_digests || workflow_has_pinned_digests(workflow);
     match provider {
-        CiProvider::Github => Ok(render_github_actions(workflow, options)),
-        CiProvider::Gitlab => Ok(render_gitlab_ci(workflow, options)),
+        CiProvider::Github => Ok(render_github_actions(workflow, options, strict_digests)),
+        CiProvider::Gitlab => Ok(render_gitlab_ci(workflow, options, strict_digests)),
     }
 }
 
-fn render_github_actions(workflow: &WorkflowDoc, options: &CiExportOptions) -> String {
-    let mut yaml = String::with_capacity(2048);
+fn render_github_actions(
+    workflow: &WorkflowDoc,
+    options: &CiExportOptions,
+    strict_digests: bool,
+) -> String {
+    let mut yaml = String::with_capacity(3072);
     let safe_title = yaml_double_quoted(&workflow.title);
     let version = &options.kat0_version;
     let repo = &options.release_repo;
     let wf_path = &options.workflow_path;
     let strategy = options.shard_strategy.as_str();
+    let multi_os = options.target_os.len() > 1;
+    let has_unix = options
+        .target_os
+        .iter()
+        .any(|os| matches!(os, CiTargetOs::Linux | CiTargetOs::Macos));
+    let has_windows = options.target_os.contains(&CiTargetOs::Windows);
+    let pinned_sha = options.binary_sha256.is_some();
 
     let _ = writeln!(yaml, "{GENERATED_CI_HEADER}");
     let _ = writeln!(
         yaml,
-        "# Source: {wf_path} | Verify sync: kat0-pipeline export-ci --github --check"
+        "# Source: {wf_path} | Verify sync: {}",
+        verify_sync_hint(CiProvider::Github, options)
     );
     let _ = writeln!(yaml, "name: {safe_title}");
     yaml.push_str(
@@ -373,62 +494,339 @@ fn render_github_actions(workflow: &WorkflowDoc, options: &CiExportOptions) -> S
         let _ = writeln!(yaml, "  KAT0_SHA256: \"{sha}\"");
     }
 
-    let install_block = github_install_step(options.binary_sha256.is_some());
+    let install_steps = github_install_steps(&options.target_os, pinned_sha);
+    let check_steps = if options.check_portable {
+        github_check_portable_steps(has_unix, has_windows)
+    } else {
+        String::new()
+    };
 
     if options.shards == 1 {
-        yaml.push_str("\njobs:\n  pipeline:\n    name: Run kat0-pipeline\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n\n");
-        yaml.push_str(&install_block);
-        yaml.push_str(
-            "\n      - name: Execute workflow\n        run: |\n          set -euo pipefail\n          kat0-pipeline exec \\\n            --ui terminal \\\n            --output-dir kat0-report \\\n            --junit kat0-report/junit.xml \\\n            \"${KAT0_WORKFLOW}\"\n\n      - name: Upload offline HTML report and JUnit XML\n        if: always()\n        uses: actions/upload-artifact@v4\n        with:\n          name: kat0-pipeline-report\n          path: |\n            kat0-report/index.html\n            kat0-report/snapshot.json\n            kat0-report/junit.xml\n          if-no-files-found: warn\n",
+        let exec_steps = github_exec_steps_single(has_unix, has_windows, strict_digests);
+        yaml.push_str("\njobs:\n  pipeline:\n");
+        if multi_os {
+            let runners = options
+                .target_os
+                .iter()
+                .map(|os| os.github_runner())
+                .collect::<Vec<_>>()
+                .join(", ");
+            yaml.push_str("    name: Run kat0-pipeline (${{ matrix.os }})\n");
+            yaml.push_str("    runs-on: ${{ matrix.os }}\n");
+            yaml.push_str("    strategy:\n      fail-fast: false\n      matrix:\n        os: [");
+            yaml.push_str(&runners);
+            yaml.push_str("]\n");
+        } else {
+            let runner = options
+                .target_os
+                .first()
+                .copied()
+                .unwrap_or(CiTargetOs::Linux)
+                .github_runner();
+            yaml.push_str("    name: Run kat0-pipeline\n");
+            let _ = writeln!(yaml, "    runs-on: {runner}");
+        }
+        yaml.push_str("    steps:\n      - uses: actions/checkout@v5\n\n");
+        yaml.push_str(&install_steps);
+        yaml.push_str(&check_steps);
+        yaml.push_str(&exec_steps);
+        let artifact_name = if multi_os {
+            "kat0-pipeline-report-${{ matrix.os }}"
+        } else {
+            "kat0-pipeline-report"
+        };
+        let _ = write!(
+            yaml,
+            "\n      - name: Upload offline HTML report and JUnit XML\n        if: always()\n        uses: actions/upload-artifact@v4\n        with:\n          name: {artifact_name}\n          path: |\n            kat0-report/index.html\n            kat0-report/snapshot.json\n            kat0-report/junit.xml\n          if-no-files-found: warn\n"
         );
     } else {
         let shard_list = (1..=options.shards)
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        yaml.push_str("\njobs:\n  shard:\n    name: Shard ${{ matrix.shard }}/");
-        let _ = writeln!(yaml, "{}", options.shards);
-        yaml.push_str("    runs-on: ubuntu-latest\n    strategy:\n      fail-fast: false\n      matrix:\n        shard: [");
-        yaml.push_str(&shard_list);
-        yaml.push_str("]\n    steps:\n      - uses: actions/checkout@v5\n\n");
-        yaml.push_str(&install_block);
+        let exec_steps = github_exec_steps_sharded(
+            has_unix,
+            has_windows,
+            options.shards,
+            strategy,
+            strict_digests,
+        );
+        yaml.push_str("\njobs:\n  shard:\n");
+        if multi_os {
+            let runners = options
+                .target_os
+                .iter()
+                .map(|os| os.github_runner())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                yaml,
+                "    name: Shard ${{{{ matrix.os }}}} ${{{{ matrix.shard }}}}/{}",
+                options.shards
+            );
+            yaml.push_str("    runs-on: ${{ matrix.os }}\n    strategy:\n      fail-fast: false\n      matrix:\n        os: [");
+            yaml.push_str(&runners);
+            yaml.push_str("]\n        shard: [");
+            yaml.push_str(&shard_list);
+            yaml.push_str("]\n");
+        } else {
+            let runner = options
+                .target_os
+                .first()
+                .copied()
+                .unwrap_or(CiTargetOs::Linux)
+                .github_runner();
+            let _ = writeln!(
+                yaml,
+                "    name: Shard ${{{{ matrix.shard }}}}/{}",
+                options.shards
+            );
+            let _ = writeln!(yaml, "    runs-on: {runner}");
+            yaml.push_str("    strategy:\n      fail-fast: false\n      matrix:\n        shard: [");
+            yaml.push_str(&shard_list);
+            yaml.push_str("]\n");
+        }
+        yaml.push_str("    steps:\n      - uses: actions/checkout@v5\n\n");
+        yaml.push_str(&install_steps);
+        yaml.push_str(&check_steps);
+        yaml.push_str(&exec_steps);
+        let (shard_artifact, download_pattern, merged_artifact) = if multi_os {
+            (
+                "kat0-shard-${{ matrix.os }}-${{ matrix.shard }}",
+                "kat0-shard-${{ matrix.os }}-*",
+                "kat0-pipeline-report-${{ matrix.os }}",
+            )
+        } else {
+            (
+                "kat0-shard-${{ matrix.shard }}",
+                "kat0-shard-*",
+                "kat0-pipeline-report",
+            )
+        };
         let _ = write!(
             yaml,
-            "\n      - name: Execute workflow shard\n        run: |\n          set -euo pipefail\n          kat0-pipeline exec \\\n            --ui terminal \\\n            --no-html \\\n            --shard \"${{{{ matrix.shard }}}}/{}\" \\\n            --shard-strategy \"{strategy}\" \\\n            --output-dir \"kat0-shard-${{{{ matrix.shard }}}}\" \\\n            \"${{KAT0_WORKFLOW}}\"\n\n      - name: Upload shard snapshot\n        if: always()\n        uses: actions/upload-artifact@v4\n        with:\n          name: kat0-shard-${{{{ matrix.shard }}}}\n          path: kat0-shard-${{{{ matrix.shard }}}}/snapshot.json\n          if-no-files-found: error\n\n  merge:\n    name: Merge shards and publish report\n    needs: [shard]\n    if: always()\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/download-artifact@v4\n        with:\n          pattern: kat0-shard-*\n          path: kat0-shards\n\n",
-            options.shards
+            "\n      - name: Upload shard snapshot\n        if: always()\n        uses: actions/upload-artifact@v4\n        with:\n          name: {shard_artifact}\n          path: kat0-shard-${{{{ matrix.shard }}}}/snapshot.json\n          if-no-files-found: error\n\n  merge:\n"
         );
-        yaml.push_str(&install_block);
-        yaml.push_str(
-            "\n      - name: Merge shard snapshots\n        run: |\n          set -euo pipefail\n          kat0-pipeline merge \\\n            --output-dir kat0-report \\\n            --junit kat0-report/junit.xml \\\n            kat0-shards/kat0-shard-*/snapshot.json\n\n      - name: Upload merged HTML report and JUnit XML\n        if: always()\n        uses: actions/upload-artifact@v4\n        with:\n          name: kat0-pipeline-report\n          path: |\n            kat0-report/index.html\n            kat0-report/snapshot.json\n            kat0-report/junit.xml\n          if-no-files-found: warn\n",
+        if multi_os {
+            let runners = options
+                .target_os
+                .iter()
+                .map(|os| os.github_runner())
+                .collect::<Vec<_>>()
+                .join(", ");
+            yaml.push_str("    name: Merge shards and publish report (${{ matrix.os }})\n    needs: [shard]\n    if: always()\n    runs-on: ubuntu-latest\n    strategy:\n      fail-fast: false\n      matrix:\n        os: [");
+            yaml.push_str(&runners);
+            yaml.push_str("]\n");
+        } else {
+            yaml.push_str("    name: Merge shards and publish report\n    needs: [shard]\n    if: always()\n    runs-on: ubuntu-latest\n");
+        }
+        // Merge always runs on `ubuntu-latest`, so use Linux installer without pinned Windows/macOS SHA.
+        let merge_pinned_sha = pinned_sha && options.target_os == [CiTargetOs::Linux];
+        let merge_install = github_linux_install_step(merge_pinned_sha, false);
+        let _ = write!(
+            yaml,
+            "    steps:\n      - uses: actions/download-artifact@v4\n        with:\n          pattern: {download_pattern}\n          path: kat0-shards\n\n{merge_install}\n      - name: Merge shard snapshots\n        shell: bash\n        run: |\n          set -euo pipefail\n          kat0-pipeline merge \\\n            --output-dir kat0-report \\\n            --junit kat0-report/junit.xml \\\n            kat0-shards/kat0-shard-*/snapshot.json\n\n      - name: Upload merged HTML report and JUnit XML\n        if: always()\n        uses: actions/upload-artifact@v4\n        with:\n          name: {merged_artifact}\n          path: |\n            kat0-report/index.html\n            kat0-report/snapshot.json\n            kat0-report/junit.xml\n          if-no-files-found: warn\n"
         );
     }
 
     yaml
 }
 
-fn github_install_step(pinned_sha: bool) -> String {
+fn github_install_steps(target_os: &[CiTargetOs], pinned_sha: bool) -> String {
+    let conditional = target_os.len() > 1;
+    let mut out = String::new();
+    for (idx, &os) in target_os.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        match os {
+            CiTargetOs::Linux => out.push_str(&github_linux_install_step(pinned_sha, conditional)),
+            CiTargetOs::Macos => out.push_str(&github_macos_install_step(pinned_sha, conditional)),
+            CiTargetOs::Windows => {
+                out.push_str(&github_windows_install_step(pinned_sha, conditional))
+            }
+        }
+    }
+    out
+}
+
+fn github_linux_install_step(pinned_sha: bool, conditional: bool) -> String {
+    let if_line = if conditional {
+        "        if: runner.os == 'Linux'\n"
+    } else {
+        ""
+    };
     let verify_line = if pinned_sha {
         "          printf '%s  %s\\n' \"${KAT0_SHA256}\" \"${archive}\" | sha256sum -c -"
     } else {
         "          curl -fsSL \"${base_url}/SHA256SUMS.txt\" -o SHA256SUMS.txt\n          grep \" ${archive}$\" SHA256SUMS.txt | sha256sum -c -"
     };
     format!(
-        "      - name: Install kat0-pipeline (SHA-256 verified)\n        shell: bash\n        run: |\n          set -euo pipefail\n          target=\"x86_64-unknown-linux-gnu\"\n          archive=\"kat0-pipeline-v${{KAT0_VERSION}}-${{target}}.tar.gz\"\n          base_url=\"https://github.com/${{KAT0_REPO}}/releases/download/v${{KAT0_VERSION}}\"\n          tmpdir=\"$(mktemp -d)\"\n          trap 'rm -rf \"${{tmpdir}}\"' EXIT\n          cd \"${{tmpdir}}\"\n          curl -fsSL \"${{base_url}}/${{archive}}\" -o \"${{archive}}\"\n{verify_line}\n          tar -xzf \"${{archive}}\" kat0-pipeline\n          install -m 0755 kat0-pipeline \"${{RUNNER_TEMP}}/kat0-pipeline\"\n          echo \"${{RUNNER_TEMP}}\" >> \"${{GITHUB_PATH}}\"\n"
+        "      - name: Install kat0-pipeline on Linux (SHA-256 verified)\n{if_line}        shell: bash\n        run: |\n          set -euo pipefail\n          case \"$(uname -m)\" in\n            x86_64) target=\"x86_64-unknown-linux-gnu\" ;;\n            aarch64|arm64) target=\"aarch64-unknown-linux-gnu\" ;;\n            *) echo \"Unsupported Linux architecture: $(uname -m)\" >&2; exit 1 ;;\n          esac\n          archive=\"kat0-pipeline-v${{KAT0_VERSION}}-${{target}}.tar.gz\"\n          base_url=\"https://github.com/${{KAT0_REPO}}/releases/download/v${{KAT0_VERSION}}\"\n          tmpdir=\"$(mktemp -d)\"\n          trap 'rm -rf \"${{tmpdir}}\"' EXIT\n          cd \"${{tmpdir}}\"\n          curl -fsSL \"${{base_url}}/${{archive}}\" -o \"${{archive}}\"\n{verify_line}\n          tar -xzf \"${{archive}}\" kat0-pipeline\n          install -m 0755 kat0-pipeline \"${{RUNNER_TEMP}}/kat0-pipeline\"\n          echo \"${{RUNNER_TEMP}}\" >> \"${{GITHUB_PATH}}\"\n"
     )
 }
 
-fn render_gitlab_ci(workflow: &WorkflowDoc, options: &CiExportOptions) -> String {
-    let mut yaml = String::with_capacity(2048);
+fn github_macos_install_step(pinned_sha: bool, conditional: bool) -> String {
+    let if_line = if conditional {
+        "        if: runner.os == 'macOS'\n"
+    } else {
+        ""
+    };
+    let verify_line = if pinned_sha {
+        "          printf '%s  %s\\n' \"${KAT0_SHA256}\" \"${archive}\" | shasum -a 256 -c -"
+    } else {
+        "          curl -fsSL \"${base_url}/SHA256SUMS.txt\" -o SHA256SUMS.txt\n          grep \" ${archive}$\" SHA256SUMS.txt | shasum -a 256 -c -"
+    };
+    format!(
+        "      - name: Install kat0-pipeline on macOS (SHA-256 verified)\n{if_line}        shell: bash\n        run: |\n          set -euo pipefail\n          case \"$(uname -m)\" in\n            arm64|aarch64) target=\"aarch64-apple-darwin\" ;;\n            x86_64) target=\"x86_64-apple-darwin\" ;;\n            *) echo \"Unsupported macOS architecture: $(uname -m)\" >&2; exit 1 ;;\n          esac\n          archive=\"kat0-pipeline-v${{KAT0_VERSION}}-${{target}}.tar.gz\"\n          base_url=\"https://github.com/${{KAT0_REPO}}/releases/download/v${{KAT0_VERSION}}\"\n          tmpdir=\"$(mktemp -d)\"\n          trap 'rm -rf \"${{tmpdir}}\"' EXIT\n          cd \"${{tmpdir}}\"\n          curl -fsSL \"${{base_url}}/${{archive}}\" -o \"${{archive}}\"\n{verify_line}\n          tar -xzf \"${{archive}}\" kat0-pipeline\n          install -m 0755 kat0-pipeline \"${{RUNNER_TEMP}}/kat0-pipeline\"\n          echo \"${{RUNNER_TEMP}}\" >> \"${{GITHUB_PATH}}\"\n"
+    )
+}
+
+fn github_windows_install_step(pinned_sha: bool, conditional: bool) -> String {
+    let if_line = if conditional {
+        "        if: runner.os == 'Windows'\n"
+    } else {
+        ""
+    };
+    let expected_lines = if pinned_sha {
+        "            $expected = $env:KAT0_SHA256.Trim().ToLowerInvariant()"
+    } else {
+        "            $sumsPath = Join-Path $tmpDir \"SHA256SUMS.txt\"\n            Invoke-WebRequest -Uri \"$baseUrl/SHA256SUMS.txt\" -OutFile $sumsPath\n            $match = Select-String -Path $sumsPath -Pattern ([regex]::Escape($archive) + '$') | Select-Object -First 1\n            if (-not $match) { throw \"Archive $archive not found in SHA256SUMS.txt\" }\n            $expected = ($match.Line.Trim() -split '\\s+')[0].ToLowerInvariant()"
+    };
+    format!(
+        "      - name: Install kat0-pipeline on Windows (SHA-256 verified)\n{if_line}        shell: pwsh\n        run: |\n          $ErrorActionPreference = \"Stop\"\n          $target = \"x86_64-pc-windows-msvc\"\n          $archive = \"kat0-pipeline-v$($env:KAT0_VERSION)-$target.zip\"\n          $baseUrl = \"https://github.com/$($env:KAT0_REPO)/releases/download/v$($env:KAT0_VERSION)\"\n          $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) (\"kat0-\" + [System.Guid]::NewGuid().ToString(\"N\"))\n          New-Item -ItemType Directory -Path $tmpDir | Out-Null\n          try {{\n            $archivePath = Join-Path $tmpDir $archive\n            Invoke-WebRequest -Uri \"$baseUrl/$archive\" -OutFile $archivePath\n{expected_lines}\n            $actual = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()\n            if ($actual -ne $expected) {{ throw \"SHA-256 mismatch for $archive (expected $expected, got $actual)\" }}\n            Expand-Archive -Path $archivePath -DestinationPath $tmpDir -Force\n            $binDir = Join-Path $env:RUNNER_TEMP \"kat0-bin\"\n            New-Item -ItemType Directory -Path $binDir -Force | Out-Null\n            Copy-Item (Join-Path $tmpDir \"kat0-pipeline.exe\") (Join-Path $binDir \"kat0-pipeline.exe\") -Force\n            Add-Content -Path $env:GITHUB_PATH -Value $binDir\n          }} finally {{\n            Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue\n          }}\n"
+    )
+}
+
+fn github_check_portable_steps(has_unix: bool, has_windows: bool) -> String {
+    let mut out = String::new();
+    let both = has_unix && has_windows;
+    if has_unix {
+        let if_line = if both {
+            "        if: runner.os != 'Windows'\n"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "\n      - name: Verify workflow portability\n{if_line}        shell: bash\n        run: |\n          set -euo pipefail\n          kat0-pipeline check --strict-portable \"${{KAT0_WORKFLOW}}\"\n"
+        );
+    }
+    if has_windows {
+        let if_line = if both {
+            "        if: runner.os == 'Windows'\n"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "\n      - name: Verify workflow portability (Windows)\n{if_line}        shell: pwsh\n        run: |\n          $ErrorActionPreference = \"Stop\"\n          kat0-pipeline check --strict-portable $env:KAT0_WORKFLOW\n          if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+        );
+    }
+    out
+}
+
+fn github_exec_steps_single(has_unix: bool, has_windows: bool, strict_digests: bool) -> String {
+    let mut out = String::new();
+    let both = has_unix && has_windows;
+    let unix_digest_flag = if strict_digests {
+        "            --strict-digests \\\n"
+    } else {
+        ""
+    };
+    let ps_digest_flag = if strict_digests {
+        "            --strict-digests `\n"
+    } else {
+        ""
+    };
+    if has_unix {
+        let if_line = if both {
+            "        if: runner.os != 'Windows'\n"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "\n      - name: Execute workflow\n{if_line}        shell: bash\n        run: |\n          set -euo pipefail\n          kat0-pipeline exec \\\n            --ui terminal \\\n{unix_digest_flag}            --output-dir kat0-report \\\n            --junit kat0-report/junit.xml \\\n            \"${{KAT0_WORKFLOW}}\"\n"
+        );
+    }
+    if has_windows {
+        let if_line = if both {
+            "        if: runner.os == 'Windows'\n"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "\n      - name: Execute workflow (Windows)\n{if_line}        shell: pwsh\n        run: |\n          $ErrorActionPreference = \"Stop\"\n          kat0-pipeline exec `\n            --ui terminal `\n{ps_digest_flag}            --output-dir kat0-report `\n            --junit kat0-report/junit.xml `\n            $env:KAT0_WORKFLOW\n          if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+        );
+    }
+    out
+}
+
+fn github_exec_steps_sharded(
+    has_unix: bool,
+    has_windows: bool,
+    shards: u16,
+    strategy: &str,
+    strict_digests: bool,
+) -> String {
+    let mut out = String::new();
+    let both = has_unix && has_windows;
+    let unix_digest_flag = if strict_digests {
+        "            --strict-digests \\\n"
+    } else {
+        ""
+    };
+    let ps_digest_flag = if strict_digests {
+        "            --strict-digests `\n"
+    } else {
+        ""
+    };
+    if has_unix {
+        let if_line = if both {
+            "        if: runner.os != 'Windows'\n"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "\n      - name: Execute workflow shard\n{if_line}        shell: bash\n        run: |\n          set -euo pipefail\n          kat0-pipeline exec \\\n            --ui terminal \\\n            --no-html \\\n{unix_digest_flag}            --shard \"${{{{ matrix.shard }}}}/{shards}\" \\\n            --shard-strategy \"{strategy}\" \\\n            --output-dir \"kat0-shard-${{{{ matrix.shard }}}}\" \\\n            \"${{KAT0_WORKFLOW}}\"\n"
+        );
+    }
+    if has_windows {
+        let if_line = if both {
+            "        if: runner.os == 'Windows'\n"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "\n      - name: Execute workflow shard (Windows)\n{if_line}        shell: pwsh\n        run: |\n          $ErrorActionPreference = \"Stop\"\n          kat0-pipeline exec `\n            --ui terminal `\n            --no-html `\n{ps_digest_flag}            --shard \"${{{{ matrix.shard }}}}/{shards}\" `\n            --shard-strategy \"{strategy}\" `\n            --output-dir \"kat0-shard-${{{{ matrix.shard }}}}\" `\n            $env:KAT0_WORKFLOW\n          if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+        );
+    }
+    out
+}
+
+fn render_gitlab_ci(
+    workflow: &WorkflowDoc,
+    options: &CiExportOptions,
+    strict_digests: bool,
+) -> String {
+    let mut yaml = String::with_capacity(3072);
     let version = &options.kat0_version;
     let repo = &options.release_repo;
     let wf_path = &options.workflow_path;
     let strategy = options.shard_strategy.as_str();
+    let multi_os = options.target_os.len() > 1;
+    let pinned_sha = options.binary_sha256.is_some();
 
     let _ = writeln!(yaml, "{GENERATED_CI_HEADER}");
     let _ = writeln!(
         yaml,
-        "# Source: {wf_path} | Pipeline: {} | Verify sync: kat0-pipeline export-ci --gitlab --check",
-        sanitize_comment(&workflow.title)
+        "# Source: {wf_path} | Pipeline: {} | Verify sync: {}",
+        sanitize_comment(&workflow.title),
+        verify_sync_hint(CiProvider::Gitlab, options)
     );
     if options.shards == 1 {
         yaml.push_str("\nstages:\n  - verify\n");
@@ -446,30 +844,146 @@ fn render_gitlab_ci(workflow: &WorkflowDoc, options: &CiExportOptions) -> String
         let _ = writeln!(yaml, "  KAT0_SHA256: \"{sha}\"");
     }
 
-    let verify_cmd = if options.binary_sha256.is_some() {
-        "    - printf '%s  %s\\n' \"${KAT0_SHA256}\" \"${archive}\" | sha256sum -c -"
+    for &os in &options.target_os {
+        let tpl = gitlab_install_template_name(os, multi_os);
+        match os {
+            CiTargetOs::Linux => {
+                yaml.push_str(&gitlab_unix_install_template(&tpl, false, pinned_sha));
+            }
+            CiTargetOs::Macos => {
+                yaml.push_str(&gitlab_unix_install_template(&tpl, true, pinned_sha));
+            }
+            CiTargetOs::Windows => {
+                yaml.push_str(&gitlab_windows_install_template(&tpl, pinned_sha));
+            }
+        }
+    }
+
+    let digest_arg = if strict_digests {
+        " --strict-digests"
     } else {
-        "    - curl -fsSL \"${base_url}/SHA256SUMS.txt\" -o SHA256SUMS.txt\n    - grep \" ${archive}$\" SHA256SUMS.txt | sha256sum -c -"
+        ""
     };
 
-    let _ = write!(
-        yaml,
-        "\n.kat0_install:\n  before_script:\n    - set -euo pipefail\n    - target=\"x86_64-unknown-linux-gnu\"\n    - archive=\"kat0-pipeline-v${{KAT0_VERSION}}-${{target}}.tar.gz\"\n    - base_url=\"https://github.com/${{KAT0_REPO}}/releases/download/v${{KAT0_VERSION}}\"\n    - tmpdir=\"$(mktemp -d)\"\n    - curl -fsSL \"${{base_url}}/${{archive}}\" -o \"${{tmpdir}}/${{archive}}\"\n    - cd \"${{tmpdir}}\"\n{verify_cmd}\n    - tar -xzf \"${{archive}}\" kat0-pipeline\n    - install -m 0755 kat0-pipeline /usr/local/bin/kat0-pipeline\n    - cd \"${{CI_PROJECT_DIR}}\"\n    - rm -rf \"${{tmpdir}}\"\n"
-    );
+    for &os in &options.target_os {
+        let tpl = gitlab_install_template_name(os, multi_os);
+        let suffix = if multi_os {
+            format!("_{}", os.as_str())
+        } else {
+            String::new()
+        };
+        let tags_block = match os {
+            CiTargetOs::Linux => "",
+            CiTargetOs::Macos => "  tags:\n    - macos\n",
+            CiTargetOs::Windows => "  tags:\n    - windows\n",
+        };
+        let wf_var = match os {
+            CiTargetOs::Linux | CiTargetOs::Macos => "\"${KAT0_WORKFLOW}\"",
+            CiTargetOs::Windows => "$env:KAT0_WORKFLOW",
+        };
+        let check_line = if options.check_portable {
+            format!("    - kat0-pipeline check --strict-portable {wf_var}\n")
+        } else {
+            String::new()
+        };
 
-    if options.shards == 1 {
-        yaml.push_str(
-            "\nkat0_pipeline:\n  stage: verify\n  extends: .kat0_install\n  script:\n    - kat0-pipeline exec --ui terminal --output-dir kat0-report --junit kat0-report/junit.xml \"${KAT0_WORKFLOW}\"\n  artifacts:\n    when: always\n    paths:\n      - kat0-report/index.html\n      - kat0-report/snapshot.json\n      - kat0-report/junit.xml\n    reports:\n      junit: kat0-report/junit.xml\n",
-        );
-    } else {
-        let _ = write!(
-            yaml,
-            "\nkat0_shard:\n  stage: verify\n  extends: .kat0_install\n  parallel: {}\n  script:\n    - kat0-pipeline exec --ui terminal --no-html --shard \"${{CI_NODE_INDEX}}/${{CI_NODE_TOTAL}}\" --shard-strategy \"{strategy}\" --output-dir \"kat0-shards/shard-${{CI_NODE_INDEX}}\" \"${{KAT0_WORKFLOW}}\"\n  artifacts:\n    when: always\n    paths:\n      - kat0-shards/shard-*/snapshot.json\n\nkat0_merge:\n  stage: merge\n  extends: .kat0_install\n  needs:\n    - job: kat0_shard\n      artifacts: true\n  when: always\n  script:\n    - kat0-pipeline merge --output-dir kat0-report --junit kat0-report/junit.xml kat0-shards/shard-*/snapshot.json\n  artifacts:\n    when: always\n    paths:\n      - kat0-report/index.html\n      - kat0-report/snapshot.json\n      - kat0-report/junit.xml\n    reports:\n      junit: kat0-report/junit.xml\n",
-            options.shards
-        );
+        if options.shards == 1 {
+            let _ = write!(
+                yaml,
+                "\nkat0_pipeline{suffix}:\n  stage: verify\n{tags_block}  extends: {tpl}\n  script:\n{check_line}    - kat0-pipeline exec --ui terminal{digest_arg} --output-dir kat0-report --junit kat0-report/junit.xml {wf_var}\n  artifacts:\n    when: always\n    paths:\n      - kat0-report/index.html\n      - kat0-report/snapshot.json\n      - kat0-report/junit.xml\n    reports:\n      junit: kat0-report/junit.xml\n"
+            );
+        } else {
+            let shard_spec = match os {
+                CiTargetOs::Linux | CiTargetOs::Macos => "\"${CI_NODE_INDEX}/${CI_NODE_TOTAL}\"",
+                CiTargetOs::Windows => "\"$($env:CI_NODE_INDEX)/$($env:CI_NODE_TOTAL)\"",
+            };
+            let shard_out = match os {
+                CiTargetOs::Linux | CiTargetOs::Macos => "\"kat0-shards/shard-${CI_NODE_INDEX}\"",
+                CiTargetOs::Windows => "\"kat0-shards/shard-$($env:CI_NODE_INDEX)\"",
+            };
+            let merge_inputs = match os {
+                CiTargetOs::Linux | CiTargetOs::Macos => "kat0-shards/shard-*/snapshot.json",
+                CiTargetOs::Windows => {
+                    "(Get-ChildItem kat0-shards/shard-*/snapshot.json | ForEach-Object { $_.FullName })"
+                }
+            };
+            let _ = write!(
+                yaml,
+                "\nkat0_shard{suffix}:\n  stage: verify\n{tags_block}  extends: {tpl}\n  parallel: {}\n  script:\n{check_line}    - kat0-pipeline exec --ui terminal --no-html{digest_arg} --shard {shard_spec} --shard-strategy \"{strategy}\" --output-dir {shard_out} {wf_var}\n  artifacts:\n    when: always\n    paths:\n      - kat0-shards/shard-*/snapshot.json\n\nkat0_merge{suffix}:\n  stage: merge\n{tags_block}  extends: {tpl}\n  needs:\n    - job: kat0_shard{suffix}\n      artifacts: true\n  when: always\n  script:\n    - kat0-pipeline merge --output-dir kat0-report --junit kat0-report/junit.xml {merge_inputs}\n  artifacts:\n    when: always\n    paths:\n      - kat0-report/index.html\n      - kat0-report/snapshot.json\n      - kat0-report/junit.xml\n    reports:\n      junit: kat0-report/junit.xml\n",
+                options.shards
+            );
+        }
     }
 
     yaml
+}
+
+fn gitlab_install_template_name(os: CiTargetOs, multi_os: bool) -> String {
+    if !multi_os && os == CiTargetOs::Linux {
+        ".kat0_install".to_owned()
+    } else {
+        format!(".kat0_install_{}", os.as_str())
+    }
+}
+
+fn gitlab_unix_install_template(name: &str, is_macos: bool, pinned_sha: bool) -> String {
+    let arch_case = if is_macos {
+        "    - case \"$(uname -m)\" in arm64|aarch64) target=\"aarch64-apple-darwin\" ;; x86_64) target=\"x86_64-apple-darwin\" ;; *) echo \"Unsupported macOS arch: $(uname -m)\" >&2; exit 1 ;; esac"
+    } else {
+        "    - case \"$(uname -m)\" in x86_64) target=\"x86_64-unknown-linux-gnu\" ;; aarch64|arm64) target=\"aarch64-unknown-linux-gnu\" ;; *) echo \"Unsupported Linux arch: $(uname -m)\" >&2; exit 1 ;; esac"
+    };
+    let checksum_tool = if is_macos {
+        "shasum -a 256 -c -"
+    } else {
+        "sha256sum -c -"
+    };
+    let verify_cmd = if pinned_sha {
+        format!("    - printf '%s  %s\\n' \"${{KAT0_SHA256}}\" \"${{archive}}\" | {checksum_tool}")
+    } else {
+        format!(
+            "    - curl -fsSL \"${{base_url}}/SHA256SUMS.txt\" -o SHA256SUMS.txt\n    - grep \" ${{archive}}$\" SHA256SUMS.txt | {checksum_tool}"
+        )
+    };
+    format!(
+        "\n{name}:\n  before_script:\n    - set -euo pipefail\n{arch_case}\n    - archive=\"kat0-pipeline-v${{KAT0_VERSION}}-${{target}}.tar.gz\"\n    - base_url=\"https://github.com/${{KAT0_REPO}}/releases/download/v${{KAT0_VERSION}}\"\n    - tmpdir=\"$(mktemp -d)\"\n    - curl -fsSL \"${{base_url}}/${{archive}}\" -o \"${{tmpdir}}/${{archive}}\"\n    - cd \"${{tmpdir}}\"\n{verify_cmd}\n    - tar -xzf \"${{archive}}\" kat0-pipeline\n    - install -m 0755 kat0-pipeline /usr/local/bin/kat0-pipeline\n    - cd \"${{CI_PROJECT_DIR}}\"\n    - rm -rf \"${{tmpdir}}\"\n"
+    )
+}
+
+fn gitlab_windows_install_template(name: &str, pinned_sha: bool) -> String {
+    let expected_lines = if pinned_sha {
+        "    - $expected = $env:KAT0_SHA256.Trim().ToLowerInvariant()"
+    } else {
+        "    - Invoke-WebRequest -Uri \"$baseUrl/SHA256SUMS.txt\" -OutFile (Join-Path $tmpDir \"SHA256SUMS.txt\")\n    - $match = Select-String -Path (Join-Path $tmpDir \"SHA256SUMS.txt\") -Pattern ([regex]::Escape($archive) + '$') | Select-Object -First 1\n    - if (-not $match) { throw \"Archive $archive not found in SHA256SUMS.txt\" }\n    - $expected = ($match.Line.Trim() -split '\\s+')[0].ToLowerInvariant()"
+    };
+    format!(
+        "\n{name}:\n  before_script:\n    - $ErrorActionPreference = \"Stop\"\n    - $target = \"x86_64-pc-windows-msvc\"\n    - $archive = \"kat0-pipeline-v$($env:KAT0_VERSION)-$target.zip\"\n    - $baseUrl = \"https://github.com/$($env:KAT0_REPO)/releases/download/v$($env:KAT0_VERSION)\"\n    - $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) (\"kat0-\" + [System.Guid]::NewGuid().ToString(\"N\"))\n    - New-Item -ItemType Directory -Path $tmpDir | Out-Null\n    - $archivePath = Join-Path $tmpDir $archive\n    - Invoke-WebRequest -Uri \"$baseUrl/$archive\" -OutFile $archivePath\n{expected_lines}\n    - $actual = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()\n    - if ($actual -ne $expected) {{ throw \"SHA-256 mismatch for $archive\" }}\n    - Expand-Archive -Path $archivePath -DestinationPath $tmpDir -Force\n    - $env:Path = \"$tmpDir;$env:Path\"\n"
+    )
+}
+
+fn verify_sync_hint(provider: CiProvider, options: &CiExportOptions) -> String {
+    let mut cmd = format!("kat0-pipeline export-ci {}", provider.cli_flag());
+    if options.target_os != [CiTargetOs::Linux] {
+        let os_csv = options
+            .target_os
+            .iter()
+            .map(|os| os.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let _ = write!(cmd, " --os {os_csv}");
+    }
+    if options.shards > 1 {
+        let _ = write!(cmd, " --shards {}", options.shards);
+    }
+    if options.strict_digests {
+        cmd.push_str(" --strict-digests");
+    }
+    if options.check_portable && options.target_os.len() == 1 {
+        cmd.push_str(" --check-portable");
+    } else if !options.check_portable && options.target_os.len() > 1 {
+        cmd.push_str(" --no-check-portable");
+    }
+    cmd.push_str(" --check");
+    cmd
 }
 
 fn validate_semver_tag(version: &str) -> Result<(), EngineError> {
@@ -603,5 +1117,136 @@ mod tests {
         bad_ver.kat0_version = "0.9.0".into();
         bad_ver.binary_sha256 = Some("not-hex".into());
         assert!(export_ci_yaml(&doc, CiProvider::Gitlab, &bad_ver).is_err());
+
+        let mut empty_os = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+        empty_os.target_os.clear();
+        assert!(export_ci_yaml(&doc, CiProvider::Github, &empty_os).is_err());
+
+        let mut dup_os = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+        dup_os.target_os = vec![CiTargetOs::Linux, CiTargetOs::Linux];
+        assert!(export_ci_yaml(&doc, CiProvider::Github, &dup_os).is_err());
+
+        let mut multi_sha = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+        multi_sha.target_os = vec![CiTargetOs::Linux, CiTargetOs::Windows];
+        multi_sha.binary_sha256 = Some("a".repeat(64));
+        let err = export_ci_yaml(&doc, CiProvider::Github, &multi_sha).unwrap_err();
+        assert!(err.to_string().contains("SHA256SUMS.txt"));
+    }
+
+    #[test]
+    fn exports_multi_os_github_and_gitlab_wrappers_with_native_sha256_and_portability_check() {
+        for os in CiTargetOs::ALL {
+            assert_eq!(CiTargetOs::parse(os.as_str()).unwrap(), os);
+        }
+        assert_eq!(CiTargetOs::parse("darwin").unwrap(), CiTargetOs::Macos);
+        assert!(CiTargetOs::parse("freebsd").is_err());
+
+        let doc = WorkflowDoc::parse_toml(&render_init_template(InitTemplate::Rust)).unwrap();
+
+        let mut opts = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+        opts.target_os = vec![CiTargetOs::Linux, CiTargetOs::Windows, CiTargetOs::Macos];
+        opts.check_portable = true;
+
+        let gh = export_ci_yaml(&doc, CiProvider::Github, &opts).unwrap();
+        assert!(gh.contains("os: [ubuntu-latest, windows-latest, macos-latest]"));
+        assert!(gh.contains("runs-on: ${{ matrix.os }}"));
+        assert!(gh.contains("if: runner.os == 'Linux'"));
+        assert!(gh.contains("if: runner.os == 'macOS'"));
+        assert!(gh.contains("if: runner.os == 'Windows'"));
+        assert!(gh.contains("sha256sum -c -"));
+        assert!(gh.contains("shasum -a 256 -c -"));
+        assert!(gh.contains("Get-FileHash -Path $archivePath -Algorithm SHA256"));
+        assert!(gh.contains("x86_64-pc-windows-msvc"));
+        assert!(gh.contains("aarch64-apple-darwin"));
+        assert!(gh.contains("kat0-pipeline check --strict-portable \"${KAT0_WORKFLOW}\""));
+        assert!(gh.contains("kat0-pipeline check --strict-portable $env:KAT0_WORKFLOW"));
+        assert!(gh.contains("name: kat0-pipeline-report-${{ matrix.os }}"));
+
+        // Sharded multi-OS GitHub wrapper isolates shard artifacts per OS.
+        opts.shards = 2;
+        let gh_sharded = export_ci_yaml(&doc, CiProvider::Github, &opts).unwrap();
+        assert!(gh_sharded.contains("name: kat0-shard-${{ matrix.os }}-${{ matrix.shard }}"));
+        assert!(gh_sharded.contains("pattern: kat0-shard-${{ matrix.os }}-*"));
+
+        // Multi-OS GitLab wrapper generates per-OS templates and jobs.
+        let gl = export_ci_yaml(&doc, CiProvider::Gitlab, &opts).unwrap();
+        assert!(gl.contains(".kat0_install_linux:"));
+        assert!(gl.contains(".kat0_install_macos:"));
+        assert!(gl.contains(".kat0_install_windows:"));
+        assert!(gl.contains("kat0_shard_linux:"));
+        assert!(gl.contains("kat0_shard_macos:"));
+        assert!(gl.contains("kat0_shard_windows:"));
+        assert!(gl.contains("kat0_merge_windows:"));
+        assert!(gl.contains("Get-FileHash -Path $archivePath -Algorithm SHA256"));
+        assert!(gl.contains("shasum -a 256 -c -"));
+
+        // Single-OS Windows with pinned SHA-256 is accepted.
+        let mut win_only = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+        win_only.target_os = vec![CiTargetOs::Windows];
+        win_only.binary_sha256 = Some("b".repeat(64));
+        let gh_win = export_ci_yaml(&doc, CiProvider::Github, &win_only).unwrap();
+        assert!(gh_win.contains("runs-on: windows-latest"));
+        assert!(gh_win.contains("$env:KAT0_SHA256"));
+        assert!(!gh_win.contains("if: runner.os =="));
+    }
+
+    #[test]
+    fn auto_propagates_strict_digests_for_pinned_sandbox_and_service_workflows() {
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let sandbox_toml = format!(
+            r#"
+schema_version = 1
+title = "Pinned Sandbox"
+
+[sandbox]
+backend = "podman"
+image = "docker.io/library/alpine:3.21"
+image_digest = "{digest}"
+
+[jobs.verify]
+title = "Verify"
+steps = [{{ id = "s1", title = "Step", command = ["echo", "ok"] }}]
+"#
+        );
+        let sandbox_doc = WorkflowDoc::parse_toml(&sandbox_toml).unwrap();
+        assert!(workflow_has_pinned_digests(&sandbox_doc));
+
+        let opts = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+        let gh = export_ci_yaml(&sandbox_doc, CiProvider::Github, &opts).unwrap();
+        assert!(gh.contains("--strict-digests"));
+        let gl = export_ci_yaml(&sandbox_doc, CiProvider::Gitlab, &opts).unwrap();
+        assert!(gl.contains("--strict-digests"));
+
+        // Pinned service container digest also triggers --strict-digests automatically.
+        let svc_toml = format!(
+            r#"
+schema_version = 1
+title = "Pinned Service"
+
+[jobs.db_test]
+title = "DB Test"
+steps = [{{ id = "s1", title = "Step", command = ["echo", "ok"] }}]
+
+[jobs.db_test.services.redis]
+image = "docker.io/library/redis:7-alpine"
+image_digest = "{digest}"
+ports = [6379]
+"#
+        );
+        let svc_doc = WorkflowDoc::parse_toml(&svc_toml).unwrap();
+        assert!(workflow_has_pinned_digests(&svc_doc));
+        let gh_svc = export_ci_yaml(&svc_doc, CiProvider::Github, &opts).unwrap();
+        assert!(gh_svc.contains("--strict-digests"));
+
+        // Unpinned workflow does not emit --strict-digests unless explicitly requested.
+        let plain_doc = WorkflowDoc::parse_toml(&render_init_template(InitTemplate::Rust)).unwrap();
+        assert!(!workflow_has_pinned_digests(&plain_doc));
+        let gh_plain = export_ci_yaml(&plain_doc, CiProvider::Github, &opts).unwrap();
+        assert!(!gh_plain.contains("--strict-digests"));
+
+        let mut forced = opts;
+        forced.strict_digests = true;
+        let gh_forced = export_ci_yaml(&plain_doc, CiProvider::Github, &forced).unwrap();
+        assert!(gh_forced.contains("--strict-digests"));
     }
 }

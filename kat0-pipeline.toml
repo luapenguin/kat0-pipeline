@@ -1,0 +1,36 @@
+# kat0-pipeline self-verification workflow (dogfooding)
+# Portability check: kat0-pipeline check --strict-portable kat0-pipeline.toml
+# Local execution:   kat0-pipeline exec --output-dir target/kat0-dogfood kat0-pipeline.toml
+schema_version = 1
+title = "kat0-pipeline Workspace Verification"
+description = "Cross-platform dogfooding pipeline verifying formatting, workspace policy, embedded panel manifest, and core crates"
+workers = 2
+fail_fast = true
+default_timeout_ms = 300000
+
+[jobs.fmt]
+title = "Format check"
+stage = "Quality"
+paths = ["Cargo.toml", "Cargo.lock", "**/*.rs"]
+steps = [
+  { id = "rustfmt", title = "cargo fmt --check", command = ["cargo", "fmt", "--all", "--", "--check"] },
+]
+
+[jobs.policy]
+title = "Policy and panel manifest"
+stage = "Quality"
+paths = ["Cargo.toml", "Cargo.lock", "**/*.rs", "server/assets/**"]
+steps = [
+  { id = "check-policy", title = "Verify SPDX headers and crate layer boundaries", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "check-policy"] },
+  { id = "verify-manifest", title = "Verify embedded panel asset manifest", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "verify-panel", "--manifest-only"] },
+]
+
+[jobs.test-core]
+title = "Core unit tests"
+stage = "Verify"
+needs = ["fmt", "policy"]
+paths = ["Cargo.toml", "Cargo.lock", "protocol/**", "engine/**"]
+steps = [
+  { id = "test-protocol", title = "Test kat0-pipeline-protocol", command = ["cargo", "test", "--locked", "-p", "kat0-pipeline-protocol"] },
+  { id = "test-engine", title = "Test kat0-pipeline-engine", command = ["cargo", "test", "--locked", "-p", "kat0-pipeline-engine"] },
+]

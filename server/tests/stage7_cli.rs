@@ -93,6 +93,53 @@ fn cli_init_export_ci_and_check_end_to_end() {
         "export-ci --gitlab --check failed: {}",
         String::from_utf8_lossy(&gl_check.stderr)
     );
+
+    // 4. Multi-OS `export-ci --github --os linux,windows,macos --strict-digests` round-trip.
+    let multi_out = root.join(".github/workflows/kat0-multi-os.yml");
+    let multi_export = Command::new(kat0_bin())
+        .current_dir(root)
+        .args([
+            "export-ci",
+            "--github",
+            "--os",
+            "linux,windows,macos",
+            "--strict-digests",
+            "--out",
+            multi_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        multi_export.status.success(),
+        "multi-os export-ci failed: {}",
+        String::from_utf8_lossy(&multi_export.stderr)
+    );
+    let multi_yaml = fs::read_to_string(&multi_out).unwrap();
+    assert!(multi_yaml.contains("os: [ubuntu-latest, windows-latest, macos-latest]"));
+    assert!(multi_yaml.contains("--strict-digests"));
+    assert!(multi_yaml.contains("kat0-pipeline check --strict-portable"));
+    assert!(multi_yaml.contains("Get-FileHash"));
+    assert!(multi_yaml.contains("shasum -a 256 -c -"));
+
+    let multi_check = Command::new(kat0_bin())
+        .current_dir(root)
+        .args([
+            "export-ci",
+            "--github",
+            "--os",
+            "linux,windows,macos",
+            "--strict-digests",
+            "--out",
+            multi_out.to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        multi_check.status.success(),
+        "multi-os export-ci --check failed: {}",
+        String::from_utf8_lossy(&multi_check.stderr)
+    );
 }
 
 #[test]

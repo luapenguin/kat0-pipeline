@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- `kat0-pipeline-engine` & `kat0-pipeline` CLI (`export-ci`):
+  - Added `CiTargetOs` (`linux`, `macos`, `windows`) and `--os <LIST>` multi-OS matrix generation for both GitHub Actions and GitLab CI with native SHA-256 verification matching release archives (`sha256sum` on Linux, `shasum -a 256` on macOS, PowerShell `Get-FileHash -Algorithm SHA256` + `Expand-Archive` on Windows) and isolated per-OS artifact names.
+  - Added automatic `--strict-digests` propagation (via `workflow_has_pinned_digests`) whenever a workflow pins `image_digest` (or `@sha256:`) on `[sandbox]` or `[jobs.<id>.services.<name>]`, plus explicit `--strict-digests`, `--check-portable`, and `--no-check-portable` options.
+- Workspace dogfooding & CI:
+  - Added root `kat0-pipeline.toml` verified with `kat0-pipeline check --strict-portable` (0 portability issues) and a real `dogfood` matrix job (`ubuntu-latest`, `windows-latest`) in `.github/workflows/ci.yml` executing `kat0-pipeline exec --json --output-dir ... --junit ... kat0-pipeline.toml` and asserting generated offline HTML, snapshot JSON, and JUnit XML artifacts.
+
+### Changed
+
+- Modularized `protocol/src/v3/reducer.rs` (2,958 LOC) into focused internal submodules under `protocol/src/v3/reducer/` (`mod.rs`, `transitions.rs`, `expand.rs`, `summary.rs`, `tests.rs`, `tests_quotas.rs`) preserving 100% of the public `kat0_pipeline_protocol::v3` API.
+- Expanded `fuzz/fuzz_targets/ingest_and_ci_export.rs` to fuzz `CiTargetOs::parse`, `workflow_has_pinned_digests`, and multi-OS `export_ci_yaml`.
+
 ## [0.16.0] - 2026-12-01
 
 ### Added

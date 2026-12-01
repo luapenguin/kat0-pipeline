@@ -77,8 +77,8 @@ pub use artifact::{
     validate_sha256_hex,
 };
 pub use ci_export::{
-    CiExportOptions, CiProvider, DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER, InitTemplate,
-    export_ci_yaml, render_init_template,
+    CiExportOptions, CiProvider, CiTargetOs, DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER,
+    InitTemplate, export_ci_yaml, render_init_template, workflow_has_pinned_digests,
 };
 pub use dag::{
     DagJobSpec, DagPlan, DagScheduler, DynamicExpansionOutcome, JobOutcome, ScheduleAction,

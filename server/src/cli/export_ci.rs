@@ -7,8 +7,8 @@ use std::{
 };
 
 use kat0_pipeline_engine::{
-    CiExportOptions, CiProvider, DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER, ShardStrategy,
-    WorkflowDoc, export_ci_yaml,
+    CiExportOptions, CiProvider, CiTargetOs, DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER,
+    ShardStrategy, WorkflowDoc, export_ci_yaml,
 };
 use kat0_pipeline_protocol::limits::{MAX_SHARDS, MAX_WORKFLOW_BYTES};
 
@@ -29,10 +29,14 @@ OPTIONS:
     --gitlab                    Generate/check .gitlab-ci.yml
     --workflow <PATH>           Repository-relative workflow path (default: kat0-pipeline.toml)
     --out <PATH>                Override output YAML file path
+    --os <LIST>                 Comma-separated target OS list: linux, macos, windows (default: linux)
     --shards <N>                Emit deterministic shard matrix + merge stage (1..=256, default: 1)
     --shard-strategy <MODE>     Shard strategy when --shards > 1: hash (default), round-robin, or duration
+    --strict-digests            Force --strict-digests in generated exec commands (auto-enabled if workflow pins digests)
+    --check-portable            Run `kat0-pipeline check --strict-portable` before exec (default: on when multiple --os)
+    --no-check-portable         Disable the `kat0-pipeline check --strict-portable` pre-check step
     --version <SEMVER>          Pin kat0-pipeline release version (default: current binary version)
-    --sha256 <HEX>              Pin 64-hex SHA-256 digest of the release tarball (optional)
+    --sha256 <HEX>              Pin 64-hex SHA-256 digest of a single-OS release archive (optional)
     --repo <OWNER/REPO>         Release repository slug (default: luapenguin/kat0-pipeline)
     --check                     Fail if the target YAML file is missing or out of sync (ideal for CI)
     --force                     Allow replacing an existing non-generated YAML file
@@ -50,8 +54,11 @@ pub(super) struct ExportCiCommand {
     pub(super) workflow_path: PathBuf,
     pub(super) workflow_rel_path: String,
     pub(super) output_path: PathBuf,
+    pub(super) target_os: Vec<CiTargetOs>,
     pub(super) shards: u16,
     pub(super) shard_strategy: ShardStrategy,
+    pub(super) strict_digests: bool,
+    pub(super) check_portable: bool,
     pub(super) kat0_version: String,
     pub(super) binary_sha256: Option<String>,
     pub(super) release_repo: String,
@@ -63,8 +70,11 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExportCi, String> {
     let mut provider: Option<CiProvider> = None;
     let mut workflow_path = PathBuf::from(DEFAULT_WORKFLOW_PATH);
     let mut output_path: Option<PathBuf> = None;
+    let mut target_os = vec![CiTargetOs::Linux];
     let mut shards: u16 = 1;
     let mut shard_strategy = ShardStrategy::ConsistentHash;
+    let mut strict_digests = false;
+    let mut check_portable_override: Option<bool> = None;
     let mut kat0_version = env!("CARGO_PKG_VERSION").to_owned();
     let mut binary_sha256: Option<String> = None;
     let mut release_repo = DEFAULT_RELEASE_REPO.to_owned();
@@ -104,6 +114,14 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExportCi, String> {
                 output_path = Some(PathBuf::from(value));
                 index += 2;
             }
+            Some("--os") => {
+                let raw = args
+                    .get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "Missing comma-separated OS list after --os".to_owned())?;
+                target_os = parse_target_os_list(raw)?;
+                index += 2;
+            }
             Some("--shards") => {
                 let raw = args
                     .get(index + 1)
@@ -127,6 +145,30 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExportCi, String> {
                     .ok_or_else(|| "Missing strategy after --shard-strategy".to_owned())?;
                 shard_strategy = ShardStrategy::parse(raw).map_err(|err| err.to_string())?;
                 index += 2;
+            }
+            Some("--strict-digests") => {
+                strict_digests = true;
+                index += 1;
+            }
+            Some("--check-portable") => {
+                if check_portable_override == Some(false) {
+                    return Err(
+                        "--check-portable and --no-check-portable cannot be used together"
+                            .to_owned(),
+                    );
+                }
+                check_portable_override = Some(true);
+                index += 1;
+            }
+            Some("--no-check-portable") => {
+                if check_portable_override == Some(true) {
+                    return Err(
+                        "--check-portable and --no-check-portable cannot be used together"
+                            .to_owned(),
+                    );
+                }
+                check_portable_override = Some(false);
+                index += 1;
             }
             Some("--version") => {
                 let raw = args
@@ -178,6 +220,12 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExportCi, String> {
     if check && force {
         return Err("--check and --force cannot be used together".to_owned());
     }
+    if binary_sha256.is_some() && target_os.len() > 1 {
+        return Err(
+            "--sha256 cannot be combined with multiple --os targets; omit --sha256 to verify each OS archive against SHA256SUMS.txt"
+                .to_owned(),
+        );
+    }
 
     let workflow_rel_path = workflow_rel_path_for_ci(&workflow_path)?;
     let output_path = output_path.unwrap_or_else(|| PathBuf::from(provider.default_output_path()));
@@ -188,19 +236,39 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExportCi, String> {
         ));
     }
 
+    let check_portable = check_portable_override.unwrap_or(target_os.len() > 1);
+
     Ok(ParsedExportCi::Command(ExportCiCommand {
         provider,
         workflow_path,
         workflow_rel_path,
         output_path,
+        target_os,
         shards,
         shard_strategy,
+        strict_digests,
+        check_portable,
         kat0_version,
         binary_sha256,
         release_repo,
         check,
         force,
     }))
+}
+
+fn parse_target_os_list(raw: &str) -> Result<Vec<CiTargetOs>, String> {
+    let mut parsed = Vec::new();
+    for entry in raw.split(',') {
+        let os = CiTargetOs::parse(entry).map_err(|err| err.to_string())?;
+        if parsed.contains(&os) {
+            return Err(format!("Duplicate OS {:?} in --os list", os.as_str()));
+        }
+        parsed.push(os);
+    }
+    if parsed.is_empty() {
+        return Err("--os must specify at least one operating system".to_owned());
+    }
+    Ok(parsed)
 }
 
 fn workflow_rel_path_for_ci(path: &Path) -> Result<String, String> {
@@ -228,6 +296,9 @@ pub(super) async fn execute(command: ExportCiCommand) -> RunResult {
         kat0_version: command.kat0_version.clone(),
         binary_sha256: command.binary_sha256.clone(),
         release_repo: command.release_repo.clone(),
+        target_os: command.target_os.clone(),
+        strict_digests: command.strict_digests,
+        check_portable: command.check_portable,
     };
     let expected_yaml = export_ci_yaml(&doc, command.provider, &export_opts)?;
 
@@ -407,22 +478,75 @@ mod tests {
         };
         assert_eq!(gh.provider, CiProvider::Github);
         assert_eq!(gh.shards, 4);
+        assert_eq!(gh.target_os, vec![CiTargetOs::Linux]);
+        assert!(!gh.strict_digests);
+        assert!(!gh.check_portable);
         assert_eq!(
             gh.output_path,
             PathBuf::from(".github/workflows/kat0-pipeline.yml")
         );
 
-        let ParsedExportCi::Command(gl) = parse(&os(&["--gitlab", "--check"])).unwrap() else {
+        let ParsedExportCi::Command(multi) = parse(&os(&[
+            "--github",
+            "--os",
+            "linux,windows,macos",
+            "--strict-digests",
+        ]))
+        .unwrap() else {
+            panic!("expected multi-os github command");
+        };
+        assert_eq!(
+            multi.target_os,
+            vec![CiTargetOs::Linux, CiTargetOs::Windows, CiTargetOs::Macos]
+        );
+        assert!(multi.strict_digests);
+        assert!(multi.check_portable);
+
+        let ParsedExportCi::Command(no_port) = parse(&os(&[
+            "--github",
+            "--os",
+            "linux,windows",
+            "--no-check-portable",
+        ]))
+        .unwrap() else {
+            panic!("expected no-check-portable command");
+        };
+        assert!(!no_port.check_portable);
+
+        let ParsedExportCi::Command(gl) =
+            parse(&os(&["--gitlab", "--check", "--check-portable"])).unwrap()
+        else {
             panic!("expected gitlab command");
         };
         assert_eq!(gl.provider, CiProvider::Gitlab);
         assert!(gl.check);
+        assert!(gl.check_portable);
         assert_eq!(gl.output_path, PathBuf::from(".gitlab-ci.yml"));
 
         assert!(parse(&os(&[])).is_err());
         assert!(parse(&os(&["--github", "--gitlab"])).is_err());
         assert!(parse(&os(&["--github", "--check", "--force"])).is_err());
         assert!(parse(&os(&["--github", "--shards", "0"])).is_err());
+        assert!(parse(&os(&["--github", "--os", "linux,linux"])).is_err());
+        assert!(parse(&os(&["--github", "--os", "plan9"])).is_err());
+        assert!(
+            parse(&os(&[
+                "--github",
+                "--os",
+                "linux,windows",
+                "--sha256",
+                &"a".repeat(64)
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(&os(&[
+                "--github",
+                "--check-portable",
+                "--no-check-portable"
+            ]))
+            .is_err()
+        );
         assert!(parse(&os(&["--github", "--unknown"])).is_err());
     }
 
@@ -441,9 +565,12 @@ mod tests {
             workflow_path: workflow_path.clone(),
             workflow_rel_path: "kat0-pipeline.toml".into(),
             output_path: gh_out.clone(),
+            target_os: vec![CiTargetOs::Linux, CiTargetOs::Windows],
             shards: 2,
             shard_strategy: ShardStrategy::ConsistentHash,
-            kat0_version: "0.9.0".into(),
+            strict_digests: false,
+            check_portable: true,
+            kat0_version: "0.16.0".into(),
             binary_sha256: None,
             release_repo: DEFAULT_RELEASE_REPO.into(),
             check: false,
@@ -452,14 +579,21 @@ mod tests {
         .await
         .unwrap();
 
+        let exported_gh = std::fs::read_to_string(&gh_out).unwrap();
+        assert!(exported_gh.contains("ubuntu-latest, windows-latest"));
+        assert!(exported_gh.contains("kat0-pipeline check --strict-portable"));
+
         execute(ExportCiCommand {
             provider: CiProvider::Github,
             workflow_path: workflow_path.clone(),
             workflow_rel_path: "kat0-pipeline.toml".into(),
             output_path: gh_out.clone(),
+            target_os: vec![CiTargetOs::Linux, CiTargetOs::Windows],
             shards: 2,
             shard_strategy: ShardStrategy::ConsistentHash,
-            kat0_version: "0.9.0".into(),
+            strict_digests: false,
+            check_portable: true,
+            kat0_version: "0.16.0".into(),
             binary_sha256: None,
             release_repo: DEFAULT_RELEASE_REPO.into(),
             check: true,
@@ -477,9 +611,12 @@ mod tests {
             workflow_path: workflow_path.clone(),
             workflow_rel_path: "kat0-pipeline.toml".into(),
             output_path: gh_out.clone(),
+            target_os: vec![CiTargetOs::Linux, CiTargetOs::Windows],
             shards: 2,
             shard_strategy: ShardStrategy::ConsistentHash,
-            kat0_version: "0.9.0".into(),
+            strict_digests: false,
+            check_portable: true,
+            kat0_version: "0.16.0".into(),
             binary_sha256: None,
             release_repo: DEFAULT_RELEASE_REPO.into(),
             check: true,
@@ -496,9 +633,12 @@ mod tests {
             workflow_path: workflow_path.clone(),
             workflow_rel_path: "kat0-pipeline.toml".into(),
             output_path: gl_out.clone(),
+            target_os: vec![CiTargetOs::Linux],
             shards: 1,
             shard_strategy: ShardStrategy::ConsistentHash,
-            kat0_version: "0.9.0".into(),
+            strict_digests: false,
+            check_portable: false,
+            kat0_version: "0.16.0".into(),
             binary_sha256: None,
             release_repo: DEFAULT_RELEASE_REPO.into(),
             check: false,
@@ -517,9 +657,12 @@ mod tests {
             workflow_path: workflow_path.clone(),
             workflow_rel_path: "kat0-pipeline.toml".into(),
             output_path: gl_out.clone(),
+            target_os: vec![CiTargetOs::Linux],
             shards: 1,
             shard_strategy: ShardStrategy::ConsistentHash,
-            kat0_version: "0.9.0".into(),
+            strict_digests: false,
+            check_portable: false,
+            kat0_version: "0.16.0".into(),
             binary_sha256: None,
             release_repo: DEFAULT_RELEASE_REPO.into(),
             check: false,
@@ -532,9 +675,12 @@ mod tests {
             workflow_path,
             workflow_rel_path: "kat0-pipeline.toml".into(),
             output_path: gl_out,
+            target_os: vec![CiTargetOs::Linux],
             shards: 1,
             shard_strategy: ShardStrategy::ConsistentHash,
-            kat0_version: "0.9.0".into(),
+            strict_digests: false,
+            check_portable: false,
+            kat0_version: "0.16.0".into(),
             binary_sha256: None,
             release_repo: DEFAULT_RELEASE_REPO.into(),
             check: true,
