@@ -5,13 +5,21 @@
 use std::collections::BTreeMap;
 
 use kat0_pipeline_engine::{
-    SandboxInvocationPlan, SandboxMountRequest, SandboxSpec, validate_sandbox_digest,
+    OciRuntimeName, SandboxBackend, SandboxDriverAction, SandboxDriverManifest,
+    SandboxDriverRequest, SandboxDriverResponse, SandboxInvocationPlan, SandboxMountRequest,
+    SandboxSpec, validate_sandbox_cli, validate_sandbox_digest,
 };
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = validate_sandbox_digest(text);
+        let _ = validate_sandbox_cli(text);
+        let _ = OciRuntimeName::parse(text);
+        let _ = SandboxDriverManifest::parse_toml(text);
+        let _ = SandboxDriverManifest::parse_json(text);
+        let _ = SandboxDriverRequest::decode_line(text);
+        let _ = SandboxDriverResponse::decode_line(text);
 
         let parsed = toml::from_str::<SandboxSpec>(text)
             .ok()
@@ -39,7 +47,17 @@ fuzz_target!(|data: &[u8]| {
                 strict_digests: false,
             };
 
-            if let Ok(plan) = SandboxInvocationPlan::build(&spec, &req) {
+            if spec.backend == SandboxBackend::External {
+                if let Ok(rpc_req) = SandboxDriverRequest::from_mount_request(
+                    SandboxDriverAction::Run,
+                    &spec,
+                    &req,
+                ) && let Ok(encoded) = rpc_req.encode_line()
+                {
+                    // Security invariant: secret values must NEVER appear in RPC JSON.
+                    assert!(!encoded.contains("secret-value"));
+                }
+            } else if let Ok(plan) = SandboxInvocationPlan::build(&spec, &req) {
                 // Security invariant: secret values must NEVER appear in argv.
                 assert!(plan.args.iter().all(|arg| !arg.contains("secret-value")));
             }

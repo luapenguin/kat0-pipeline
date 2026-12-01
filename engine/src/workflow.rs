@@ -19,7 +19,7 @@ use crate::{
     matrix::{DynamicMatrixPayload, MatrixSpec, interpolate_matrix, parse_from_output_ref},
     retry::{BackoffStrategy, RetryBudget, RetryPolicy},
     reusable::{WorkflowInputSpec, WorkflowOutputSpec},
-    sandbox::SandboxSpec,
+    sandbox::{ExternalSandboxDriverConfig, SandboxBackend, SandboxSpec},
     sha256,
 };
 
@@ -227,6 +227,9 @@ pub struct WorkflowDoc {
     /// Pinned external process adapters declared for steps using `adapter = "<name>"`.
     #[serde(default)]
     pub adapters: BTreeMap<String, ExternalAdapterConfig>,
+    /// Pinned external sandbox drivers declared for jobs using `backend = "external"`.
+    #[serde(default)]
+    pub sandbox_drivers: BTreeMap<String, ExternalSandboxDriverConfig>,
     /// Optional default ephemeral sandbox profile applied to jobs unless overridden per job.
     #[serde(default)]
     pub sandbox: Option<SandboxSpec>,
@@ -317,6 +320,8 @@ pub struct DynamicJobTemplate {
     pub default_timeout_ms: Option<u64>,
     /// Pinned external adapters declared on the parent workflow.
     pub adapters: BTreeMap<String, ExternalAdapterConfig>,
+    /// Pinned external sandbox drivers declared on the parent workflow.
+    pub sandbox_drivers: BTreeMap<String, ExternalSandboxDriverConfig>,
     /// Workflow-level default sandbox profile inherited when the template omits `sandbox`.
     pub default_sandbox: Option<SandboxSpec>,
 }
@@ -371,6 +376,7 @@ impl DynamicJobTemplate {
                 &self.workflow_env,
                 self.default_timeout_ms,
                 &self.adapters,
+                &self.sandbox_drivers,
                 self.default_sandbox.as_ref(),
             )?;
             dag_specs.push(dag_spec);
@@ -455,6 +461,8 @@ pub struct CompiledWorkflow {
     pub env: BTreeMap<String, String>,
     /// Validated pinned external process adapters referenced by steps.
     pub adapters: BTreeMap<String, ExternalAdapterConfig>,
+    /// Validated pinned external sandbox drivers referenced by `backend = "external"` jobs.
+    pub sandbox_drivers: BTreeMap<String, ExternalSandboxDriverConfig>,
     /// Compiled execution details keyed by job ID.
     pub jobs: BTreeMap<String, CompiledJob>,
     /// Validated dynamic matrix templates (`matrix.from_output`) keyed by template ID.
@@ -701,8 +709,16 @@ impl WorkflowDoc {
         if self.jobs.is_empty() {
             return Err(EngineError::new("Workflow must define at least one job"));
         }
+        for (driver_name, driver_cfg) in &self.sandbox_drivers {
+            driver_cfg.validate(driver_name)?;
+        }
         if let Some(default_sandbox) = &self.sandbox {
             default_sandbox.validate(false)?;
+            validate_external_sandbox_driver_ref(
+                "workflow",
+                default_sandbox,
+                &self.sandbox_drivers,
+            )?;
         }
         for (adapter_name, adapter_cfg) in &self.adapters {
             if builtin_adapter_manifest(adapter_name).is_some() {
@@ -833,6 +849,7 @@ impl WorkflowDoc {
                 &self.env,
                 self.default_timeout_ms,
                 &self.adapters,
+                &self.sandbox_drivers,
                 self.sandbox.as_ref(),
             )?;
             dag_specs.push(dag_spec);
@@ -885,6 +902,7 @@ impl WorkflowDoc {
                     workflow_env: self.env.clone(),
                     default_timeout_ms: self.default_timeout_ms,
                     adapters: self.adapters.clone(),
+                    sandbox_drivers: self.sandbox_drivers.clone(),
                     default_sandbox: self.sandbox.clone(),
                 },
             );
@@ -904,6 +922,7 @@ impl WorkflowDoc {
             vars: self.vars.clone(),
             env: self.env.clone(),
             adapters: self.adapters.clone(),
+            sandbox_drivers: self.sandbox_drivers.clone(),
             jobs: compiled_jobs,
             dynamic_templates,
         })
@@ -924,6 +943,7 @@ fn compile_concrete_job(
     workflow_env: &BTreeMap<String, String>,
     default_timeout_ms: Option<u64>,
     adapters: &BTreeMap<String, ExternalAdapterConfig>,
+    sandbox_drivers: &BTreeMap<String, ExternalSandboxDriverConfig>,
     default_sandbox: Option<&SandboxSpec>,
 ) -> Result<(DagJobSpec, CompiledJob), EngineError> {
     if job.steps.is_empty() {
@@ -997,6 +1017,7 @@ fn compile_concrete_job(
         *digest = interpolate_matrix(digest, matrix_vals);
     }
     resolved_sandbox.validate(false)?;
+    validate_external_sandbox_driver_ref(job_id, &resolved_sandbox, sandbox_drivers)?;
     for dl in &artifacts.download {
         if !needs_set.contains(dl.from_job.as_str()) {
             return Err(EngineError::new(format!(
@@ -1099,6 +1120,27 @@ fn compile_concrete_job(
         steps: compiled_steps,
     };
     Ok((dag_spec, compiled_job))
+}
+
+fn validate_external_sandbox_driver_ref(
+    scope: &str,
+    sandbox: &SandboxSpec,
+    sandbox_drivers: &BTreeMap<String, ExternalSandboxDriverConfig>,
+) -> Result<(), EngineError> {
+    if sandbox.backend != SandboxBackend::External {
+        return Ok(());
+    }
+    let Some(driver) = sandbox.driver.as_deref() else {
+        return Err(EngineError::new(format!(
+            "Sandbox on {scope:?} uses `backend = \"external\"` without declaring `driver`"
+        )));
+    };
+    if !sandbox_drivers.contains_key(driver) {
+        return Err(EngineError::new(format!(
+            "Sandbox on {scope:?} references undeclared external sandbox driver {driver:?}; declare `[sandbox_drivers.{driver}]` with a pinned SHA-256"
+        )));
+    }
+    Ok(())
 }
 
 fn check_workflow_size(input: &str) -> Result<(), EngineError> {

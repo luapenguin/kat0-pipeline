@@ -119,6 +119,12 @@ pub const MAX_SANDBOX_DIGEST_BYTES: usize = 128;
 pub const MAX_SANDBOX_ENV_KEYS: usize = 64;
 /// Maximum number of command arguments passed to a sandboxed step invocation.
 pub const MAX_SANDBOX_ARGS: usize = 64;
+/// Maximum ASCII byte length for a validated OCI runtime plugin name (`[a-z0-9][a-z0-9._-]{0,31}`).
+pub const MAX_OCI_RUNTIME_BYTES: usize = 32;
+/// Maximum ASCII byte length for a validated OCI container engine CLI executable name.
+pub const MAX_SANDBOX_CLI_BYTES: usize = 64;
+/// Maximum byte size accepted for a sandbox driver manifest or external driver RPC JSON line (64 KiB).
+pub const MAX_SANDBOX_DRIVER_MANIFEST_BYTES: usize = 64 * 1024;
 /// Maximum number of dynamic `GraphExpanded` operations allowed within a single pipeline run.
 pub const MAX_DYNAMIC_EXPANSIONS_PER_RUN: usize = 16;
 /// Maximum dynamic graph expansion nesting depth (`1` means only static jobs may expand dynamic branches).

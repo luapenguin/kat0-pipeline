@@ -246,6 +246,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     let run_started_unix_ms = current_unix_ms();
     let run_id = format!("run-{run_started_unix_ms}");
     let external_adapters = Arc::new(workflow.adapters.clone());
+    let external_sandbox_drivers = Arc::new(workflow.sandbox_drivers.clone());
     let (parent_run_id, mut selected_jobs) =
         resolve_rerun_selection(&options, &workflow, history_store.as_ref()).await?;
     if let Some(git_ref) = &options.changed_since {
@@ -360,6 +361,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
         json_output: options.json_output,
         sandbox_runner,
         external_adapters,
+        external_sandbox_drivers,
         artifact_store,
         secret_provider,
         redactor: Arc::clone(&redactor),

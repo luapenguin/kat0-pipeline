@@ -464,6 +464,9 @@ fn classify_rule(
                 "/dev/kvm",
                 "podman:",
                 "docker:",
+                "nerdctl:",
+                "finch:",
+                "sandbox driver",
             ],
         )
     {
@@ -471,7 +474,7 @@ fn classify_rule(
             "sandbox_runtime_error",
             FailureOrigin::EnvironmentIssue,
             format!("{label} failed inside the configured sandbox runtime"),
-            "The sandbox backend (Podman/Docker/MicroSandbox/Apptainer) failed to launch, pull the pinned image, or mount the ephemeral workspace."
+            "The sandbox backend (OCI engine / MicroSandbox / Apptainer / external driver) failed to launch, verify, pull the pinned image, or mount the ephemeral workspace."
                 .to_owned(),
             vec![
                 "Verify the configured sandbox runtime CLI is installed and reachable on this host."

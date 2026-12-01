@@ -11,8 +11,8 @@ use std::{
 };
 
 use kat0_pipeline_engine::{
-    ArtifactDescriptor, CompiledJob, EvalContext, ExternalAdapterConfig, JobOutcome,
-    SecretAuditRecord, SecretRedactor,
+    ArtifactDescriptor, CompiledJob, EvalContext, ExternalAdapterConfig,
+    ExternalSandboxDriverConfig, JobOutcome, SecretAuditRecord, SecretRedactor,
 };
 use kat0_pipeline_protocol::{
     model::{FailureKind as ProtocolFailureKind, SkipReason},
@@ -45,6 +45,7 @@ pub(super) struct JobRuntimeContext {
     pub(super) json_output: bool,
     pub(super) sandbox_runner: Arc<dyn SandboxRunner>,
     pub(super) external_adapters: Arc<BTreeMap<String, ExternalAdapterConfig>>,
+    pub(super) external_sandbox_drivers: Arc<BTreeMap<String, ExternalSandboxDriverConfig>>,
     pub(super) artifact_store: Option<Arc<LocalCasStore>>,
     pub(super) secret_provider: Arc<ChainedSecretProvider>,
     pub(super) redactor: Arc<Mutex<SecretRedactor>>,

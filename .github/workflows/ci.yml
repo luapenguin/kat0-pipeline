@@ -311,3 +311,24 @@ jobs:
 
       - name: Run pipeline_viewer Firefox E2E suite
         run: cargo test --locked -p kat0-pipeline-e2e --test pipeline_viewer -- --ignored
+
+  sandbox-oci-real:
+    name: Real OCI sandbox integration (Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sandbox-oci-real
+
+      - name: Pre-pull pinned Alpine OCI image
+        run: docker pull docker.io/library/alpine:3.21
+
+      - name: Run real OCI sandbox integration tests (non-ignored)
+        env:
+          KAT0_REAL_OCI_TEST: docker
+          KAT0_REAL_OCI_IMAGE: docker.io/library/alpine:3.21
+        run: cargo test --locked -p kat0-pipeline --test sandbox_oci_real -- --nocapture

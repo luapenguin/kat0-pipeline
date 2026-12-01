@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- `kat0-pipeline-protocol`:
+  - Added `MAX_OCI_RUNTIME_BYTES` (`32`), `MAX_SANDBOX_CLI_BYTES` (`64`), and `MAX_SANDBOX_DRIVER_MANIFEST_BYTES` (`64 KiB`) to `limits.rs`.
+- `kat0-pipeline-engine`:
+  - Introduced the pure Layer 1 `SandboxDriver` trait with decoupled `OciDriver`, `MicrosandboxDriver`, and `ApptainerDriver` implementations plus `builtin_sandbox_driver`.
+  - Added generic OCI engine support (`backend = "oci"` + validated `engine_cli` such as `podman`, `docker`, `nerdctl`, `finch`, `lima-nerdctl`) while preserving `podman` and `docker` presets.
+  - Added `SandboxDriverManifest`, `ExternalSandboxDriverConfig`, `SandboxDriverAction`, `SandboxDriverRequest`, and `SandboxDriverResponse` (with `[sandbox_drivers.<name>]` workflow support) for SHA-256-verified pluggable external microVM/sandbox drivers.
+- `kat0-pipeline` CLI (`server`) & CI:
+  - Added `server/src/sandbox/external.rs` enforcing workspace confinement, symlink rejection, constant-time SHA-256 verification of external sandbox driver binaries and manifests, redacted `stderr` capture, process-group isolation, and forced `cleanup` RPC on failure/timeout/cancellation.
+  - Added real OCI integration tests in `server/tests/sandbox_oci_real.rs` (non-ignored) and a dedicated `sandbox-oci-real` Docker job in `.github/workflows/ci.yml` verifying `--rm --read-only --network=none`, `/kat0-out/output.env`, CAS artifact extraction, real `stderr` diagnostics, and zero residual containers after success, failure, and `SIGINT` cancellation.
+
+### Changed
+
+- Replaced the closed `OciRuntime` enum with the validated `OciRuntimeName` newtype (`[a-z0-9][a-z0-9._-]{0,31}`, no leading `-`) so OCI runtimes including `krun`, `runsc`, `kata`, `youki`, `crun`, and `runc` work without recompiling.
+- Modularized `engine/src/sandbox.rs` into `engine/src/sandbox/{mod,drivers,manifest}.rs` and expanded `fuzz/fuzz_targets/sandbox_spec.rs` to cover `OciRuntimeName`, `validate_sandbox_cli`, `SandboxDriverManifest`, and external driver RPC envelopes.
+
 ## [0.14.0] - 2026-11-30
 
 ### Added

@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Opt-in ephemeral sandbox runner (`podman`, `docker`, `microsandbox`, `apptainer`) over isolated
-//! child processes with zero FFI `unsafe`, guaranteed cleanup on cancellation/failure, and
-//! SHA-256 verification of Apptainer `.sif` images.
+//! Opt-in ephemeral sandbox runner (OCI engines via `OciDriver`, `microsandbox`, `apptainer`,
+//! and SHA-256-verified external drivers) over isolated child processes with zero FFI `unsafe`,
+//! guaranteed cleanup on cancellation/failure, and SHA-256 verification.
+
+mod external;
+
+pub(crate) use self::external::run_external_sandbox_driver;
 
 use std::{
     fs,
@@ -29,7 +33,7 @@ use crate::{
     signal,
 };
 
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SIF_HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Runtime context supplied to [`SandboxRunner::run_step`].
@@ -229,7 +233,7 @@ impl SandboxRunner for ProcessSandboxRunner {
     }
 }
 
-fn store_captured_stderr(
+pub(super) fn store_captured_stderr(
     target: Option<&Mutex<Option<String>>>,
     redactor: &Arc<Mutex<SecretRedactor>>,
     raw: &str,
@@ -343,7 +347,7 @@ pub(crate) fn verify_and_resolve_sif(
     Ok(canonical_sif)
 }
 
-fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
+pub(super) fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
     let mut file = fs::File::open(path).map_err(|err| {
         format!(
             "Failed to open {} for SHA-256 verification: {err}",
@@ -367,7 +371,7 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
     Ok(hasher.finalize())
 }
 
-fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+pub(super) fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
     }
@@ -420,8 +424,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use kat0_pipeline_engine::{
-        OciRuntime, SandboxBackend, SandboxMountRequest, SandboxNetwork, SandboxSpec, SecretString,
-        sha256::digest as sha256_digest,
+        OciDriver, OciRuntimeName, SandboxBackend, SandboxDriver as _, SandboxMountRequest,
+        SandboxNetwork, SandboxSpec, SecretString, sha256::digest as sha256_digest,
     };
 
     use super::*;
@@ -509,7 +513,7 @@ mod tests {
 
         let spec = SandboxSpec {
             backend: SandboxBackend::Podman,
-            oci_runtime: OciRuntime::Krun,
+            oci_runtime: OciRuntimeName::parse("krun").unwrap(),
             image: Some("docker.io/library/alpine:3.21".to_owned()),
             image_digest: Some(format!("sha256:{}", "c".repeat(64))),
             network: SandboxNetwork::None,
@@ -517,6 +521,7 @@ mod tests {
             memory_mb: Some(256),
             read_only_workspace: true,
             ephemeral: true,
+            ..SandboxSpec::default()
         };
 
         // 1. Success path: runs, writes output, never exposes secret in argv.
@@ -533,7 +538,7 @@ mod tests {
             ]),
             strict_digests: true,
         };
-        let plan_ok = SandboxInvocationPlan::build(&spec, &req_ok).unwrap();
+        let plan_ok = OciDriver.build_plan(&spec, &req_ok).unwrap();
         let (_tx, mut rx) = watch::channel(false);
         let stderr_capture = Mutex::new(None);
         let ctx = SandboxExecContext {
@@ -559,7 +564,7 @@ mod tests {
         req_fail
             .env
             .insert("FAKE_MODE".to_owned(), "fail".to_owned());
-        let plan_fail = SandboxInvocationPlan::build(&spec, &req_fail).unwrap();
+        let plan_fail = OciDriver.build_plan(&spec, &req_fail).unwrap();
         let outcome_fail = runner.run_step(&plan_fail, &ctx, &mut rx).await;
         assert!(matches!(
             outcome_fail,
@@ -581,7 +586,7 @@ mod tests {
         req_cancel
             .env
             .insert("FAKE_MODE".to_owned(), "sleep".to_owned());
-        let plan_cancel = SandboxInvocationPlan::build(&spec, &req_cancel).unwrap();
+        let plan_cancel = OciDriver.build_plan(&spec, &req_cancel).unwrap();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -610,7 +615,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires local podman runtime and container image"]
     async fn real_podman_ephemeral_sandbox() {
-        run_real_oci_smoke(SandboxBackend::Podman, OciRuntime::Default).await;
+        run_real_oci_smoke(SandboxBackend::Podman, OciRuntimeName::default()).await;
     }
 
     /// Opt-in real runtime test: requires `podman` + `crun-krun` + `/dev/kvm` (Linux) or HVF (macOS).
@@ -618,7 +623,11 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires podman with crun-krun / libkrun and hardware virtualization"]
     async fn real_podman_krun_microvm_sandbox() {
-        run_real_oci_smoke(SandboxBackend::Podman, OciRuntime::Krun).await;
+        run_real_oci_smoke(
+            SandboxBackend::Podman,
+            OciRuntimeName::parse("krun").unwrap(),
+        )
+        .await;
     }
 
     /// Opt-in real runtime test: requires `docker` daemon running locally.
@@ -626,7 +635,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires local docker daemon and container image"]
     async fn real_docker_ephemeral_sandbox() {
-        run_real_oci_smoke(SandboxBackend::Docker, OciRuntime::Default).await;
+        run_real_oci_smoke(SandboxBackend::Docker, OciRuntimeName::default()).await;
     }
 
     /// Opt-in real runtime test: requires `msb` (MicroSandbox) installed locally.
@@ -634,7 +643,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires local microsandbox (msb) runtime"]
     async fn real_microsandbox_ephemeral_smoke() {
-        run_real_oci_smoke(SandboxBackend::Microsandbox, OciRuntime::Default).await;
+        run_real_oci_smoke(SandboxBackend::Microsandbox, OciRuntimeName::default()).await;
     }
 
     /// Opt-in real runtime test: requires `apptainer` and `KAT0_TEST_SIF` pointing to a local `.sif`.
@@ -685,7 +694,7 @@ mod tests {
         assert!(matches!(outcome, StepRunOutcome::Passed));
     }
 
-    async fn run_real_oci_smoke(backend: SandboxBackend, runtime: OciRuntime) {
+    async fn run_real_oci_smoke(backend: SandboxBackend, runtime: OciRuntimeName) {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         let out_dir = dir.path().join("out");
