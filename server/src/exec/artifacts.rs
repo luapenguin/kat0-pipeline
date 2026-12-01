@@ -97,20 +97,31 @@ pub(super) fn download_job_artifacts(
                 return Err(ProtocolFailureKind::Startup);
             }
         };
-        if let Err(err) = store.download_to_workspace(&desc, cwd, &dl.into) {
-            let msg = format!(
-                "Failed to download artifact {:?} into {:?} for job {:?}: {err}",
-                dl.name, dl.into, job.id
-            );
-            eprintln!("[kat0-pipeline] {msg}");
-            record_step_error_note(
-                &runtime.step_error_notes,
-                &runtime.redactor,
-                &job.id,
-                None,
-                &msg,
-            );
-            return Err(ProtocolFailureKind::Startup);
+        match store.download_to_workspace(&desc, cwd, &dl.into) {
+            Ok(dest) => {
+                #[cfg(unix)]
+                if !job.sandbox.backend.is_native() {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644));
+                }
+                #[cfg(not(unix))]
+                let _ = dest;
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Failed to download artifact {:?} into {:?} for job {:?}: {err}",
+                    dl.name, dl.into, job.id
+                );
+                eprintln!("[kat0-pipeline] {msg}");
+                record_step_error_note(
+                    &runtime.step_error_notes,
+                    &runtime.redactor,
+                    &job.id,
+                    None,
+                    &msg,
+                );
+                return Err(ProtocolFailureKind::Startup);
+            }
         }
     }
     Ok(())
@@ -119,7 +130,7 @@ pub(super) fn download_job_artifacts(
 pub(super) fn upload_job_artifacts(
     job: &CompiledJob,
     cwd: &Path,
-    artifacts_dir: Option<&tempfile::TempDir>,
+    artifacts_dir: Option<&Path>,
     runtime: &JobRuntimeContext,
 ) -> Result<(), ProtocolFailureKind> {
     if job.artifacts.upload.is_empty() {
@@ -146,7 +157,6 @@ pub(super) fn upload_job_artifacts(
             .retention_days
             .map(|days| u64::from(days).saturating_mul(86_400));
         let upload_root = artifacts_dir
-            .map(tempfile::TempDir::path)
             .filter(|dir| dir.join(&up.path).exists())
             .unwrap_or(cwd);
         match store.upload_from_workspace(

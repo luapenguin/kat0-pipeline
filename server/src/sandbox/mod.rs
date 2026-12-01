@@ -281,6 +281,24 @@ pub(crate) fn restrict_dir_permissions(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates a bind-mounted exchange subdirectory (`out` / `art`) inside a private `0700` host
+/// staging parent directory.
+///
+/// The parent directory's `0700` mode keeps the exchange directory unreachable from other local
+/// host users, while setting `0777` on the child mount point allows container processes running
+/// under `--cap-drop=ALL` (without `CAP_DAC_OVERRIDE`, e.g. rootful Docker UID 0 or non-root
+/// image users) to write `/kat0-out/output.env` and `/kat0-artifacts/*` cleanly.
+pub(crate) fn prepare_sandbox_exchange_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let dir = parent.join(name);
+    fs::create_dir(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777))?;
+    }
+    Ok(dir)
+}
+
 /// Resolves an Apptainer `.sif` file confined inside `workspace_root`, rejecting symlinks and
 /// traversal, and verifying its streaming SHA-256 digest when `expected_hex` is supplied.
 pub(crate) fn verify_and_resolve_sif(
@@ -476,14 +494,25 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
-        let out_dir = dir.path().join("out");
-        let art_dir = dir.path().join("art");
         let log_file = dir.path().join("invocations.log");
         fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&out_dir).unwrap();
-        fs::create_dir_all(&art_dir).unwrap();
-        restrict_dir_permissions(&out_dir).unwrap();
-        restrict_dir_permissions(&art_dir).unwrap();
+        let staging = dir.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        restrict_dir_permissions(&staging).unwrap();
+        let out_dir = prepare_sandbox_exchange_dir(&staging, "out").unwrap();
+        let art_dir = prepare_sandbox_exchange_dir(&staging, "art").unwrap();
+        assert_eq!(
+            fs::metadata(&staging).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&out_dir).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        assert_eq!(
+            fs::metadata(&art_dir).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
 
         // Fake runtime script recording every invocation (both `run` and `rm -f` cleanup).
         let fake_runtime = dir.path().join("fake-podman.sh");

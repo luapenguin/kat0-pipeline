@@ -25,7 +25,7 @@ use tokio::{
     time::sleep,
 };
 
-use crate::sandbox::{SandboxRunner, restrict_dir_permissions};
+use crate::sandbox::{SandboxRunner, prepare_sandbox_exchange_dir, restrict_dir_permissions};
 
 use super::{
     WorkerMsg,
@@ -80,27 +80,25 @@ async fn run_compiled_job(
     tx: &mpsc::Sender<WorkerMsg>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> JobOutcome {
-    let output_dir = match tempfile::Builder::new().prefix("kat0-output-").tempdir() {
+    let staging_dir = match tempfile::Builder::new().prefix("kat0-job-").tempdir() {
         Ok(dir) => dir,
         Err(_) => return JobOutcome::failed(ProtocolFailureKind::Startup),
     };
-    if restrict_dir_permissions(output_dir.path()).is_err() {
+    if restrict_dir_permissions(staging_dir.path()).is_err() {
         return JobOutcome::failed(ProtocolFailureKind::Startup);
     }
-    let output_path = output_dir.path().join("output.env");
-
-    let artifacts_dir = if !job.sandbox.backend.is_native() {
-        let dir = match tempfile::Builder::new().prefix("kat0-art-").tempdir() {
-            Ok(dir) => dir,
-            Err(_) => return JobOutcome::failed(ProtocolFailureKind::Startup),
-        };
-        if restrict_dir_permissions(dir.path()).is_err() {
+    let (output_dir_path, artifacts_dir_path) = if !job.sandbox.backend.is_native() {
+        let Ok(out_dir) = prepare_sandbox_exchange_dir(staging_dir.path(), "out") else {
             return JobOutcome::failed(ProtocolFailureKind::Startup);
-        }
-        Some(dir)
+        };
+        let Ok(art_dir) = prepare_sandbox_exchange_dir(staging_dir.path(), "art") else {
+            return JobOutcome::failed(ProtocolFailureKind::Startup);
+        };
+        (out_dir, Some(art_dir))
     } else {
-        None
+        (staging_dir.path().to_path_buf(), None)
     };
+    let output_path = output_dir_path.join("output.env");
 
     let cwd = match &job.working_dir {
         Some(rel) => runtime.workspace_root.join(rel),
@@ -192,11 +190,8 @@ async fn run_compiled_job(
                     job.working_dir.as_deref(),
                     step,
                     attempt,
-                    output_dir.path(),
-                    artifacts_dir
-                        .as_ref()
-                        .map(tempfile::TempDir::path)
-                        .unwrap_or(output_dir.path()),
+                    &output_dir_path,
+                    artifacts_dir_path.as_deref().unwrap_or(&output_dir_path),
                     &job_secret_env,
                     runtime,
                     &mut cancel_rx,
@@ -276,7 +271,7 @@ async fn run_compiled_job(
         }
     }
 
-    if let Err(kind) = upload_job_artifacts(job, &cwd, artifacts_dir.as_ref(), runtime) {
+    if let Err(kind) = upload_job_artifacts(job, &cwd, artifacts_dir_path.as_deref(), runtime) {
         return JobOutcome::failed(kind);
     }
 
