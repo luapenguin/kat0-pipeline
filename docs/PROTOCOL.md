@@ -87,6 +87,9 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_EVENT_VALUE_BYTES` | `1,024` | Maximum UTF-8 byte length for an `event.*` value or path filter |
 | `MAX_WATCH_PATHS` | `64` | Maximum filesystem paths watched by `kat0-pipeline watch` |
 | `MAX_WATCH_ENTRIES` | `50,000` | Maximum directory entries scanned per poll cycle in `kat0-pipeline watch` |
+| `MAX_OCI_RUNTIME_BYTES` | `32` | Maximum ASCII byte length for a validated `OciRuntimeName` (`[a-z0-9][a-z0-9._-]*`) |
+| `MAX_SANDBOX_CLI_BYTES` | `64` | Maximum ASCII byte length for a validated OCI `engine_cli` binary name |
+| `MAX_SANDBOX_DRIVER_MANIFEST_BYTES` | `64 KiB` | Maximum byte size for a `SandboxDriverManifest` or external sandbox driver JSON-line RPC message |
 
 ---
 
@@ -370,9 +373,11 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
 
 - **Expression Context (`event.<KEY>`):**
   - `Condition` expressions may reference `event.<KEY>` (bounded by `MAX_EVENT_FIELDS = 32`, `MAX_EVENT_VALUE_BYTES = 1024`, control-character stripped), populated via `--event KEY=VALUE`, `--event-file <JSON>`, or `kat0-pipeline watch`.
-- **Ephemeral Sandbox Profiles (`[sandbox]` / `[jobs.<id>.sandbox]`, `v0.10`):**
-  - `backend`: `"native"` (default) | `"podman"` | `"docker"` | `"microsandbox"` | `"apptainer"`.
-  - Optional `oci_runtime` (`"krun"` | `"runsc"`), `image` (`<= MAX_SANDBOX_IMAGE_BYTES = 256`), `image_digest` (`sha256:<64-hex>`, mandatory under `--strict-digests`), `network` (`"none"` default | `"host"`), `read_only_workspace` (`true` default), `ephemeral` (`true` default).
+- **Ephemeral Sandbox Profiles (`[sandbox]` / `[jobs.<id>.sandbox]` / `[sandbox_drivers.<name>]`):**
+  - `backend`: `"native"` (default) | `"podman"` | `"docker"` | `"oci"` | `"microsandbox"` | `"apptainer"` | `"external"`.
+  - Generic OCI engines (`backend = "oci"` + validated `engine_cli` such as `podman`, `docker`, `nerdctl`, `finch`, `lima-nerdctl`) and extensible validated `oci_runtime` (`OciRuntimeName`: `[a-z0-9][a-z0-9._-]{0,31}`, e.g. `default`, `krun`, `runsc`, `kata`, `youki`, `crun`, `runc`).
+  - `image` (`<= MAX_SANDBOX_IMAGE_BYTES = 256`), `image_digest` (`sha256:<64-hex>`, mandatory under `--strict-digests`), `network` (`"none"` default | `"host"` | `"restricted"`), `read_only_workspace` (`true` default), `ephemeral` (`true` default).
+  - External sandbox drivers (`backend = "external"` + `driver = "<name>"` declared under `[sandbox_drivers.<name>]`): mandatory SHA-256 verification of the driver binary (and optional `SandboxDriverManifest`, `schema_version = 1`), bounded JSON-line RPC (`SandboxDriverRequest` / `SandboxDriverResponse`, `schema_version = 1`, `<= 64 KiB`, `env_keys` only — never secret values), and forced `cleanup` RPC on non-passed outcomes.
 - **Compact Pre-Flight Summary (`PreflightSummary`, `schema_version = 1`, `exec --json`):**
   - Single-line JSON emitted on `stdout` (`MAX_PREFLIGHT_SUMMARY_FAILURES = 64`, `MAX_DIAGNOSTICS_PER_RUN = 64`), with child step stdout redirected to `stderr` and all secrets redacted.
 - **SQLite Migration v3 (`job_runs` provenance):**
@@ -384,5 +389,6 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
   - Compact Pre-Flight Summary (`exec --json`): `schema_version = 1`
   - Reusable Workflow Lockfile (`.kat0/workflows.lock`): `schema_version = 1`
   - External Adapter RPC (`AdapterRequest` / `AdapterResponse`): `schema_version = 1`
+  - External Sandbox Driver Manifest & RPC (`SandboxDriverManifest`, `SandboxDriverRequest` / `SandboxDriverResponse`): `schema_version = 1`
   - SQLite `HistoryStore`: `HISTORY_SCHEMA_VERSION = 3` (forward-migrated automatically)
   - These versions describe the current implementation, not a stability freeze. `#[serde(default)]` can let a newer reader accept older payloads that omit a field, but an older reader using `#[serde(deny_unknown_fields)]` can reject newer payloads that include it.

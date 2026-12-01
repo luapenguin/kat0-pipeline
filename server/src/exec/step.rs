@@ -14,8 +14,8 @@ use std::{
 };
 
 use kat0_pipeline_engine::{
-    CompiledStep, SandboxInvocationPlan, SandboxMountRequest, SandboxSpec, SecretRedactor,
-    StepCommand,
+    CompiledStep, SandboxBackend, SandboxMountRequest, SandboxSpec, SecretRedactor, StepCommand,
+    builtin_sandbox_driver,
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_STEP_STDERR_EXCERPT_BYTES},
@@ -31,7 +31,7 @@ use tokio::{
 
 use crate::{
     adapters::{AdapterRunContext, run_adapter_step},
-    sandbox::{SandboxExecContext, ephemeral_container_name},
+    sandbox::{SandboxExecContext, ephemeral_container_name, run_external_sandbox_driver},
     signal,
 };
 
@@ -339,22 +339,6 @@ pub(super) async fn run_sandboxed_step(
         strict_digests: runtime.strict_digests,
     };
 
-    let plan = match SandboxInvocationPlan::build(sandbox, &mount_req) {
-        Ok(plan) => plan,
-        Err(err) => {
-            let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
-            eprintln!("[kat0-pipeline] Invalid sandbox invocation plan for job {job_id:?}: {msg}");
-            record_step_error_note(
-                &runtime.step_error_notes,
-                &runtime.redactor,
-                job_id,
-                Some(&step.id),
-                &format!("sandbox invocation plan error: {msg}"),
-            );
-            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
-        }
-    };
-
     let stderr_capture: Mutex<Option<String>> = Mutex::new(None);
     let ctx = SandboxExecContext {
         workspace_root: &canonical_ws,
@@ -365,10 +349,82 @@ pub(super) async fn run_sandboxed_step(
         redactor: &runtime.redactor,
         stderr_capture: Some(&stderr_capture),
     };
-    let outcome = runtime
-        .sandbox_runner
-        .run_step(&plan, &ctx, cancel_rx)
-        .await;
+
+    let outcome = if sandbox.backend == SandboxBackend::External {
+        let Some(driver_name) = sandbox.driver.as_deref() else {
+            let msg = format!("External sandbox on job {job_id:?} is missing `driver`");
+            eprintln!("[kat0-pipeline] {msg}");
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                job_id,
+                Some(&step.id),
+                &msg,
+            );
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        };
+        let Some(driver_cfg) = runtime.external_sandbox_drivers.get(driver_name) else {
+            let msg = format!(
+                "External sandbox driver {driver_name:?} on job {job_id:?} is not declared under [sandbox_drivers]"
+            );
+            eprintln!("[kat0-pipeline] {msg}");
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                job_id,
+                Some(&step.id),
+                &msg,
+            );
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        };
+        run_external_sandbox_driver(
+            driver_name,
+            driver_cfg,
+            sandbox,
+            &mount_req,
+            &ctx,
+            cancel_rx,
+        )
+        .await
+    } else {
+        let Some(driver) = builtin_sandbox_driver(sandbox.backend) else {
+            let msg = format!(
+                "No built-in sandbox driver available for backend {:?}",
+                sandbox.backend.as_str()
+            );
+            eprintln!("[kat0-pipeline] {msg}");
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                job_id,
+                Some(&step.id),
+                &msg,
+            );
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        };
+        let plan = match driver.build_plan(sandbox, &mount_req) {
+            Ok(plan) => plan,
+            Err(err) => {
+                let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
+                eprintln!(
+                    "[kat0-pipeline] Invalid sandbox invocation plan ({}) for job {job_id:?}: {msg}",
+                    driver.name()
+                );
+                record_step_error_note(
+                    &runtime.step_error_notes,
+                    &runtime.redactor,
+                    job_id,
+                    Some(&step.id),
+                    &format!("sandbox invocation plan error: {msg}"),
+                );
+                return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+            }
+        };
+        runtime
+            .sandbox_runner
+            .run_step(&plan, &ctx, cancel_rx)
+            .await
+    };
     if !matches!(outcome, StepRunOutcome::Passed)
         && let Ok(mut guard) = stderr_capture.lock()
         && let Some(excerpt) = guard.take()

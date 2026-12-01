@@ -284,6 +284,7 @@ fn resolve_recursive(
     let mut expanded_leaves: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut expanded_jobs: BTreeMap<String, WorkflowJob> = BTreeMap::new();
     let mut merged_adapters = doc.adapters.clone();
+    let mut merged_sandbox_drivers = doc.sandbox_drivers.clone();
     let mut used_ids: BTreeSet<String> = doc
         .jobs
         .iter()
@@ -368,6 +369,19 @@ fn resolve_recursive(
                 }
             } else {
                 merged_adapters.insert(adapter_name.clone(), adapter_cfg.clone());
+            }
+        }
+
+        // Merge any external sandbox drivers declared by the callee without silent SHA-256 overwrite.
+        for (driver_name, driver_cfg) in &callee_resolved.sandbox_drivers {
+            if let Some(existing) = merged_sandbox_drivers.get(driver_name) {
+                if existing != driver_cfg {
+                    return Err(EngineError::new(format!(
+                        "Conflicting external sandbox driver definition {driver_name:?} imported from {target_path:?}"
+                    )));
+                }
+            } else {
+                merged_sandbox_drivers.insert(driver_name.clone(), driver_cfg.clone());
             }
         }
 
@@ -521,6 +535,7 @@ fn resolve_recursive(
         vars: doc.vars.clone(),
         env: doc.env.clone(),
         adapters: merged_adapters,
+        sandbox_drivers: merged_sandbox_drivers,
         sandbox: doc.sandbox.clone(),
         jobs: expanded_jobs,
     })
