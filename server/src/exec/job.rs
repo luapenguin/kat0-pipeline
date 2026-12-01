@@ -25,7 +25,10 @@ use tokio::{
     time::sleep,
 };
 
-use crate::sandbox::{SandboxRunner, prepare_sandbox_exchange_dir, restrict_dir_permissions};
+use crate::sandbox::{
+    SandboxRunner, ServiceStartError, prepare_sandbox_exchange_dir, restrict_dir_permissions,
+    start_job_services,
+};
 
 use super::{
     WorkerMsg,
@@ -147,9 +150,50 @@ async fn run_compiled_job(
         }
     }
 
+    let active_services = if !job.services.is_empty() {
+        match start_job_services(
+            &runtime.run_id,
+            &job.id,
+            &job.services,
+            &job.sandbox,
+            runtime.strict_digests,
+            &runtime.redactor,
+            &mut cancel_rx,
+        )
+        .await
+        {
+            Ok(active) => Some(active),
+            Err(ServiceStartError::Cancelled) => return JobOutcome::cancelled(),
+            Err(ServiceStartError::Failed { kind, message }) => {
+                eprintln!("[kat0-pipeline] {message}");
+                record_step_error_note(
+                    &runtime.step_error_notes,
+                    &runtime.redactor,
+                    &job.id,
+                    None,
+                    &message,
+                );
+                return JobOutcome::failed(kind);
+            }
+        }
+    } else {
+        None
+    };
+
+    let empty_service_env = BTreeMap::new();
+    let service_env = active_services
+        .as_ref()
+        .map_or(&empty_service_env, |svc| svc.injected_env());
+    let service_network = active_services
+        .as_ref()
+        .filter(|_| job.sandbox.backend.is_oci())
+        .map(|svc| svc.network_name());
+
+    let mut step_failure: Option<JobOutcome> = None;
     for step in &job.steps {
         if *cancel_rx.borrow() {
-            return JobOutcome::cancelled();
+            step_failure = Some(JobOutcome::cancelled());
+            break;
         }
         if let Some(condition) = &step.condition
             && !condition.evaluate(eval_ctx)
@@ -193,6 +237,8 @@ async fn run_compiled_job(
                     &output_dir_path,
                     artifacts_dir_path.as_deref().unwrap_or(&output_dir_path),
                     &job_secret_env,
+                    service_env,
+                    service_network,
                     runtime,
                     &mut cancel_rx,
                 )
@@ -204,6 +250,7 @@ async fn run_compiled_job(
                     &cwd,
                     &output_path,
                     &job_secret_env,
+                    service_env,
                     runtime,
                     &mut cancel_rx,
                 )
@@ -238,7 +285,8 @@ async fn run_compiled_job(
                             reason: None,
                         }))
                         .await;
-                    return JobOutcome::cancelled();
+                    step_failure = Some(JobOutcome::cancelled());
+                    break;
                 }
                 StepRunOutcome::Failed(kind) => {
                     let _ = tx
@@ -258,17 +306,30 @@ async fn run_compiled_job(
                             tokio::select! {
                                 () = sleep(Duration::from_millis(delay_ms)) => {}
                                 _ = cancel_rx.changed() => {
-                                    return JobOutcome::cancelled();
+                                    step_failure = Some(JobOutcome::cancelled());
+                                    break;
                                 }
                             }
                         }
                         attempt = attempt.saturating_add(1);
                         continue;
                     }
-                    return JobOutcome::failed(kind);
+                    step_failure = Some(JobOutcome::failed(kind));
+                    break;
                 }
             }
         }
+        if step_failure.is_some() {
+            break;
+        }
+    }
+
+    if let Some(active) = active_services {
+        active.shutdown().await;
+    }
+
+    if let Some(outcome) = step_failure {
+        return outcome;
     }
 
     if let Err(kind) = upload_job_artifacts(job, &cwd, artifacts_dir_path.as_deref(), runtime) {

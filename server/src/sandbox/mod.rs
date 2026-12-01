@@ -5,8 +5,12 @@
 //! guaranteed cleanup on cancellation/failure, and SHA-256 verification.
 
 mod external;
+mod services;
 
-pub(crate) use self::external::run_external_sandbox_driver;
+pub(crate) use self::{
+    external::run_external_sandbox_driver,
+    services::{ServiceStartError, start_job_services},
+};
 
 use std::{
     fs,
@@ -33,7 +37,7 @@ use crate::{
     signal,
 };
 
-pub(super) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const SIF_HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Runtime context supplied to [`SandboxRunner::run_step`].
@@ -255,6 +259,21 @@ pub(super) fn store_captured_stderr(
 }
 
 async fn run_forced_cleanup(program: &Path, args: &[String]) {
+    // On OCI engines (notably Podman), `rm -f` sends SIGTERM with a 10s stop timeout when PID 1
+    // has no trap; sending `kill` (SIGKILL) first guarantees immediate removal.
+    if args.len() == 3 && args[0] == "rm" && args[1] == "-f" {
+        let mut kill_cmd = Command::new(program);
+        kill_cmd
+            .args(["kill", &args[2]])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        signal::configure_child_command(&mut kill_cmd);
+        if let Ok(mut child) = kill_cmd.spawn() {
+            let _ = timeout(Duration::from_secs(5), child.wait()).await;
+        }
+    }
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -566,6 +585,7 @@ mod tests {
                 ("SECRET_KEY".to_owned(), "top-secret-99".to_owned()),
             ]),
             strict_digests: true,
+            network_override: None,
         };
         let plan_ok = OciDriver.build_plan(&spec, &req_ok).unwrap();
         let (_tx, mut rx) = watch::channel(false);
@@ -705,6 +725,7 @@ mod tests {
             command_argv: vec!["sh".to_owned(), "-c".to_owned(), "echo ok".to_owned()],
             env: BTreeMap::new(),
             strict_digests: false,
+            network_override: None,
         };
         let plan = SandboxInvocationPlan::build(&spec, &req).unwrap();
         let runner = ProcessSandboxRunner::new();
@@ -751,6 +772,7 @@ mod tests {
             ],
             env: BTreeMap::new(),
             strict_digests: false,
+            network_override: None,
         };
         let plan = SandboxInvocationPlan::build(&spec, &req).unwrap();
         let runner = ProcessSandboxRunner::new();

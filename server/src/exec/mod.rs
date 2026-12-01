@@ -28,7 +28,7 @@ use std::{
 use kat0_pipeline_engine::{
     ArtifactDescriptor, JobOutcome, ScheduleAction, SchedulerOptions, SecretAuditRecord,
     SecretRedactor, SecretString, ShardSpec, ShardStrategy, compute_impact_selection,
-    diagnose_failures, expand_transitive_needs, redact_diagnostics,
+    diagnose_failures, expand_transitive_needs, redact_diagnostics, validate_job_services,
 };
 use kat0_pipeline_protocol::{
     model::{FailureKind as ProtocolFailureKind, Status},
@@ -200,14 +200,7 @@ pub async fn execute(options: ExecOptions) -> RunResult {
     )
     .await?;
     if options.strict_digests {
-        for job in workflow.jobs.values() {
-            job.sandbox.validate(true)?;
-        }
-        for tpl in workflow.dynamic_templates.values() {
-            if let Some(sb) = tpl.job.sandbox.as_ref().or(tpl.default_sandbox.as_ref()) {
-                sb.validate(true)?;
-            }
-        }
+        workflow.validate_strict_digests()?;
     }
 
     let (_ephemeral_store_guard, artifact_store) =
@@ -510,7 +503,18 @@ pub async fn execute(options: ExecOptions) -> RunResult {
                                     Ok(expanded) => {
                                         if options.strict_digests {
                                             for dyn_job in expanded.compiled_jobs.values() {
-                                                if let Err(err) = dyn_job.sandbox.validate(true) {
+                                                let strict_res = dyn_job
+                                                    .sandbox
+                                                    .validate(true)
+                                                    .and_then(|()| {
+                                                        validate_job_services(
+                                                            &dyn_job.id,
+                                                            &dyn_job.services,
+                                                            &dyn_job.sandbox,
+                                                            true,
+                                                        )
+                                                    });
+                                                if let Err(err) = strict_res {
                                                     let msg = scrub_with_redactor(
                                                         &redactor,
                                                         &format!(

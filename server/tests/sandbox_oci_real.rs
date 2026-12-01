@@ -47,6 +47,25 @@ mod unix_real_oci {
             .collect())
     }
 
+    fn list_networks(cli: &str) -> Result<Vec<String>, String> {
+        let output = Command::new(cli)
+            .args(["network", "ls", "--format", "{{.Name}}"])
+            .output()
+            .map_err(|err| format!("failed to query `{cli} network ls`: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "`{cli} network ls` failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect())
+    }
+
     #[test]
     fn real_oci_sandbox_exec_outputs_artifacts_failure_and_zero_residue() {
         let Ok(cli) = std::env::var("KAT0_REAL_OCI_TEST") else {
@@ -321,5 +340,141 @@ run = "sleep 30"
             );
             thread::sleep(Duration::from_millis(150));
         }
+    }
+
+    #[test]
+    fn real_oci_service_containers_parity_and_zero_residue() {
+        let Ok(cli) = std::env::var("KAT0_REAL_OCI_TEST") else {
+            eprintln!(
+                "Skipping real OCI service container integration test (set KAT0_REAL_OCI_TEST=docker|podman to run)"
+            );
+            return;
+        };
+        let cli = cli.trim().to_owned();
+        assert!(
+            matches!(cli.as_str(), "docker" | "podman"),
+            "KAT0_REAL_OCI_TEST must be 'docker' or 'podman', got {cli:?}"
+        );
+        let image = std::env::var("KAT0_REAL_OCI_IMAGE")
+            .unwrap_or_else(|_| "docker.io/library/alpine:3.21".to_owned());
+
+        let bin = env!("CARGO_BIN_EXE_kat0-pipeline");
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // Single declarative `kat0-pipeline.toml` proving both:
+        // 1. Native job reaching the ephemeral service over loopback (`127.0.0.1:<ephemeral>`).
+        // 2. OCI sandboxed job reaching the same service over the isolated per-job bridge network
+        //    (`echo:8080`).
+        let svc_workflow = ws.join("services.toml");
+        fs::write(
+            &svc_workflow,
+            format!(
+                r#"schema_version = 1
+title = "Real Ephemeral Service Containers"
+
+[jobs.svc_native]
+title = "Native step consuming ephemeral service"
+[jobs.svc_native.services.echo]
+image = "{image}"
+engine_cli = "{cli}"
+ports = [8080]
+command = ["sh", "-c", "while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 29\\r\\nConnection: close\\r\\n\\r\\nhello-from-ephemeral-service\\n' | nc -l -p 8080 >/dev/null 2>&1; done"]
+startup_timeout_ms = 20000
+[jobs.svc_native.services.echo.ready_check]
+tcp_port = 8080
+interval_ms = 150
+[[jobs.svc_native.steps]]
+id = "call_native"
+title = "Query service over loopback"
+run = """
+python3 -c 'import os, urllib.request; h = os.environ["KAT0_SERVICE_ECHO_HOST"]; p = os.environ["KAT0_SERVICE_ECHO_PORT_8080"]; assert h == "127.0.0.1", h; body = urllib.request.urlopen(f"http://{{h}}:{{p}}/ping", timeout=5).read().decode().strip(); assert body == "hello-from-ephemeral-service", body'
+"""
+
+[jobs.svc_oci]
+title = "OCI sandbox step consuming ephemeral service"
+needs = ["svc_native"]
+[jobs.svc_oci.sandbox]
+backend = "oci"
+engine_cli = "{cli}"
+image = "{image}"
+network = "none"
+read_only_workspace = true
+ephemeral = true
+[jobs.svc_oci.services.echo]
+image = "{image}"
+ports = [8080]
+command = ["sh", "-c", "while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 29\\r\\nConnection: close\\r\\n\\r\\nhello-from-ephemeral-service\\n' | nc -l -p 8080 >/dev/null 2>&1; done"]
+startup_timeout_ms = 20000
+[jobs.svc_oci.services.echo.ready_check]
+tcp_port = 8080
+interval_ms = 150
+[[jobs.svc_oci.steps]]
+id = "call_oci"
+title = "Query service over isolated job network"
+run = """
+test "$KAT0_SERVICE_ECHO_HOST" = "echo"
+test "$KAT0_SERVICE_ECHO_PORT_8080" = "8080"
+wget -qO- "http://$KAT0_SERVICE_ECHO_HOST:$KAT0_SERVICE_ECHO_PORT_8080/ping" | grep -qx "hello-from-ephemeral-service"
+"""
+"#
+            ),
+        )
+        .unwrap();
+
+        // 1. `--strict-digests` must reject services missing `image_digest`.
+        let strict_reject = Command::new(bin)
+            .args(["check", "--strict-digests", svc_workflow.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            !strict_reject.status.success(),
+            "check --strict-digests unexpectedly accepted unpinned service image"
+        );
+
+        // 2. Execute both native and OCI jobs against real ephemeral service containers.
+        let report_out = dir.path().join("report-services");
+        let output = Command::new(bin)
+            .args([
+                "exec",
+                "--json",
+                "--no-html",
+                "--output-dir",
+                report_out.to_str().unwrap(),
+                svc_workflow.to_str().unwrap(),
+            ])
+            .env("PIPELINE_NO_OPEN", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Real OCI service container workflow failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let summary = PreflightSummary::decode_json(&output.stdout).unwrap();
+        assert_eq!(summary.status, Status::Passed);
+        assert_eq!(summary.jobs_passed, 2);
+
+        // 3. Verify ZERO residual service containers AND ZERO residual per-job networks.
+        let leftover_containers: Vec<String> = list_containers(&cli, true)
+            .unwrap()
+            .into_iter()
+            .filter(|name| name.contains("svc_native") || name.contains("svc_oci"))
+            .collect();
+        assert!(
+            leftover_containers.is_empty(),
+            "Residual OCI service containers found: {leftover_containers:?}"
+        );
+        let leftover_networks: Vec<String> = list_networks(&cli)
+            .unwrap()
+            .into_iter()
+            .filter(|name| name.contains("svc_native") || name.contains("svc_oci"))
+            .collect();
+        assert!(
+            leftover_networks.is_empty(),
+            "Residual OCI service networks found: {leftover_networks:?}"
+        );
     }
 }

@@ -108,16 +108,19 @@ pub(crate) fn build_shell_command(script: &str) -> Command {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_single_step(
     job_id: &str,
     step: &CompiledStep,
     cwd: &Path,
     output_path: &Path,
     job_secret_env: &BTreeMap<String, String>,
+    service_env: &BTreeMap<String, String>,
     runtime: &JobRuntimeContext,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
-    let mut merged_env = job_secret_env.clone();
+    let mut merged_env = service_env.clone();
+    merged_env.extend(job_secret_env.clone());
     merged_env.extend(step.env.clone());
 
     let mut cmd = match &step.command {
@@ -271,6 +274,8 @@ pub(super) async fn run_sandboxed_step(
     output_host_dir: &Path,
     artifacts_host_dir: &Path,
     job_secret_env: &BTreeMap<String, String>,
+    service_env: &BTreeMap<String, String>,
+    service_network: Option<&str>,
     runtime: &JobRuntimeContext,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
@@ -325,7 +330,8 @@ pub(super) async fn run_sandboxed_step(
         return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
     };
 
-    let mut merged_env = job_secret_env.clone();
+    let mut merged_env = service_env.clone();
+    merged_env.extend(job_secret_env.clone());
     merged_env.extend(step.env.clone());
 
     let mount_req = SandboxMountRequest {
@@ -337,6 +343,7 @@ pub(super) async fn run_sandboxed_step(
         command_argv,
         env: merged_env,
         strict_digests: runtime.strict_digests,
+        network_override: service_network.map(str::to_owned),
     };
 
     let stderr_capture: Mutex<Option<String>> = Mutex::new(None);

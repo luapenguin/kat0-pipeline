@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use kat0_pipeline_engine::{
     OciRuntimeName, SandboxBackend, SandboxDriverAction, SandboxDriverManifest,
     SandboxDriverRequest, SandboxDriverResponse, SandboxInvocationPlan, SandboxMountRequest,
-    SandboxSpec, validate_sandbox_cli, validate_sandbox_digest,
+    SandboxSpec, ServiceContainerSpec, ServiceLifecyclePlan, validate_sandbox_cli,
+    validate_sandbox_digest, validate_service_name,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -15,11 +16,37 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = validate_sandbox_digest(text);
         let _ = validate_sandbox_cli(text);
+        let _ = validate_service_name(text);
         let _ = OciRuntimeName::parse(text);
         let _ = SandboxDriverManifest::parse_toml(text);
         let _ = SandboxDriverManifest::parse_json(text);
         let _ = SandboxDriverRequest::decode_line(text);
         let _ = SandboxDriverResponse::decode_line(text);
+
+        if let Some(mut svc) = toml::from_str::<ServiceContainerSpec>(text)
+            .ok()
+            .or_else(|| serde_json::from_str::<ServiceContainerSpec>(text).ok())
+        {
+            let _ = svc.validate("svc", false);
+            let _ = svc.validate("svc", true);
+            svc.env
+                .insert("FUZZ_SVC_SECRET".to_owned(), "secret-value".to_owned());
+            let map = BTreeMap::from([("svc".to_owned(), svc)]);
+            if let Ok(plan) =
+                ServiceLifecyclePlan::build("fuzz-run", "job1", &map, &SandboxSpec::default(), false)
+            {
+                for planned in &plan.services {
+                    // Security invariant: secret values must NEVER appear in service argv.
+                    assert!(
+                        planned
+                            .start_command
+                            .args
+                            .iter()
+                            .all(|arg| !arg.contains("secret-value"))
+                    );
+                }
+            }
+        }
 
         let parsed = toml::from_str::<SandboxSpec>(text)
             .ok()
@@ -45,6 +72,7 @@ fuzz_target!(|data: &[u8]| {
                 command_argv: parts.iter().skip(5).take(8).map(|s| (*s).to_owned()).collect(),
                 env: BTreeMap::from([("FUZZ_SECRET".to_owned(), "secret-value".to_owned())]),
                 strict_digests: false,
+                network_override: None,
             };
 
             if spec.backend == SandboxBackend::External {
