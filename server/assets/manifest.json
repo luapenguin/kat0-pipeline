@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "total_bytes": 543845,
+  "total_bytes": 543800,
   "assets": [
     {
       "file": "panel.js",
@@ -9,8 +9,8 @@
     },
     {
       "file": "panel.wasm",
-      "bytes": 513210,
-      "sha256": "67d187168de7e2be8c5491caaf17d2c301a53a95027ce2237a27fe25671e3fc7"
+      "bytes": 513165,
+      "sha256": "7fc9dd7a048b2eaac0a3bea19106c476672694fc3d10ec2f23a7ae345e3fe12b"
     },
     {
       "file": "report.css",

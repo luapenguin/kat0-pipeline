@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-01
+
 ### Added
 
 - `kat0-pipeline-engine` & `kat0-pipeline` CLI (`export-ci`):
@@ -19,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Modularized `protocol/src/v3/reducer.rs` (2,958 LOC) into focused internal submodules under `protocol/src/v3/reducer/` (`mod.rs`, `transitions.rs`, `expand.rs`, `summary.rs`, `tests.rs`, `tests_quotas.rs`) preserving 100% of the public `kat0_pipeline_protocol::v3` API.
 - Expanded `fuzz/fuzz_targets/ingest_and_ci_export.rs` to fuzz `CiTargetOs::parse`, `workflow_has_pinned_digests`, and multi-OS `export_ci_yaml`.
+- Added Git attributes to enforce LF line endings across platforms without rewriting embedded panel assets or binary files.
 
 ## [0.16.0] - 2026-12-01
 
