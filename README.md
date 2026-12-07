@@ -4,6 +4,19 @@ Live terminal and browser pipeline runner, NDJSON v3 event protocol, and standal
 
 ![Kat0 Web Regression — live and offline pipeline viewer](docs/demo-panel.png)
 
+## Features
+
+- **Declarative DAG Workflows (`exec`, `check`, `init`):** Run TOML/JSON pipelines with automatic topological stage layering, safe bounded `if` expressions (`success()`, `failure()`, `always()`, `cancelled()`, `needs.*`, `env.*`, `vars.*`, `matrix.*`, `event.*`), portable `KAT0_PIPELINE_OUTPUT` (`output set`), static matrices, runtime dynamic graph expansion (`matrix.from_output`), and SHA-256-locked reusable workflows (`uses`).
+- **Live Terminal, Loopback Browser UI & 100% Offline HTML Reports:** Watch progress in real time via an adaptive TTY/CI terminal presenter or a loopback-only Axum + SSE Leptos WASM panel (`Pipeline` SVG DAG with collapsible matrix groups, `Jobs`, `Failed`, `Tests`, `#timeline` drawer), and export self-contained single-file `index.html` reports (zero external network requests) plus JUnit XML 1.0 and compact `--json` pre-flight summaries.
+- **Ephemeral Sandboxes, Per-Job Services & Adapters:** Isolate jobs in hardened ephemeral sandboxes (`podman`, `docker`, OCI runtimes like `krun`, `microsandbox`, SHA-256-verified `apptainer` `.sif`, or SHA-256-pinned external drivers), spin up ephemeral per-job OCI service containers with readiness probes and guaranteed reverse teardown, and extend steps via built-in (`exec`, `ndjson`, `http`) or SHA-256-pinned external adapters.
+- **Fast Dev & CI Loops (`watch`, `--changed-since`, `--rerun-failed`, `--shard`, `merge`):** Local debounced file watch (zero network), linear-time Git path-impact filtering, minimal failure-only reruns, deterministic sharding (`hash`, `round-robin`, duration-weighted LPT) with multi-shard snapshot merging, and configurable retries with fixed/exponential backoff and global retry budgets.
+- **Local CAS, SQLite History, Flaky Analytics, Encrypted Vault & Diagnostics:** SHA-256 content-addressed artifact handoffs with TTL GC, embedded SQLite WAL history (`history list/show/diff/prune`), historical flaky test scoring with informational quarantine (`stats --flaky`), ChaCha20-Poly1305 local secrets vault (`vault`) with automatic longest-first secret redaction, and deterministic failure diagnostics (`NewRegression`, `KnownFlaky`, `PersistentFailure`, `EnvironmentIssue`, `file:line`, last green SHA, suggested fixes).
+- **External Report Ingestion & Portable CI Export (`ingest`, `export-ci`):** Convert `cargo-nextest`/`libtest`, anti-XXE JUnit XML, `pytest` JSON, and `vitest`/`jest` JSON into NDJSON v3 or offline HTML reports; lint cross-platform shell portability (`check --strict-portable`) and generate or drift-check multi-OS GitHub Actions and GitLab CI wrappers.
+- **Composable Rust & Playwright SDKs:** Embed `kat0-pipeline-protocol`, `kat0-pipeline-engine`, `kat0-pipeline-reporter` (`Reporter`, scoped `FixtureRegistry`, `PipelineHarness`), and optional `kat0-pipeline-playwright` (browser/context/page/storage fixtures and automatic `with_trace_on_failure` traces/screenshots) — or stream NDJSON v3 over IPC from any language.
+- **Security by Design:** Workspace-wide `#![forbid(unsafe_code)]`, zero recoverable panics in production, `#[serde(deny_unknown_fields)]`, private IPC (`0700` + `peer_cred()` / Windows Named Pipe `reject_remote_clients`), hardened loopback HTTP/SSE (`Host` anti-DNS-rebinding, `Sec-Fetch-Site` anti-CSRF, SHA-256 CSP), atomic `sync_all` + `persist_noclobber` publishing, and 9 `libfuzzer` targets.
+
+See the [Full Feature Reference](docs/FEATURES-English.md) for the complete breakdown of all 16 CLI subcommands, workflow capabilities, storage/security controls, environment variables, and workspace tooling.
+
 ## Workspace layout
 
 This workspace contains nine crates sharing a single `Cargo.lock` and producing a single CLI binary (`kat0-pipeline`):
@@ -18,7 +31,7 @@ This workspace contains nine crates sharing a single `Cargo.lock` and producing 
 - [`xtask`](xtask/src/main.rs) (`publish = false`): reproducible build and SHA-256 verification of the embedded panel assets under [`server/assets/`](server/assets/), workspace policy checks (`check-policy`), and local 6-stage CI mirror (`ci`).
 - [`e2e`](e2e/README.md) (`kat0-pipeline-e2e`, `publish = false`): Firefox browser verification suite (`pipeline_viewer`) for offline reports, live SSE updates, live dynamic expansion redraw, diagnostic cards, and orchestrated `run`.
 
-See also: [Wire Protocol Specification](docs/PROTOCOL.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
+See also: [Full Feature Reference](docs/FEATURES-English.md), [Wire Protocol Specification](docs/PROTOCOL.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
 
 ## Installing the CLI
 
