@@ -8,7 +8,7 @@ use std::{
 
 /// Destination layout for published run artifacts (`snapshot.json` and optional `index.html`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OutputTarget {
+pub(crate) enum OutputTarget {
     /// Create a unique `run-*/` directory beneath this root.
     ReportRoot(PathBuf),
     /// Write `snapshot.json` and `index.html` directly into this empty/new directory.
@@ -16,7 +16,7 @@ pub enum OutputTarget {
 }
 
 #[derive(Debug)]
-pub struct ReserveError {
+pub(crate) struct ReserveError {
     root: PathBuf,
     source: io::Error,
 }
@@ -40,7 +40,7 @@ impl Error for ReserveError {
 
 /// Verifies before executing a child command that a flat `--output-dir` is either missing
 /// or an existing empty directory so existing artifacts are never overwritten.
-pub async fn validate_flat_output_dir(output_dir: &Path) -> Result<(), ReserveError> {
+pub(crate) async fn validate_flat_output_dir(output_dir: &Path) -> Result<(), ReserveError> {
     let dir = output_dir.to_owned();
     tokio::task::spawn_blocking(move || check_flat_dir_empty(&dir, false))
         .await
@@ -53,7 +53,7 @@ pub async fn validate_flat_output_dir(output_dir: &Path) -> Result<(), ReserveEr
 }
 
 /// Prepares the output destination (`index.html` target path) according to [`OutputTarget`].
-pub async fn prepare_output(target: &OutputTarget) -> Result<PathBuf, ReserveError> {
+pub(crate) async fn prepare_output(target: &OutputTarget) -> Result<PathBuf, ReserveError> {
     match target {
         OutputTarget::ReportRoot(root) => reserve_report(root).await,
         OutputTarget::FlatDir(output_dir) => {
@@ -103,7 +103,7 @@ fn check_flat_dir_empty(dir: &Path, create_if_missing: bool) -> io::Result<()> {
 
 /// Reserves a unique output path after the caller has validated the input.
 /// The directory is retained, but the report file does not yet exist.
-pub async fn reserve_report(output_root: &Path) -> Result<PathBuf, ReserveError> {
+pub(crate) async fn reserve_report(output_root: &Path) -> Result<PathBuf, ReserveError> {
     let root = output_root.to_owned();
     tokio::task::spawn_blocking(move || {
         let root = absolute(root)?;

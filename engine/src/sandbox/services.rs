@@ -290,7 +290,10 @@ pub fn validate_service_name(name: &str) -> Result<(), EngineError> {
         )));
     }
     let bytes = name.as_bytes();
-    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+    if !bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
         return Err(EngineError::new(format!(
             "Service name {name:?} must start with a lowercase ASCII letter or digit"
         )));

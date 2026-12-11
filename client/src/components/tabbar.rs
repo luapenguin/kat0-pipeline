@@ -74,9 +74,11 @@ pub(crate) fn TabBar(
                             "End" => count - 1,
                             _ => return,
                         };
-                        event.prevent_default();
-                        select(Tab::ALL[target]);
-                        focus(Tab::ALL[target].id());
+                        if let Some(&target_tab) = Tab::ALL.get(target) {
+                            event.prevent_default();
+                            select(target_tab);
+                            focus(target_tab.id());
+                        }
                     }>
                     {tab.label()}
                     {(tab != Tab::Pipeline).then(|| view! {

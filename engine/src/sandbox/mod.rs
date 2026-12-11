@@ -148,7 +148,10 @@ impl OciRuntimeName {
             )));
         }
         let bytes = value.as_bytes();
-        if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        if !bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
             return Err(EngineError::new(format!(
                 "Sandbox `oci_runtime` {value:?} must start with lowercase ASCII letter or digit"
             )));
@@ -629,7 +632,10 @@ pub fn validate_sandbox_cli(raw: &str) -> Result<(), EngineError> {
         )));
     }
     let bytes = raw.as_bytes();
-    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+    if !bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
         return Err(EngineError::new(format!(
             "Sandbox `engine_cli` {raw:?} must start with lowercase ASCII letter or digit"
         )));
@@ -767,13 +773,9 @@ pub(super) fn validate_host_mount_path(path: &str, label: &str) -> Result<(), En
             "Sandbox {label} {path:?} contains forbidden mount option delimiter"
         )));
     }
-    let after_drive = if path.len() >= 2
-        && path.as_bytes()[0].is_ascii_alphabetic()
-        && path.as_bytes()[1] == b':'
-    {
-        &path[2..]
-    } else {
-        path
+    let after_drive = match path.as_bytes().split_first_chunk::<2>() {
+        Some(([drive, b':'], _)) if drive.is_ascii_alphabetic() => path.get(2..).unwrap_or(""),
+        _ => path,
     };
     if after_drive.contains(':') {
         return Err(EngineError::new(format!(
@@ -822,7 +824,10 @@ pub(super) fn validate_sandbox_env(env: &BTreeMap<String, String>) -> Result<(),
     for (key, value) in env {
         let valid_key = !key.is_empty()
             && key.len() <= 128
-            && (key.as_bytes()[0].is_ascii_alphabetic() || key.as_bytes()[0] == b'_')
+            && key
+                .as_bytes()
+                .first()
+                .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_')
             && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
         if !valid_key {
             return Err(EngineError::new(format!(

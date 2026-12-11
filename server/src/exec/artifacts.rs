@@ -102,7 +102,23 @@ pub(super) fn download_job_artifacts(
                 #[cfg(unix)]
                 if !job.sandbox.backend.is_native() {
                     use std::os::unix::fs::PermissionsExt as _;
-                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644));
+                    if let Err(err) =
+                        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))
+                    {
+                        let msg = format!(
+                            "Failed to set permissions on downloaded artifact {:?} for job {:?}: {err}",
+                            dl.name, job.id
+                        );
+                        eprintln!("[kat0-pipeline] {msg}");
+                        record_step_error_note(
+                            &runtime.step_error_notes,
+                            &runtime.redactor,
+                            &job.id,
+                            None,
+                            &msg,
+                        );
+                        return Err(ProtocolFailureKind::Startup);
+                    }
                 }
                 #[cfg(not(unix))]
                 let _ = dest;

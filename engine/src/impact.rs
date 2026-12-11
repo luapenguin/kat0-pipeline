@@ -183,41 +183,53 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
     let m = text_chars.len();
     let mut prev = vec![false; m + 1];
     let mut curr = vec![false; m + 1];
-    prev[0] = true;
+    if let Some(first) = prev.first_mut() {
+        *first = true;
+    }
 
     for token in pat_tokens {
         curr.fill(false);
         match token {
             GlobToken::DoubleStar => {
                 let mut seen_true = false;
-                for i in 0..=m {
-                    if prev[i] {
+                for (&p, c) in prev.iter().zip(curr.iter_mut()) {
+                    if p {
                         seen_true = true;
                     }
-                    curr[i] = seen_true;
+                    *c = seen_true;
                 }
             }
             GlobToken::Star => {
-                for i in 0..=m {
-                    if prev[i] {
-                        curr[i] = true;
+                if let (Some(&p0), Some(c0)) = (prev.first(), curr.first_mut()) {
+                    *c0 = p0;
+                }
+                let mut prev_curr = curr.first().copied().unwrap_or(false);
+                for (i, &ch) in text_chars.iter().enumerate() {
+                    let from_prev = prev.get(i + 1).copied().unwrap_or(false);
+                    let next_val = from_prev || (prev_curr && ch != '/');
+                    if let Some(slot) = curr.get_mut(i + 1) {
+                        *slot = next_val;
                     }
-                    if i > 0 && curr[i - 1] && text_chars[i - 1] != '/' {
-                        curr[i] = true;
-                    }
+                    prev_curr = next_val;
                 }
             }
             GlobToken::Question => {
-                for i in 1..=m {
-                    if prev[i - 1] && text_chars[i - 1] != '/' {
-                        curr[i] = true;
+                for (i, &ch) in text_chars.iter().enumerate() {
+                    if prev.get(i).copied().unwrap_or(false)
+                        && ch != '/'
+                        && let Some(slot) = curr.get_mut(i + 1)
+                    {
+                        *slot = true;
                     }
                 }
             }
             GlobToken::Literal(expected) => {
-                for i in 1..=m {
-                    if prev[i - 1] && text_chars[i - 1] == expected {
-                        curr[i] = true;
+                for (i, &ch) in text_chars.iter().enumerate() {
+                    if prev.get(i).copied().unwrap_or(false)
+                        && ch == expected
+                        && let Some(slot) = curr.get_mut(i + 1)
+                    {
+                        *slot = true;
                     }
                 }
             }
@@ -225,7 +237,7 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
         std::mem::swap(&mut prev, &mut curr);
     }
 
-    prev[m]
+    prev.last().copied().unwrap_or(false)
 }
 
 #[derive(Clone, Copy)]
@@ -240,8 +252,8 @@ fn tokenize_glob(pattern: &str) -> Vec<GlobToken> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut tokens = Vec::with_capacity(chars.len());
     let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
+    while let Some(&ch) = chars.get(i) {
+        match ch {
             '*' => {
                 if chars.get(i + 1) == Some(&'*') {
                     // Collapse consecutive `*` into a single DoubleStar.

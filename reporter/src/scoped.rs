@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Lightweight, copyable handle bound to a single active pipeline job.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct JobReporter<'a> {
     reporter: &'a Reporter,
     job_id: &'a str,
@@ -177,7 +177,7 @@ impl<'a> JobReporter<'a> {
 }
 
 /// Lightweight, copyable handle bound to a single active test case inside a job.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct CaseReporter<'a> {
     reporter: &'a Reporter,
     job_id: &'a str,

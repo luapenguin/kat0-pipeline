@@ -110,10 +110,9 @@ impl Condition {
             pos: 0,
         };
         let expr = parser.parse_or(0)?;
-        if parser.pos != tokens.len() {
+        if let Some(trailing) = tokens.get(parser.pos) {
             return Err(EngineError::new(format!(
-                "Unexpected trailing token in condition: {:?}",
-                tokens[parser.pos]
+                "Unexpected trailing token in condition: {trailing:?}"
             )));
         }
         Ok(Self {
@@ -312,13 +311,12 @@ fn tokenize(input: &str) -> Result<Vec<Token>, EngineError> {
     let mut tokens = Vec::new();
     let mut index = 0;
 
-    while index < bytes.len() {
+    while let Some(&byte) = bytes.get(index) {
         if tokens.len() >= MAX_TOKENS {
             return Err(EngineError::new(format!(
                 "Conditional expression exceeds maximum of {MAX_TOKENS} tokens"
             )));
         }
-        let byte = bytes[index];
         if byte.is_ascii_whitespace() {
             index += 1;
             continue;
@@ -419,15 +417,21 @@ fn tokenize(input: &str) -> Result<Vec<Token>, EngineError> {
             b if is_ident_start(b) => {
                 let start = index;
                 index += 1;
-                while index < bytes.len() && is_ident_continue(bytes[index]) {
+                while bytes.get(index).copied().is_some_and(is_ident_continue) {
                     index += 1;
                 }
-                tokens.push(Token::Ident(input[start..index].to_owned()));
+                let ident = input
+                    .get(start..index)
+                    .ok_or_else(|| EngineError::new("Invalid identifier span in condition"))?;
+                tokens.push(Token::Ident(ident.to_owned()));
             }
             _ => {
+                let bad = input
+                    .get(index..)
+                    .and_then(|rest| rest.chars().next())
+                    .unwrap_or_default();
                 return Err(EngineError::new(format!(
-                    "Unexpected character {:?} in condition",
-                    input[index..].chars().next().unwrap_or_default()
+                    "Unexpected character {bad:?} in condition"
                 )));
             }
         }

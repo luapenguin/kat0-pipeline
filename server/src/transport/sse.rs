@@ -24,7 +24,7 @@ use tokio::{
     time::{self, MissedTickBehavior},
 };
 
-use crate::{http::ShutdownSignal, wire};
+use crate::{transport::http::ShutdownSignal, wire};
 
 pub(crate) const MAX_CLIENTS: usize = 8;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -32,25 +32,25 @@ const FILE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Pre-serialized snapshot payload shared across live HTTP and SSE consumers so each
 /// snapshot transition is encoded to JSON once instead of once per connected client.
-#[derive(Clone)]
-pub struct PublishedSnapshot {
+#[derive(Clone, Debug)]
+pub(crate) struct PublishedSnapshot {
     snapshot: Arc<Snapshot>,
     json: Arc<str>,
 }
 
 impl PublishedSnapshot {
-    pub fn new(snapshot: Arc<Snapshot>) -> Self {
+    pub(crate) fn new(snapshot: Arc<Snapshot>) -> Self {
         let json = serde_json::to_string(snapshot.as_ref())
             .map(Arc::<str>::from)
             .unwrap_or_else(|_| Arc::from("{}"));
         Self { snapshot, json }
     }
 
-    pub fn json(&self) -> &str {
+    pub(crate) fn json(&self) -> &str {
         self.json.as_ref()
     }
 
-    pub fn is_terminal(&self) -> bool {
+    pub(crate) fn is_terminal(&self) -> bool {
         self.snapshot.status.is_terminal()
     }
 }

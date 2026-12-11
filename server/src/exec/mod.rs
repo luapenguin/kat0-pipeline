@@ -74,43 +74,43 @@ pub(crate) use self::{
 };
 
 /// Environment variable pointing to a per-job temporary `KEY=VALUE` output file.
-pub const JOB_OUTPUT_ENV: &str = "KAT0_PIPELINE_OUTPUT";
+pub(crate) const JOB_OUTPUT_ENV: &str = "KAT0_PIPELINE_OUTPUT";
 
-pub struct ExecOptions {
-    pub workflow_path: PathBuf,
-    pub ui: UiMode,
-    pub write_html: bool,
-    pub fail_fast_override: Option<bool>,
-    pub workers_override: Option<u16>,
-    pub shard: Option<ShardSpec>,
-    pub shard_strategy: ShardStrategy,
-    pub shard_timings: Option<PathBuf>,
-    pub rerun_failed: Option<PathBuf>,
-    pub changed_since: Option<String>,
-    pub strict_digests: bool,
-    pub json_output: bool,
-    pub artifact_store: Option<PathBuf>,
+pub(crate) struct ExecOptions {
+    pub(crate) workflow_path: PathBuf,
+    pub(crate) ui: UiMode,
+    pub(crate) write_html: bool,
+    pub(crate) fail_fast_override: Option<bool>,
+    pub(crate) workers_override: Option<u16>,
+    pub(crate) shard: Option<ShardSpec>,
+    pub(crate) shard_strategy: ShardStrategy,
+    pub(crate) shard_timings: Option<PathBuf>,
+    pub(crate) rerun_failed: Option<PathBuf>,
+    pub(crate) changed_since: Option<String>,
+    pub(crate) strict_digests: bool,
+    pub(crate) json_output: bool,
+    pub(crate) artifact_store: Option<PathBuf>,
     #[cfg(test)]
-    pub sandbox_runner: Option<Arc<dyn SandboxRunner>>,
-    pub lockfile_path: Option<PathBuf>,
-    pub history_db: Option<PathBuf>,
-    pub vault_path: Option<PathBuf>,
-    pub vault_key: Option<SecretString>,
-    pub vars_override: BTreeMap<String, String>,
-    pub event_context: BTreeMap<String, String>,
-    pub trigger_name: String,
-    pub external_cancel: Option<watch::Receiver<bool>>,
-    pub verbose: bool,
-    pub output: OutputTarget,
-    pub junit_path: Option<PathBuf>,
-    pub open_browser: bool,
-    pub browser_grace: Duration,
-    pub shutdown_grace: Duration,
-    pub bundle: Option<Arc<Bundle>>,
+    pub(crate) sandbox_runner: Option<Arc<dyn SandboxRunner>>,
+    pub(crate) lockfile_path: Option<PathBuf>,
+    pub(crate) history_db: Option<PathBuf>,
+    pub(crate) vault_path: Option<PathBuf>,
+    pub(crate) vault_key: Option<SecretString>,
+    pub(crate) vars_override: BTreeMap<String, String>,
+    pub(crate) event_context: BTreeMap<String, String>,
+    pub(crate) trigger_name: String,
+    pub(crate) external_cancel: Option<watch::Receiver<bool>>,
+    pub(crate) verbose: bool,
+    pub(crate) output: OutputTarget,
+    pub(crate) junit_path: Option<PathBuf>,
+    pub(crate) open_browser: bool,
+    pub(crate) browser_grace: Duration,
+    pub(crate) shutdown_grace: Duration,
+    pub(crate) bundle: Option<Arc<Bundle>>,
 }
 
 impl ExecOptions {
-    pub fn with_output(workflow_path: PathBuf, output: OutputTarget) -> Self {
+    pub(crate) fn with_output(workflow_path: PathBuf, output: OutputTarget) -> Self {
         let open_browser = std::env::var_os("PIPELINE_NO_OPEN").as_deref() != Some("1".as_ref());
         Self {
             workflow_path,
@@ -178,7 +178,7 @@ impl LiveEmitter {
 }
 
 /// Loads, validates, and executes a declarative TOML or JSON workflow file.
-pub async fn execute(options: ExecOptions) -> RunResult {
+pub(crate) async fn execute(options: ExecOptions) -> RunResult {
     if let OutputTarget::FlatDir(dir) = &options.output {
         validate_flat_output_dir(dir).await?;
     }
@@ -300,7 +300,9 @@ pub async fn execute(options: ExecOptions) -> RunResult {
             Arc::new(state.snapshot().clone()),
             Arc::clone(bundle_ref),
             options.open_browser,
-            artifact_store.clone(),
+            artifact_store
+                .as_ref()
+                .map(|store| (Arc::clone(store), run_id.clone())),
         ) {
             Ok(session) => Some(session),
             Err(error) => {

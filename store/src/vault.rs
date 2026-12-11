@@ -24,12 +24,13 @@ use chacha20poly1305::{
     aead::{Aead as _, KeyInit as _, Payload},
 };
 use kat0_pipeline_engine::{
-    EngineError, SecretAuditRecord, SecretProvider, SecretString, sha256, validate_secret_name,
+    EngineError, SecretAuditRecord, SecretProvider, SecretString, validate_secret_name,
     validate_secret_value,
 };
 use kat0_pipeline_protocol::limits::{
     MAX_VAULT_FILE_BYTES, MAX_VAULT_SECRETS, MAX_WORKFLOW_SECRETS,
 };
+use pbkdf2::{pbkdf2_hmac_array, sha2::Sha256};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
 
@@ -39,8 +40,8 @@ pub const VAULT_SCHEMA_VERSION: u32 = 1;
 /// Default environment variable supplying the master passphrase for [`EncryptedVaultProvider`].
 pub const VAULT_KEY_ENV: &str = "KAT0_PIPELINE_VAULT_KEY";
 
-/// Default PBKDF2-HMAC-SHA256 iteration count for new encrypted vaults.
-pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 100_000;
+/// Default PBKDF2-HMAC-SHA256 iteration count for new encrypted vaults (OWASP recommendation).
+pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 600_000;
 
 const MIN_PBKDF2_ITERATIONS: u32 = 10_000;
 const MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
@@ -252,7 +253,12 @@ impl EncryptedVaultProvider {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                EngineError::new(format!(
+                    "Failed to enforce 0700 permissions on vault directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
         }
 
         let envelope = encrypt_entries(&self.entries, &self.master_key, self.iterations)?;
@@ -260,15 +266,16 @@ impl EncryptedVaultProvider {
             EngineError::new(format!("Failed to serialize vault envelope: {err}"))
         })?;
 
-        let mut staged = tempfile::Builder::new()
-            .prefix(".vault-")
-            .tempfile_in(parent)
-            .map_err(|err| EngineError::new(format!("Failed to stage vault file: {err}")))?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".vault-");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600));
+            builder.permissions(fs::Permissions::from_mode(0o600));
         }
+        let mut staged = builder
+            .tempfile_in(parent)
+            .map_err(|err| EngineError::new(format!("Failed to stage vault file: {err}")))?;
         staged
             .write_all(&bytes)
             .map_err(|err| EngineError::new(format!("Failed to write vault file: {err}")))?;
@@ -282,7 +289,12 @@ impl EncryptedVaultProvider {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+                EngineError::new(format!(
+                    "Failed to enforce 0600 permissions on vault file {}: {err}",
+                    self.path.display()
+                ))
+            })?;
         }
         Ok(())
     }
@@ -434,7 +446,7 @@ pub fn decrypt_envelope_json(
     }
     let ciphertext = decode_hex(&envelope.ciphertext_hex)?;
 
-    let mut derived_key = sha256::pbkdf2_hmac_sha256(
+    let mut derived_key = pbkdf2_hmac_array::<Sha256, 32>(
         master_key.expose_secret().as_bytes(),
         &salt,
         envelope.iterations,
@@ -494,7 +506,7 @@ fn encrypt_entries(
         .map_err(|err| EngineError::new(format!("Failed to encode vault plaintext: {err}")))?;
 
     let mut derived_key =
-        sha256::pbkdf2_hmac_sha256(master_key.expose_secret().as_bytes(), &salt, iterations);
+        pbkdf2_hmac_array::<Sha256, 32>(master_key.expose_secret().as_bytes(), &salt, iterations);
     let cipher = ChaCha20Poly1305::new((&derived_key).into());
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ciphertext_res = cipher.encrypt(
@@ -627,5 +639,18 @@ mod tests {
         env.ciphertext_hex = chars.into_iter().collect();
         fs::write(&vault_path, serde_json::to_vec(&env).unwrap()).unwrap();
         assert!(EncryptedVaultProvider::open_with_iterations(&vault_path, key, 10_000).is_err());
+    }
+
+    #[test]
+    fn default_pbkdf2_iterations_meets_owasp_and_matches_legacy_kdf() {
+        assert_eq!(DEFAULT_PBKDF2_ITERATIONS, 600_000);
+        let legacy = kat0_pipeline_engine::sha256::pbkdf2_hmac_sha256(
+            b"compat-passphrase",
+            b"0123456789abcdef",
+            10_000,
+        );
+        let rustcrypto =
+            pbkdf2_hmac_array::<Sha256, 32>(b"compat-passphrase", b"0123456789abcdef", 10_000);
+        assert_eq!(legacy, rustcrypto);
     }
 }

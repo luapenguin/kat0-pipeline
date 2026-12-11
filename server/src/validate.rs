@@ -11,7 +11,7 @@ use tokio::fs;
 use crate::RunResult;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FailureKind {
+pub(crate) enum FailureKind {
     Startup,
     Assertion,
     Timeout,
@@ -36,17 +36,17 @@ impl FailureKind {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum FailureSite {
+pub(crate) enum FailureSite {
     Run,
     Task { job: String, step: Option<String> },
     Report(PathBuf),
 }
 
 #[derive(Debug)]
-pub struct Failure {
-    pub kind: FailureKind,
-    pub site: FailureSite,
-    pub cause: Box<dyn Error + Send + Sync>,
+pub(crate) struct Failure {
+    pub(crate) kind: FailureKind,
+    pub(crate) site: FailureSite,
+    pub(crate) cause: Box<dyn Error + Send + Sync>,
 }
 
 impl fmt::Display for Failure {
@@ -74,11 +74,11 @@ impl Error for Failure {
 }
 
 #[derive(Debug)]
-pub struct ValidationError(Vec<Failure>);
+pub(crate) struct ValidationError(Vec<Failure>);
 
 impl ValidationError {
     /// Imported failures in definition order, followed by any report failure.
-    pub fn failures(&self) -> &[Failure] {
+    pub(crate) fn failures(&self) -> &[Failure] {
         &self.0
     }
 }
@@ -103,13 +103,13 @@ impl Error for ValidationError {
 
 #[must_use = "check the validation result before reporting success"]
 #[derive(Debug)]
-pub struct Validation<'a> {
-    pub report_path: Option<&'a Path>,
-    pub result: Result<(), ValidationError>,
+pub(crate) struct Validation<'a> {
+    pub(crate) report_path: Option<&'a Path>,
+    pub(crate) result: Result<(), ValidationError>,
 }
 
 /// Checks the output without discarding independently recorded failures.
-pub async fn run<'a>(
+pub(crate) async fn run<'a>(
     mut failures: Vec<Failure>,
     path: &'a Path,
     saved: RunResult,

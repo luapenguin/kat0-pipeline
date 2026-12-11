@@ -140,8 +140,12 @@ impl DagPlan {
                         job.id, dep
                     )));
                 };
-                dependents[dep_idx].push(idx);
-                indegree[idx] += 1;
+                if let Some(children) = dependents.get_mut(dep_idx) {
+                    children.push(idx);
+                }
+                if let Some(deg) = indegree.get_mut(idx) {
+                    *deg += 1;
+                }
             }
         }
 
@@ -155,10 +159,14 @@ impl DagPlan {
         let mut topo_indices = Vec::with_capacity(count);
         while let Some(current) = ready.pop_front() {
             topo_indices.push(current);
-            for &child in &dependents[current] {
-                indegree[child] -= 1;
-                if indegree[child] == 0 {
-                    ready.push_back(child);
+            if let Some(children) = dependents.get(current) {
+                for &child in children {
+                    if let Some(deg) = indegree.get_mut(child) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.push_back(child);
+                        }
+                    }
                 }
             }
         }
@@ -167,7 +175,7 @@ impl DagPlan {
             let cyclic: Vec<&str> = jobs
                 .iter()
                 .enumerate()
-                .filter(|(idx, _)| indegree[*idx] > 0)
+                .filter(|(idx, _)| indegree.get(*idx).copied().unwrap_or(0) > 0)
                 .map(|(_, job)| job.id.as_str())
                 .collect();
             return Err(EngineError::new(format!(
@@ -180,13 +188,23 @@ impl DagPlan {
         let mut layer = vec![0usize; count];
         let mut max_layer = 0usize;
         for &idx in &topo_indices {
-            let depth = jobs[idx]
-                .needs
-                .iter()
-                .filter_map(|dep| index_by_id.get(dep).map(|&dep_idx| layer[dep_idx] + 1))
-                .max()
+            let depth = jobs
+                .get(idx)
+                .map(|job| {
+                    job.needs
+                        .iter()
+                        .filter_map(|dep| {
+                            index_by_id
+                                .get(dep)
+                                .and_then(|&dep_idx| layer.get(dep_idx).map(|&d| d + 1))
+                        })
+                        .max()
+                        .unwrap_or(0)
+                })
                 .unwrap_or(0);
-            layer[idx] = depth;
+            if let Some(slot) = layer.get_mut(idx) {
+                *slot = depth;
+            }
             max_layer = max_layer.max(depth);
         }
 
@@ -206,7 +224,13 @@ impl DagPlan {
         let mut buckets: Vec<StageBucket> =
             (0..column_count).map(|_| StageBucket::default()).collect();
         for (idx, job) in jobs.iter().enumerate() {
-            let bucket = &mut buckets[layer[idx]];
+            let Some(bucket) = layer
+                .get(idx)
+                .copied()
+                .and_then(|bucket_idx| buckets.get_mut(bucket_idx))
+            else {
+                continue;
+            };
             if bucket.title.is_none()
                 && let Some(stage) = &job.stage
             {
@@ -243,7 +267,7 @@ impl DagPlan {
 
         let topological_order = topo_indices
             .into_iter()
-            .map(|idx| jobs[idx].id.clone())
+            .filter_map(|idx| jobs.get(idx).map(|job| job.id.clone()))
             .collect();
         let job_map = jobs.into_iter().map(|job| (job.id.clone(), job)).collect();
 

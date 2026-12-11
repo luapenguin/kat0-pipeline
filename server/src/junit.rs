@@ -17,7 +17,7 @@ use kat0_pipeline_protocol::{
 use crate::RunResult;
 
 /// Renders a validated [`Snapshot`] (and optional recorded typed failures) into JUnit XML 1.0.
-pub fn render(snapshot: &Snapshot, failures: &[RecordedFailure]) -> String {
+pub(crate) fn render(snapshot: &Snapshot, failures: &[RecordedFailure]) -> String {
     let summary = snapshot.summary();
     let mut failure_kinds: HashMap<(&str, Option<&str>), FailureKind> = HashMap::new();
     for entry in failures {
@@ -227,7 +227,7 @@ fn escape_xml(input: &str) -> String {
 
 /// Validates before running a child command that a `--junit` target path does not already
 /// exist and has a valid directory ancestor so existing files are rejected fail-fast.
-pub async fn validate_target(path: &Path) -> RunResult {
+pub(crate) async fn validate_target(path: &Path) -> RunResult {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || -> io::Result<()> {
         if path.file_name().is_none() {
@@ -275,7 +275,7 @@ pub async fn validate_target(path: &Path) -> RunResult {
 }
 
 /// Atomically writes JUnit XML to `path` without overwriting an existing file (`persist_noclobber`).
-pub async fn write_atomic(path: &Path, xml: &str) -> RunResult {
+pub(crate) async fn write_atomic(path: &Path, xml: &str) -> RunResult {
     let path = path.to_owned();
     let bytes = xml.as_bytes().to_vec();
     tokio::task::spawn_blocking(move || -> io::Result<()> {

@@ -196,7 +196,7 @@ fn rejects_invalid_transitions_clock_regression_overlaps_and_oversized_lines() {
             schema_version: 2,
             definition: match minimal_run_started() {
                 Event::RunStarted { definition, .. } => definition,
-                _ => unreachable!(),
+                _ => panic!("expected RunStarted event"),
             },
             workers: None,
         })
@@ -207,7 +207,7 @@ fn rejects_invalid_transitions_clock_regression_overlaps_and_oversized_lines() {
             schema_version: 3,
             definition: match minimal_run_started() {
                 Event::RunStarted { definition, .. } => definition,
-                _ => unreachable!(),
+                _ => panic!("expected RunStarted event"),
             },
             workers: Some(0),
         })

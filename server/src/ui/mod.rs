@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-pub mod browser;
-pub mod terminal;
+pub(crate) mod browser;
+pub(crate) mod terminal;
 
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum UiMode {
+pub(crate) enum UiMode {
     #[default]
     Terminal,
     Browser,
@@ -14,7 +14,7 @@ pub enum UiMode {
 }
 
 impl UiMode {
-    pub fn parse(value: &str) -> Result<Self, String> {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
         match value {
             "terminal" => Ok(Self::Terminal),
             "browser" => Ok(Self::Browser),
@@ -25,11 +25,11 @@ impl UiMode {
         }
     }
 
-    pub fn uses_terminal(self) -> bool {
+    pub(crate) fn uses_terminal(self) -> bool {
         matches!(self, Self::Terminal | Self::Both)
     }
 
-    pub fn uses_browser(self) -> bool {
+    pub(crate) fn uses_browser(self) -> bool {
         matches!(self, Self::Browser | Self::Both)
     }
 }
