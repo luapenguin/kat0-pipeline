@@ -12,7 +12,7 @@ use tokio::{
 };
 
 /// Environment variable passed to the orchestrated child process pointing to the NDJSON v3 IPC endpoint.
-pub const EVENTS_SOCK_ENV: &str = "KAT0_PIPELINE_EVENTS_SOCK";
+pub(crate) const EVENTS_SOCK_ENV: &str = "KAT0_PIPELINE_EVENTS_SOCK";
 
 #[cfg(any(unix, windows))]
 const CHANNEL_CAPACITY: usize = 256;
@@ -28,7 +28,8 @@ const MAX_WIRE_LINE_BYTES: usize = if MAX_GRAPH_EXPANDED_LINE_BYTES > MAX_RUN_ST
 } + 2;
 const MAX_CONSECUTIVE_PROTOCOL_ERRORS: usize = 16;
 
-pub enum IncomingMessage {
+#[derive(Debug)]
+pub(crate) enum IncomingMessage {
     Event(Event),
     ProtocolError(String),
 }
@@ -38,22 +39,22 @@ pub enum IncomingMessage {
 /// - On Unix platforms this binds a private `0700` Unix domain socket and verifies peer UID.
 /// - On Windows this hosts a local-only Named Pipe (`reject_remote_clients(true)`).
 /// - Dropping or closing the handle stops accepting new clients and cleans up transport state.
-pub struct EventSocket {
+pub(crate) struct EventSocket {
     inner: transport::Endpoint,
 }
 
 impl EventSocket {
-    pub fn bind() -> io::Result<(Self, mpsc::Receiver<IncomingMessage>)> {
+    pub(crate) fn bind() -> io::Result<(Self, mpsc::Receiver<IncomingMessage>)> {
         let (inner, rx) = transport::Endpoint::bind()?;
         Ok((Self { inner }, rx))
     }
 
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.inner.path()
     }
 
     /// Stops accepting new connections, drains active readers, and cleans up transport state.
-    pub async fn close(self) {
+    pub(crate) async fn close(self) {
         self.inner.close().await;
     }
 }
@@ -311,7 +312,7 @@ mod transport {
         use tokio::{io::AsyncWriteExt as _, net::UnixStream};
 
         use super::*;
-        use crate::ipc::{EventSocket, MAX_WIRE_LINE_BYTES};
+        use crate::transport::ipc::{EventSocket, MAX_WIRE_LINE_BYTES};
 
         #[tokio::test]
         async fn binds_private_0700_socket_and_closes_stream_after_oversized_line() {
@@ -554,7 +555,7 @@ mod transport {
         use tokio::{io::AsyncWriteExt as _, net::windows::named_pipe::ClientOptions};
 
         use super::*;
-        use crate::ipc::{EventSocket, MAX_WIRE_LINE_BYTES};
+        use crate::transport::ipc::{EventSocket, MAX_WIRE_LINE_BYTES};
 
         #[tokio::test]
         async fn hosts_local_named_pipe_and_closes_stream_after_oversized_line() {

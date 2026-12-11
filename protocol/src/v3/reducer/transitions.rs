@@ -32,7 +32,14 @@ impl RunState {
             .job_locations
             .get(job_id)
             .ok_or_else(|| ProtocolError::new(format!("Unknown job: {job_id:?}")))?;
-        for dependency in &self.snapshot.definition().columns[col_idx].jobs[job_idx].dependencies {
+        let job_def = self
+            .snapshot
+            .definition()
+            .columns
+            .get(col_idx)
+            .and_then(|col| col.jobs.get(job_idx))
+            .ok_or_else(|| ProtocolError::new(format!("Unknown job: {job_id:?}")))?;
+        for dependency in &job_def.dependencies {
             let status = self
                 .snapshot
                 .job_status(dependency)
@@ -104,10 +111,17 @@ impl RunState {
         let case_key = (job_id.to_owned(), case_id.to_owned());
         if let Some(&case_idx) = self.case_locations.get(&case_key) {
             if let Some(provided_title) = title.as_deref() {
-                let expected_title = self.snapshot.definition().columns[col_idx].jobs[job_idx]
-                    .cases[case_idx]
-                    .title
-                    .as_str();
+                let expected_title = self
+                    .snapshot
+                    .definition()
+                    .columns
+                    .get(col_idx)
+                    .and_then(|col| col.jobs.get(job_idx))
+                    .and_then(|job| job.cases.get(case_idx))
+                    .map(|case| case.title.as_str())
+                    .ok_or_else(|| {
+                        ProtocolError::new(format!("Unknown case {case_id:?} in {job_id:?}"))
+                    })?;
                 if expected_title != provided_title {
                     return Err(ProtocolError::new(format!(
                         "Title for case {case_id:?} does not match definition"
@@ -157,9 +171,14 @@ impl RunState {
                 ))
             })?;
             validate_label(case_id, &title)?;
-            let job_case_count = self.snapshot.definition().columns[col_idx].jobs[job_idx]
-                .cases
-                .len();
+            let job_case_count = self
+                .snapshot
+                .definition()
+                .columns
+                .get(col_idx)
+                .and_then(|col| col.jobs.get(job_idx))
+                .map(|job| job.cases.len())
+                .ok_or_else(|| ProtocolError::new(format!("Unknown job: {job_id:?}")))?;
             if job_case_count >= MAX_CASES_PER_JOB {
                 return Err(ProtocolError::new(format!(
                     "Job {job_id:?} exceeds maximum of {MAX_CASES_PER_JOB} cases"
@@ -170,7 +189,13 @@ impl RunState {
                     "Pipeline run exceeds maximum of {MAX_TOTAL_CASES} total cases"
                 )));
             }
-            let def_job = &mut self.snapshot.definition_mut().columns[col_idx].jobs[job_idx];
+            let def_job = self
+                .snapshot
+                .definition_mut()
+                .columns
+                .get_mut(col_idx)
+                .and_then(|col| col.jobs.get_mut(job_idx))
+                .ok_or_else(|| ProtocolError::new(format!("Unknown job: {job_id:?}")))?;
             let new_case_idx = def_job.cases.len();
             def_job.cases.push(Case {
                 id: case_id.to_owned(),
@@ -605,7 +630,13 @@ impl RunState {
             .step_locations
             .get(&(scope.clone(), step_id.to_owned()))?;
         let &(col_idx, job_idx) = self.job_locations.get(&scope.job_id)?;
-        let job = &self.snapshot.definition().columns[col_idx].jobs[job_idx];
+        let job = self
+            .snapshot
+            .definition()
+            .columns
+            .get(col_idx)?
+            .jobs
+            .get(job_idx)?;
         let step = match scope.case_id.as_deref() {
             Some(case_id) => {
                 let &case_idx = self
@@ -647,9 +678,23 @@ impl RunState {
             ),
             None => None,
         };
-        let job = &mut self.snapshot.definition_mut().columns[col_idx].jobs[job_idx];
+        let job = self
+            .snapshot
+            .definition_mut()
+            .columns
+            .get_mut(col_idx)
+            .and_then(|col| col.jobs.get_mut(job_idx))
+            .ok_or_else(|| ProtocolError::new(format!("Unknown job: {:?}", scope.job_id)))?;
         let steps = match case_idx {
-            Some(idx) => &mut job.cases[idx].steps,
+            Some(idx) => {
+                let case = job.cases.get_mut(idx).ok_or_else(|| {
+                    ProtocolError::new(format!(
+                        "Unknown case {:?} in {:?}",
+                        scope.case_id, scope.job_id
+                    ))
+                })?;
+                &mut case.steps
+            }
             None => &mut job.steps,
         };
         if steps.len() >= MAX_STEPS_PER_CONTAINER {

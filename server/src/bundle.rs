@@ -23,62 +23,23 @@ const DATA_TAG: &str = r#"<script id="run-data" type="application/json">"#;
 const SNAPSHOT_SLOT: &str = "__RUN_SNAPSHOT__";
 const SCRIPT_END: &str = "</script>";
 
-pub struct Bundle {
+const LIVE_LOADER_BODY: &str = r#"import("/assets/panel.js").then((mod)=>mod.default({module_or_path:"/assets/panel.wasm"}).then(()=>mod.hydrate()));"#;
+
+struct RenderedTemplate {
     html: String,
     live_at: usize,
     snapshot_at: usize,
-    loader_csp_hash: String,
 }
 
-impl Bundle {
-    /// Builds the self-contained panel bundle from assets embedded at compile time.
-    pub fn embedded() -> RunResult<Self> {
-        Self::from_assets(TEMPLATE, PANEL_JS, PANEL_WASM, PANEL_CSS)
-    }
-
-    /// Returns the CSP SHA-256 source expression (`'sha256-<base64>'`) for the inline loader script.
-    pub fn loader_csp_hash(&self) -> &str {
-        &self.loader_csp_hash
-    }
-
-    pub fn render(&self, snapshot: &Snapshot, live: bool) -> RunResult<String> {
-        Ok(self.render_json(&serde_json::to_string(snapshot)?, live))
-    }
-
-    pub(crate) fn render_json(&self, json: &str, live: bool) -> String {
-        // Prevent JSON values from terminating (or changing the parsing of) the script element.
-        let json = json.replace('<', "\\u003c");
-        let mut html = String::with_capacity(self.html.len() + json.len());
-        html.push_str(&self.html[..self.live_at]);
-        html.push_str(if live { "true" } else { "false" });
-        html.push_str(&self.html[self.live_at + "false".len()..self.snapshot_at]);
-        html.push_str(&json);
-        html.push_str(&self.html[self.snapshot_at + SNAPSHOT_SLOT.len()..]);
-        html
-    }
-
-    /// Publishes a complete offline report at a new path, without replacing a file.
-    pub async fn save(&self, snapshot: &Snapshot, path: &Path) -> RunResult {
-        let html = self.render(snapshot, false)?;
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || publish_report(&path, &html)).await??;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
-        Self::from_assets(TEMPLATE, b"js", b"\0asm", b"css").unwrap()
-    }
-
-    fn from_assets(template: &str, js: &[u8], wasm: &[u8], css: &[u8]) -> RunResult<Self> {
+impl RenderedTemplate {
+    fn from_template(template: &str, css: &[u8], loader_element: &str) -> RunResult<Self> {
         let mut html = template.to_owned();
         replace_unique(
             &mut html,
             CSS_SLOT,
             &data_url("text/css;charset=utf-8", css),
         )?;
-        let (loader_element, loader_csp_hash) = inline_loader(js, wasm)?;
-        replace_unique(&mut html, LOADER_SLOT, &loader_element)?;
+        replace_unique(&mut html, LOADER_SLOT, loader_element)?;
 
         let live_at =
             unique_offset(&html, &format!(r#"{PANEL_PREFIX}false""#))? + PANEL_PREFIX.len();
@@ -91,7 +52,114 @@ impl Bundle {
             html,
             live_at,
             snapshot_at,
+        })
+    }
+
+    fn render_json(&self, json: &str, live: bool) -> String {
+        // Prevent JSON values from terminating (or changing the parsing of) the script element.
+        let json = json.replace('<', "\\u003c");
+        let mut html = String::with_capacity(self.html.len() + json.len());
+        if let (Some(head), Some(mid), Some(tail)) = (
+            self.html.get(..self.live_at),
+            self.html
+                .get(self.live_at + "false".len()..self.snapshot_at),
+            self.html.get(self.snapshot_at + SNAPSHOT_SLOT.len()..),
+        ) {
+            html.push_str(head);
+            html.push_str(if live { "true" } else { "false" });
+            html.push_str(mid);
+            html.push_str(&json);
+            html.push_str(tail);
+        }
+        html
+    }
+}
+
+pub(crate) struct Bundle {
+    offline: RenderedTemplate,
+    live: RenderedTemplate,
+    loader_csp_hash: String,
+    panel_js: Vec<u8>,
+    panel_wasm: Vec<u8>,
+}
+
+impl std::fmt::Debug for Bundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bundle")
+            .field("loader_csp_hash", &self.loader_csp_hash)
+            .field("panel_js_bytes", &self.panel_js.len())
+            .field("panel_wasm_bytes", &self.panel_wasm.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Bundle {
+    /// Builds the self-contained panel bundle from assets embedded at compile time.
+    pub(crate) fn embedded() -> RunResult<Self> {
+        Self::from_assets(TEMPLATE, PANEL_JS, PANEL_WASM, PANEL_CSS)
+    }
+
+    /// Returns the CSP SHA-256 source expression (`'sha256-<base64>'`) for the live HTTP loader
+    /// script that imports `/assets/panel.js` and `/assets/panel.wasm` from `'self'`.
+    pub(crate) fn loader_csp_hash(&self) -> &str {
+        &self.loader_csp_hash
+    }
+
+    /// Returns the raw JavaScript module bytes served at `/assets/panel.js` in live HTTP mode.
+    pub(crate) fn panel_js(&self) -> &[u8] {
+        &self.panel_js
+    }
+
+    /// Returns the raw WebAssembly bytes served at `/assets/panel.wasm` in live HTTP mode.
+    pub(crate) fn panel_wasm(&self) -> &[u8] {
+        &self.panel_wasm
+    }
+
+    /// Renders a 100% self-contained offline HTML report embedding JS/WASM/CSS as `data:` URLs.
+    pub(crate) fn render(&self, snapshot: &Snapshot, live: bool) -> RunResult<String> {
+        Ok(self.render_json(&serde_json::to_string(snapshot)?, live))
+    }
+
+    /// Renders a live HTTP panel page referencing `/assets/panel.js` and `/assets/panel.wasm`
+    /// under `'self'` so the HTTP CSP never needs `script-src data:`.
+    pub(crate) fn render_live(&self, snapshot: &Snapshot, live: bool) -> RunResult<String> {
+        Ok(self.render_live_json(&serde_json::to_string(snapshot)?, live))
+    }
+
+    pub(crate) fn render_json(&self, json: &str, live: bool) -> String {
+        self.offline.render_json(json, live)
+    }
+
+    pub(crate) fn render_live_json(&self, json: &str, live: bool) -> String {
+        self.live.render_json(json, live)
+    }
+
+    /// Publishes a complete offline report at a new path, without replacing a file.
+    pub(crate) async fn save(&self, snapshot: &Snapshot, path: &Path) -> RunResult {
+        let html = self.render(snapshot, false)?;
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || publish_report(&path, &html)).await??;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::from_assets(TEMPLATE, b"js", b"\0asm", b"css").unwrap()
+    }
+
+    fn from_assets(template: &str, js: &[u8], wasm: &[u8], css: &[u8]) -> RunResult<Self> {
+        let offline_loader = offline_inline_loader(js, wasm)?;
+        let offline = RenderedTemplate::from_template(template, css, &offline_loader)?;
+
+        let (live_loader, loader_csp_hash) = live_inline_loader();
+        let live = RenderedTemplate::from_template(template, css, &live_loader)?;
+
+        Ok(Self {
+            offline,
+            live,
             loader_csp_hash,
+            panel_js: js.to_vec(),
+            panel_wasm: wasm.to_vec(),
         })
     }
 }
@@ -114,18 +182,22 @@ fn publish_report(path: &Path, html: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn inline_loader(js: &[u8], wasm: &[u8]) -> RunResult<(String, String)> {
+fn offline_inline_loader(js: &[u8], wasm: &[u8]) -> RunResult<String> {
     let js_url = serde_json::to_string(&data_url("text/javascript", js))?;
     let wasm_url = serde_json::to_string(&data_url("application/wasm", wasm))?;
     let script_body = format!(
         r#"import({js_url}).then((mod)=>mod.default({{module_or_path:{wasm_url}}}).then(()=>mod.hydrate()));"#
     );
+    Ok(format!(r#"<script type="module">{script_body}</script>"#))
+}
+
+fn live_inline_loader() -> (String, String) {
     let csp_hash = format!(
         "'sha256-{}'",
-        STANDARD.encode(sha256::digest(script_body.as_bytes()))
+        STANDARD.encode(sha256::digest(LIVE_LOADER_BODY.as_bytes()))
     );
-    let element = format!(r#"<script type="module">{script_body}</script>"#);
-    Ok((element, csp_hash))
+    let element = format!(r#"<script type="module">{LIVE_LOADER_BODY}</script>"#);
+    (element, csp_hash)
 }
 
 fn unique_offset(text: &str, marker: &str) -> RunResult<usize> {
@@ -162,13 +234,32 @@ mod tests {
     #[test]
     fn embedded_bundle_is_self_contained_and_renders_valid_loader() {
         let bundle = Bundle::embedded().expect("embedded panel assets must build");
-        assert!(bundle.html.contains("data:text/css;charset=utf-8;base64,"));
-        assert!(bundle.html.contains("data:text/javascript;base64,"));
-        assert!(bundle.html.contains("data:application/wasm;base64,"));
-        assert!(bundle.html.contains("mod.default({module_or_path:"));
-        assert!(bundle.html.contains("mod.hydrate()"));
-        assert!(!bundle.html.contains(r#"rel="modulepreload""#));
-        assert!(!bundle.html.contains(r#"rel="preload""#));
+        assert!(
+            bundle
+                .offline
+                .html
+                .contains("data:text/css;charset=utf-8;base64,")
+        );
+        assert!(bundle.offline.html.contains("data:text/javascript;base64,"));
+        assert!(
+            bundle
+                .offline
+                .html
+                .contains("data:application/wasm;base64,")
+        );
+        assert!(bundle.offline.html.contains("mod.default({module_or_path:"));
+        assert!(bundle.offline.html.contains("mod.hydrate()"));
+        assert!(!bundle.offline.html.contains(r#"rel="modulepreload""#));
+        assert!(!bundle.offline.html.contains(r#"rel="preload""#));
+        assert!(bundle.live.html.contains(r#"import("/assets/panel.js")"#));
+        assert!(
+            bundle
+                .live
+                .html
+                .contains(r#"module_or_path:"/assets/panel.wasm""#)
+        );
+        assert!(!bundle.live.html.contains("data:text/javascript;base64,"));
+        assert!(!bundle.live.html.contains("data:application/wasm;base64,"));
         assert!(bundle.loader_csp_hash().starts_with("'sha256-"));
         assert!(bundle.loader_csp_hash().ends_with('\''));
     }
@@ -176,29 +267,26 @@ mod tests {
     #[test]
     fn embeds_assets_into_template_without_external_preloads() {
         let bundle = Bundle::from_assets(TEMPLATE, b"js", b"\0asm", b"css").unwrap();
-        let expected_loader = concat!(
+        let expected_offline_loader = concat!(
             r#"<script type="module">import("data:text/javascript;base64,anM=")"#,
             r#".then((mod)=>mod.default({module_or_path:"data:application/wasm;base64,AGFzbQ=="})"#,
             r#".then(()=>mod.hydrate()));</script>"#
         );
         assert_eq!(
-            bundle.html,
+            bundle.offline.html,
             TEMPLATE
                 .replace(CSS_SLOT, "data:text/css;charset=utf-8;base64,Y3Nz")
-                .replace(LOADER_SLOT, expected_loader)
+                .replace(LOADER_SLOT, expected_offline_loader)
         );
-        assert!(!bundle.html.contains(r#"rel="modulepreload""#));
-        assert!(!bundle.html.contains(r#"rel="preload""#));
-        let expected_body = concat!(
-            r#"import("data:text/javascript;base64,anM=")"#,
-            r#".then((mod)=>mod.default({module_or_path:"data:application/wasm;base64,AGFzbQ=="})"#,
-            r#".then(()=>mod.hydrate()));"#
-        );
+        assert!(!bundle.offline.html.contains(r#"rel="modulepreload""#));
+        assert!(!bundle.offline.html.contains(r#"rel="preload""#));
         let expected_hash = format!(
             "'sha256-{}'",
-            STANDARD.encode(sha256::digest(expected_body.as_bytes()))
+            STANDARD.encode(sha256::digest(LIVE_LOADER_BODY.as_bytes()))
         );
         assert_eq!(bundle.loader_csp_hash(), expected_hash);
+        assert_eq!(bundle.panel_js(), b"js");
+        assert_eq!(bundle.panel_wasm(), b"\0asm");
     }
 
     #[test]

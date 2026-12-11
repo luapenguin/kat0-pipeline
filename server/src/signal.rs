@@ -7,13 +7,13 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 
 /// Default grace period given to an orchestrated child to run its `Cleanup` stage after `SIGINT`/`SIGTERM`.
-pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
+pub(crate) const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 /// Upper bound accepted for `--shutdown-grace-ms`.
-pub const MAX_SHUTDOWN_GRACE_MS: u64 = 120_000;
+pub(crate) const MAX_SHUTDOWN_GRACE_MS: u64 = 120_000;
 
 /// Places the child process in its own process group on Unix so a final `SIGKILL` escalation
 /// reaps any orphaned grandchild processes (browsers, upstream servers, test fixtures).
-pub fn configure_child_command(command: &mut Command) {
+pub(crate) fn configure_child_command(command: &mut Command) {
     #[cfg(unix)]
     {
         command.process_group(0);
@@ -25,7 +25,7 @@ pub fn configure_child_command(command: &mut Command) {
 }
 
 /// Waits for the next user or orchestrator termination signal (`SIGINT`, and `SIGTERM` on Unix).
-pub async fn next_shutdown_signal() {
+pub(crate) async fn next_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -52,7 +52,7 @@ pub async fn next_shutdown_signal() {
 ///
 /// Returns `true` when graceful termination was requested (or the child already exited) and the
 /// caller should wait up to the configured shutdown grace period.
-pub fn send_graceful_terminate(child: &Child) -> bool {
+pub(crate) fn send_graceful_terminate(child: &Child) -> bool {
     #[cfg(unix)]
     {
         use rustix::process::{Pid, Signal, kill_process};
@@ -81,7 +81,7 @@ pub fn send_graceful_terminate(child: &Child) -> bool {
 
 /// Forcefully terminates the child (and its entire process group on Unix) after the grace period
 /// expires or a second cancellation signal arrives.
-pub async fn force_kill_tree(child: &mut Child) {
+pub(crate) async fn force_kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
         use rustix::process::{Pid, Signal, kill_process_group};

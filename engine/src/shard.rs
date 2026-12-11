@@ -178,16 +178,15 @@ pub fn assign_shard(
             });
             let mut bin_loads = vec![0u64; total_bins];
             for (key, dur) in ranked {
-                let mut best_bin = 0usize;
-                let mut best_load = bin_loads[0];
-                for (bin, &load) in bin_loads.iter().enumerate().skip(1) {
-                    if load < best_load {
-                        best_load = load;
-                        best_bin = bin;
-                    }
-                }
+                let Some((best_bin, load)) = bin_loads
+                    .iter_mut()
+                    .enumerate()
+                    .min_by_key(|(_, load)| **load)
+                else {
+                    continue;
+                };
                 // Treat 0ms items as weight 1 so unknown/instant items spread evenly across bins.
-                bin_loads[best_bin] = bin_loads[best_bin].saturating_add(dur.max(1));
+                *load = load.saturating_add(dur.max(1));
                 if best_bin == target_bin {
                     owned.insert(key.to_owned());
                 }

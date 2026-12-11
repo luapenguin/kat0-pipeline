@@ -23,34 +23,34 @@ use crate::{
 };
 
 /// Default debounce window after detecting a filesystem modification.
-pub const DEFAULT_DEBOUNCE_MS: u64 = 300;
+pub(crate) const DEFAULT_DEBOUNCE_MS: u64 = 300;
 /// Default filesystem polling interval.
-pub const DEFAULT_POLL_MS: u64 = 200;
+pub(crate) const DEFAULT_POLL_MS: u64 = 200;
 /// Maximum configurable debounce window (30 seconds).
-pub const MAX_DEBOUNCE_MS: u64 = 30_000;
+pub(crate) const MAX_DEBOUNCE_MS: u64 = 30_000;
 /// Maximum configurable polling interval (5 seconds).
-pub const MAX_POLL_MS: u64 = 5_000;
+pub(crate) const MAX_POLL_MS: u64 = 5_000;
 
 /// Configuration for [`execute`].
 #[derive(Clone, Debug)]
-pub struct WatchOptions {
-    pub workflow_path: PathBuf,
-    pub watch_paths: Vec<PathBuf>,
-    pub debounce: Duration,
-    pub poll_interval: Duration,
-    pub max_runs: Option<usize>,
-    pub ui: UiMode,
-    pub write_html: bool,
-    pub open_browser: bool,
-    pub fail_fast: bool,
-    pub workers: Option<u16>,
-    pub history_db: Option<PathBuf>,
-    pub vault_path: Option<PathBuf>,
-    pub vars: BTreeMap<String, String>,
-    pub verbose: bool,
-    pub report_root: PathBuf,
-    pub browser_grace: Duration,
-    pub shutdown_grace: Duration,
+pub(crate) struct WatchOptions {
+    pub(crate) workflow_path: PathBuf,
+    pub(crate) watch_paths: Vec<PathBuf>,
+    pub(crate) debounce: Duration,
+    pub(crate) poll_interval: Duration,
+    pub(crate) max_runs: Option<usize>,
+    pub(crate) ui: UiMode,
+    pub(crate) write_html: bool,
+    pub(crate) open_browser: bool,
+    pub(crate) fail_fast: bool,
+    pub(crate) workers: Option<u16>,
+    pub(crate) history_db: Option<PathBuf>,
+    pub(crate) vault_path: Option<PathBuf>,
+    pub(crate) vars: BTreeMap<String, String>,
+    pub(crate) verbose: bool,
+    pub(crate) report_root: PathBuf,
+    pub(crate) browser_grace: Duration,
+    pub(crate) shutdown_grace: Duration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +63,7 @@ type WatchSnapshot = BTreeMap<PathBuf, FileStamp>;
 
 /// Executes the workflow immediately and re-runs it whenever watched paths change (with debounce
 /// and graceful cancellation of any in-flight run).
-pub async fn execute(options: WatchOptions) -> RunResult {
+pub(crate) async fn execute(options: WatchOptions) -> RunResult {
     let watch_paths = resolve_watch_paths(&options.workflow_path, &options.watch_paths)?;
     let mut baseline = scan_paths(&watch_paths)?;
     let mut ticker = interval(options.poll_interval);

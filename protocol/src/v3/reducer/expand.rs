@@ -150,8 +150,7 @@ impl RunState {
                             .is_some_and(|&(dep_col, _)| dep_col < next_col_idx)
                     })
                 });
-            if fits_next_col {
-                let target_col = &mut candidate_def.columns[next_col_idx];
+            if fits_next_col && let Some(target_col) = candidate_def.columns.get_mut(next_col_idx) {
                 for job in added_jobs {
                     let job_idx = target_col.jobs.len();
                     inserted_jobs.push((next_col_idx, job_idx, job.clone()));

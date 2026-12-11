@@ -25,10 +25,10 @@ use tokio::{process::Command, sync::mpsc, time::Sleep};
 use crate::{
     RunResult,
     bundle::Bundle,
-    ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
     junit,
     prepare::{OutputTarget, prepare_output, validate_flat_output_dir},
     signal::{self, DEFAULT_SHUTDOWN_GRACE},
+    transport::ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
     ui::{
         UiMode,
         browser::{BrowserSession, DEFAULT_GRACE_PERIOD},
@@ -39,32 +39,36 @@ use crate::{
 };
 
 /// Environment variable set when `kat0-pipeline run --fail-fast` is passed.
-pub const FAIL_FAST_ENV: &str = "KAT0_PIPELINE_FAIL_FAST";
+pub(crate) const FAIL_FAST_ENV: &str = "KAT0_PIPELINE_FAIL_FAST";
 /// Environment variable set when `kat0-pipeline run --shard <K/N>` is passed.
-pub const SHARD_ENV: &str = "KAT0_PIPELINE_SHARD";
+pub(crate) const SHARD_ENV: &str = "KAT0_PIPELINE_SHARD";
 /// Environment variable set when `kat0-pipeline run --rerun-failed <SNAPSHOT>` is passed.
-pub const SELECTION_FILE_ENV: &str = "KAT0_PIPELINE_SELECTION_FILE";
+pub(crate) const SELECTION_FILE_ENV: &str = "KAT0_PIPELINE_SELECTION_FILE";
 
-pub struct RunOptions {
-    pub command: OsString,
-    pub args: Vec<OsString>,
-    pub ui: UiMode,
-    pub write_html: bool,
-    pub fail_fast: bool,
-    pub shard: Option<ShardSpec>,
-    pub rerun_failed: Option<PathBuf>,
-    pub history_db: Option<PathBuf>,
-    pub verbose: bool,
-    pub output: OutputTarget,
-    pub junit_path: Option<PathBuf>,
-    pub open_browser: bool,
-    pub browser_grace: Duration,
-    pub shutdown_grace: Duration,
-    pub bundle: Option<Arc<Bundle>>,
+pub(crate) struct RunOptions {
+    pub(crate) command: OsString,
+    pub(crate) args: Vec<OsString>,
+    pub(crate) ui: UiMode,
+    pub(crate) write_html: bool,
+    pub(crate) fail_fast: bool,
+    pub(crate) shard: Option<ShardSpec>,
+    pub(crate) rerun_failed: Option<PathBuf>,
+    pub(crate) history_db: Option<PathBuf>,
+    pub(crate) verbose: bool,
+    pub(crate) output: OutputTarget,
+    pub(crate) junit_path: Option<PathBuf>,
+    pub(crate) open_browser: bool,
+    pub(crate) browser_grace: Duration,
+    pub(crate) shutdown_grace: Duration,
+    pub(crate) bundle: Option<Arc<Bundle>>,
 }
 
 impl RunOptions {
-    pub fn with_output(command: OsString, args: Vec<OsString>, output: OutputTarget) -> Self {
+    pub(crate) fn with_output(
+        command: OsString,
+        args: Vec<OsString>,
+        output: OutputTarget,
+    ) -> Self {
         let open_browser = std::env::var_os("PIPELINE_NO_OPEN").as_deref() != Some("1".as_ref());
         Self {
             command,
@@ -86,14 +90,14 @@ impl RunOptions {
     }
 
     #[cfg(test)]
-    pub fn new(command: OsString, args: Vec<OsString>, report_root: PathBuf) -> Self {
+    pub(crate) fn new(command: OsString, args: Vec<OsString>, report_root: PathBuf) -> Self {
         Self::with_output(command, args, OutputTarget::ReportRoot(report_root))
     }
 }
 
 /// Orchestrates an external test command connected over a private local IPC endpoint,
 /// streaming NDJSON v3 events into the selected UI presenter(s) and publishing final artifacts.
-pub async fn execute(options: RunOptions) -> RunResult {
+pub(crate) async fn execute(options: RunOptions) -> RunResult {
     if let OutputTarget::FlatDir(dir) = &options.output {
         validate_flat_output_dir(dir).await?;
     }

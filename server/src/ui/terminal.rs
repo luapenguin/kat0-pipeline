@@ -35,7 +35,7 @@ const DURATION_COL_WIDTH: usize = 8;
 /// Uses single-line in-place ANSI updates when attached to an interactive TTY (preventing
 /// line-wrap corruption on `\r\x1b[K`) and untruncated plain aligned lines in non-TTY,
 /// `TERM=dumb`, or `CI` logs.
-pub struct TerminalPresenter<W: Write = io::Stdout> {
+pub(crate) struct TerminalPresenter<W: Write = io::Stdout> {
     writer: W,
     is_tty: bool,
     verbose: bool,
@@ -50,7 +50,7 @@ pub struct TerminalPresenter<W: Write = io::Stdout> {
 }
 
 impl TerminalPresenter<io::Stdout> {
-    pub fn stdout_with_options(verbose: bool) -> Self {
+    pub(crate) fn stdout_with_options(verbose: bool) -> Self {
         let stdout = io::stdout();
         let term = env::var("TERM").ok();
         let ci = env::var("CI").ok();
@@ -67,11 +67,11 @@ impl TerminalPresenter<io::Stdout> {
 
 impl<W: Write> TerminalPresenter<W> {
     #[cfg(test)]
-    pub fn with_width(writer: W, is_tty: bool, width: usize) -> Self {
+    pub(crate) fn with_width(writer: W, is_tty: bool, width: usize) -> Self {
         Self::with_options(writer, is_tty, width, false)
     }
 
-    pub fn with_options(writer: W, is_tty: bool, width: usize, verbose: bool) -> Self {
+    pub(crate) fn with_options(writer: W, is_tty: bool, width: usize, verbose: bool) -> Self {
         Self {
             writer,
             is_tty,
@@ -87,7 +87,7 @@ impl<W: Write> TerminalPresenter<W> {
         }
     }
 
-    pub fn on_start(&mut self, state: &RunState) {
+    pub(crate) fn on_start(&mut self, state: &RunState) {
         let definition = state.snapshot().definition();
         let tests = definition.test_case_count();
         let workers = state.workers();
@@ -122,7 +122,7 @@ impl<W: Write> TerminalPresenter<W> {
         let _ = self.writer.flush();
     }
 
-    pub fn on_event(&mut self, event: &Event, state: &RunState) {
+    pub(crate) fn on_event(&mut self, event: &Event, state: &RunState) {
         let snapshot = state.snapshot();
         match event {
             Event::JobStarted { job_id, .. } => {
@@ -257,7 +257,7 @@ impl<W: Write> TerminalPresenter<W> {
         }
     }
 
-    pub fn on_finish(&mut self, state: &RunState, report_path: Option<&Path>) {
+    pub(crate) fn on_finish(&mut self, state: &RunState, report_path: Option<&Path>) {
         self.clear_active_if_needed();
         let snapshot = state.snapshot();
         let summary = snapshot.summary();
@@ -744,7 +744,7 @@ fn step_title<'a>(
         .map(|step| step.title.as_str())
 }
 
-pub fn format_duration(ms: u64) -> String {
+pub(crate) fn format_duration(ms: u64) -> String {
     if ms < 1_000 {
         format!("{ms}ms")
     } else if ms < 60_000 {

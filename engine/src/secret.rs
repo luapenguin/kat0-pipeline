@@ -84,11 +84,13 @@ pub fn validate_secret_name(name: &str) -> Result<(), EngineError> {
             "Invalid secret name {name:?}: expected 1..={MAX_SECRET_NAME_BYTES} bytes"
         )));
     }
-    let bytes = name.as_bytes();
-    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
-    let rest_ok = bytes[1..]
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let Some((&first, rest)) = name.as_bytes().split_first() else {
+        return Err(EngineError::new(format!(
+            "Invalid secret name {name:?}: expected 1..={MAX_SECRET_NAME_BYTES} bytes"
+        )));
+    };
+    let first_ok = first.is_ascii_alphabetic() || first == b'_';
+    let rest_ok = rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_');
     if !first_ok || !rest_ok {
         return Err(EngineError::new(format!(
             "Invalid secret name {name:?}: expected ASCII identifier [A-Za-z_][A-Za-z0-9_]*"

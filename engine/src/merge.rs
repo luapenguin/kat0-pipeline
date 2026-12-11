@@ -50,13 +50,16 @@ pub fn merge_snapshots(snapshots: &[Snapshot]) -> Result<Snapshot, EngineError> 
         })?;
     }
 
-    if snapshots.len() == 1 {
-        return Ok(snapshots[0].clone());
+    let Some((first_snapshot, rest_snapshots)) = snapshots.split_first() else {
+        return Err(EngineError::new("Cannot merge zero snapshots"));
+    };
+    if rest_snapshots.is_empty() {
+        return Ok(first_snapshot.clone());
     }
 
-    let base_def = snapshots[0].definition();
-    for (idx, snapshot) in snapshots.iter().enumerate().skip(1) {
-        verify_compatible_topology(base_def, snapshot.definition(), idx)?;
+    let base_def = first_snapshot.definition();
+    for (idx, snapshot) in rest_snapshots.iter().enumerate() {
+        verify_compatible_topology(base_def, snapshot.definition(), idx + 1)?;
     }
 
     // Build merged definition (preserving base columns/jobs and unioning dynamic cases/steps).
@@ -69,7 +72,12 @@ pub fn merge_snapshots(snapshots: &[Snapshot]) -> Result<Snapshot, EngineError> 
         for (job_idx, base_job) in base_col.jobs.iter().enumerate() {
             let job_variants: Vec<&Job> = snapshots
                 .iter()
-                .map(|snap| &snap.definition().columns[col_idx].jobs[job_idx])
+                .filter_map(|snap| {
+                    snap.definition()
+                        .columns
+                        .get(col_idx)
+                        .and_then(|col| col.jobs.get(job_idx))
+                })
                 .collect();
 
             let merged_steps = merge_step_defs(&job_variants, |j| j.steps.as_slice())?;
@@ -232,8 +240,8 @@ fn merge_case_defs(
 
     for job in jobs {
         for case in &job.cases {
-            let slot = match index_by_id.get(&case.id).copied() {
-                Some(idx) => &mut pending[idx],
+            let slot_idx = match index_by_id.get(&case.id).copied() {
+                Some(idx) => idx,
                 None => {
                     let idx = pending.len();
                     index_by_id.insert(case.id.clone(), idx);
@@ -243,12 +251,14 @@ fn merge_case_defs(
                         steps: Vec::new(),
                         seen_steps: BTreeSet::new(),
                     });
-                    &mut pending[idx]
+                    idx
                 }
             };
-            for step in &case.steps {
-                if slot.seen_steps.insert(step.id.clone()) {
-                    slot.steps.push(step.clone());
+            if let Some(slot) = pending.get_mut(slot_idx) {
+                for step in &case.steps {
+                    if slot.seen_steps.insert(step.id.clone()) {
+                        slot.steps.push(step.clone());
+                    }
                 }
             }
         }

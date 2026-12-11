@@ -541,7 +541,12 @@ fn create_dir_private(path: &Path) -> Result<(), EngineError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            EngineError::new(format!(
+                "Failed to enforce 0700 permissions on directory {}: {err}",
+                path.display()
+            ))
+        })?;
     }
     Ok(())
 }

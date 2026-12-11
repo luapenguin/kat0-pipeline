@@ -15,14 +15,15 @@ use crate::{
     wire,
 };
 
-pub struct ImportedRun {
-    pub snapshot: Snapshot,
-    pub report_path: PathBuf,
-    pub failures: Vec<Failure>,
+#[derive(Debug)]
+pub(crate) struct ImportedRun {
+    pub(crate) snapshot: Snapshot,
+    pub(crate) report_path: PathBuf,
+    pub(crate) failures: Vec<Failure>,
 }
 
 /// Validates a completed external v2 snapshot before reserving a report path. No jobs are run.
-pub async fn prepare(input: &Path, output_root: &Path) -> RunResult<ImportedRun> {
+pub(crate) async fn prepare(input: &Path, output_root: &Path) -> RunResult<ImportedRun> {
     prepare_run(input, output_root).await.map_err(|source| {
         ImportError {
             path: input.to_owned(),

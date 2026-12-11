@@ -13,21 +13,23 @@ use tokio::sync::watch;
 
 use crate::{
     bundle::Bundle,
-    http::{LocalServer, live_routes_with_artifacts},
-    ipc::EVENTS_SOCK_ENV,
-    sse::PublishedSnapshot,
+    transport::{
+        http::{LocalServer, RunArtifactStore, live_routes_with_artifacts},
+        ipc::EVENTS_SOCK_ENV,
+        sse::PublishedSnapshot,
+    },
 };
 
-pub const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(2);
+pub(crate) const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 /// Owns the loopback Axum/SSE server for `--ui browser` and `--ui both`.
-pub struct BrowserSession {
+pub(crate) struct BrowserSession {
     updates: watch::Sender<PublishedSnapshot>,
     server: LocalServer,
 }
 
 impl BrowserSession {
-    pub fn start(
+    pub(crate) fn start(
         initial: Arc<Snapshot>,
         bundle: Arc<Bundle>,
         open_browser: bool,
@@ -35,16 +37,18 @@ impl BrowserSession {
         Self::start_with_artifacts(initial, bundle, open_browser, None)
     }
 
-    pub fn start_with_artifacts(
+    pub(crate) fn start_with_artifacts(
         initial: Arc<Snapshot>,
         bundle: Arc<Bundle>,
         open_browser: bool,
-        artifact_store: Option<Arc<LocalCasStore>>,
+        artifact_store: Option<(Arc<LocalCasStore>, String)>,
     ) -> io::Result<Self> {
         let (updates, rx) = watch::channel(PublishedSnapshot::new(initial));
         let script_hash = bundle.loader_csp_hash().to_owned();
+        let scoped_store =
+            artifact_store.map(|(store, run_id)| RunArtifactStore::new(store, run_id));
         let server = LocalServer::start(Some(&script_hash), move |shutdown| {
-            live_routes_with_artifacts(rx, bundle, shutdown, artifact_store)
+            live_routes_with_artifacts(rx, bundle, shutdown, scoped_store)
         })?;
         let url = format!("{}/", server.origin());
         println!("[kat0-pipeline] {url}");
@@ -54,11 +58,11 @@ impl BrowserSession {
         Ok(Self { updates, server })
     }
 
-    pub fn publish(&self, snapshot: Arc<Snapshot>) {
+    pub(crate) fn publish(&self, snapshot: Arc<Snapshot>) {
         let _ = self.updates.send(PublishedSnapshot::new(snapshot));
     }
 
-    pub async fn close(self, grace: Duration) -> io::Result<()> {
+    pub(crate) async fn close(self, grace: Duration) -> io::Result<()> {
         if !grace.is_zero() {
             tokio::time::sleep(grace).await;
         }

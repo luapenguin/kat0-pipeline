@@ -20,10 +20,10 @@ use kat0_pipeline_protocol::{
     limits::{MAX_FLAKY_WINDOW, MAX_HISTORY_QUERY_LIMIT},
     model::{FailureKind, JobOrigin, RunSummary, SkipReason, Snapshot, Status},
 };
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 
 /// Current SQLite schema migration version for `history.db`.
-pub const HISTORY_SCHEMA_VERSION: u32 = 3;
+pub const HISTORY_SCHEMA_VERSION: u32 = 4;
 
 /// Metadata supplied when recording a finished pipeline run in [`HistoryStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,16 +73,26 @@ impl HistoryStore {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                    EngineError::new(format!(
+                        "Failed to enforce 0700 permissions on history directory {}: {err}",
+                        parent.display()
+                    ))
+                })?;
             }
         }
         let store = Self { path };
-        let conn = store.connect()?;
-        migrate(&conn)?;
+        let mut conn = store.connect()?;
+        migrate(&mut conn)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&store.path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&store.path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+                EngineError::new(format!(
+                    "Failed to enforce 0600 permissions on history database {}: {err}",
+                    store.path.display()
+                ))
+            })?;
         }
         Ok(store)
     }
@@ -100,13 +110,13 @@ impl HistoryStore {
             ))
         })?;
         conn.busy_timeout(Duration::from_secs(5))
-            .map_err(|err| EngineError::new(format!("Failed to set SQLite busy_timeout: {err}")))?;
+            .map_err(sql_err("Failed to set SQLite busy_timeout"))?;
+        enable_wal_mode(&conn)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )
-        .map_err(|err| EngineError::new(format!("Failed to configure SQLite pragmas: {err}")))?;
+        .map_err(sql_err("Failed to configure SQLite pragmas"))?;
         Ok(conn)
     }
 
@@ -117,8 +127,8 @@ impl HistoryStore {
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
-            .map_err(|err| EngineError::new(format!("Failed to read schema version: {err}")))?;
-        Ok(u32::try_from(version.unwrap_or(0)).unwrap_or(0))
+            .map_err(sql_err("Failed to read schema version"))?;
+        parse_schema_version(version)
     }
 
     /// Atomically persists a finished [`Snapshot`], its job/case execution rows, CAS artifacts,
@@ -131,9 +141,9 @@ impl HistoryStore {
         secret_audits: &[SecretAuditRecord],
     ) -> Result<(), EngineError> {
         let mut conn = self.connect()?;
-        let tx = conn.transaction().map_err(|err| {
-            EngineError::new(format!("Failed to begin history transaction: {err}"))
-        })?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err("Failed to begin history transaction"))?;
         let summary = snapshot.summary();
         let def = snapshot.definition();
 
@@ -166,7 +176,7 @@ impl HistoryStore {
                 usize_to_i64(summary.jobs_skipped),
             ],
         )
-        .map_err(|err| EngineError::new(format!("Failed to insert run record: {err}")))?;
+        .map_err(sql_err("Failed to insert run record"))?;
 
         for col in &def.columns {
             for job in &col.jobs {
@@ -209,7 +219,7 @@ impl HistoryStore {
                         payload_sha256,
                     ],
                 )
-                .map_err(|err| EngineError::new(format!("Failed to insert job_run row: {err}")))?;
+                .map_err(sql_err("Failed to insert job_run row"))?;
 
                 for case in &job.cases {
                     let Some(case_state) = job_state.cases.get(&case.id) else {
@@ -236,9 +246,7 @@ impl HistoryStore {
                             crow.skip_reason.map(skip_reason_to_str),
                         ],
                     )
-                    .map_err(|err| {
-                        EngineError::new(format!("Failed to insert case_run row: {err}"))
-                    })?;
+                    .map_err(sql_err("Failed to insert case_run row"))?;
                 }
             }
         }
@@ -260,7 +268,7 @@ impl HistoryStore {
                     art.ttl_secs.map(u64_to_i64),
                 ],
             )
-            .map_err(|err| EngineError::new(format!("Failed to insert run_artifact row: {err}")))?;
+            .map_err(sql_err("Failed to insert run_artifact row"))?;
         }
 
         for audit in secret_audits {
@@ -275,11 +283,11 @@ impl HistoryStore {
                     u64_to_i64(audit.accessed_at_ms),
                 ],
             )
-            .map_err(|err| EngineError::new(format!("Failed to insert secret_audit row: {err}")))?;
+            .map_err(sql_err("Failed to insert secret_audit row"))?;
         }
 
         tx.commit()
-            .map_err(|err| EngineError::new(format!("Failed to commit history transaction: {err}")))
+            .map_err(sql_err("Failed to commit history transaction"))
     }
 
     /// Lists recorded runs ordered newest-first, filtered by [`HistoryFilter`].
@@ -301,16 +309,12 @@ impl HistoryStore {
                      ORDER BY started_at_ms DESC, run_id DESC
                      LIMIT ?2",
                 )
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to prepare history query: {err}"))
-                })?;
+                .map_err(sql_err("Failed to prepare history query"))?;
             let rows = stmt
                 .query_map(params![status_to_str(status), limit_i64], parse_run_row)
-                .map_err(|err| EngineError::new(format!("Failed to query history runs: {err}")))?;
+                .map_err(sql_err("Failed to query history runs"))?;
             for row in rows {
-                records.push(row.map_err(|err| {
-                    EngineError::new(format!("Failed to decode history run row: {err}"))
-                })?);
+                records.push(row.map_err(sql_err("Failed to decode history run row"))?);
             }
         } else {
             let mut stmt = conn
@@ -323,16 +327,12 @@ impl HistoryStore {
                      ORDER BY started_at_ms DESC, run_id DESC
                      LIMIT ?1",
                 )
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to prepare history query: {err}"))
-                })?;
+                .map_err(sql_err("Failed to prepare history query"))?;
             let rows = stmt
                 .query_map(params![limit_i64], parse_run_row)
-                .map_err(|err| EngineError::new(format!("Failed to query history runs: {err}")))?;
+                .map_err(sql_err("Failed to query history runs"))?;
             for row in rows {
-                records.push(row.map_err(|err| {
-                    EngineError::new(format!("Failed to decode history run row: {err}"))
-                })?);
+                records.push(row.map_err(sql_err("Failed to decode history run row"))?);
             }
         }
         Ok(records)
@@ -376,9 +376,7 @@ impl HistoryStore {
                             origin_kind, parent_job_id, payload_sha256
                      FROM job_runs WHERE run_id = ?1 ORDER BY job_id ASC",
                 )
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to prepare job_runs query: {err}"))
-                })?;
+                .map_err(sql_err("Failed to prepare job_runs query"))?;
             let rows = stmt
                 .query_map(params![run_id], |row| {
                     let origin_kind: String = row.get(10)?;
@@ -413,11 +411,9 @@ impl HistoryStore {
                         origin,
                     })
                 })
-                .map_err(|err| EngineError::new(format!("Failed to query job_runs: {err}")))?;
+                .map_err(sql_err("Failed to query job_runs"))?;
             for r in rows {
-                jobs.push(
-                    r.map_err(|err| EngineError::new(format!("Decode job_run failed: {err}")))?,
-                );
+                jobs.push(r.map_err(sql_err("Decode job_run failed"))?);
             }
         }
 
@@ -429,9 +425,7 @@ impl HistoryStore {
                             attempt_count, flaky, failure_kind, skip_reason
                      FROM case_runs WHERE run_id = ?1 ORDER BY job_id ASC, case_id ASC",
                 )
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to prepare case_runs query: {err}"))
-                })?;
+                .map_err(sql_err("Failed to prepare case_runs query"))?;
             let rows = stmt
                 .query_map(params![run_id], |row| {
                     Ok(CaseRunRecord {
@@ -453,11 +447,9 @@ impl HistoryStore {
                             .and_then(str_to_skip_reason),
                     })
                 })
-                .map_err(|err| EngineError::new(format!("Failed to query case_runs: {err}")))?;
+                .map_err(sql_err("Failed to query case_runs"))?;
             for r in rows {
-                cases.push(
-                    r.map_err(|err| EngineError::new(format!("Decode case_run failed: {err}")))?,
-                );
+                cases.push(r.map_err(sql_err("Decode case_run failed"))?);
             }
         }
 
@@ -469,9 +461,7 @@ impl HistoryStore {
                             created_at_ms, ttl_secs
                      FROM run_artifacts WHERE run_id = ?1 ORDER BY job_id ASC, name ASC",
                 )
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to prepare run_artifacts query: {err}"))
-                })?;
+                .map_err(sql_err("Failed to prepare run_artifacts query"))?;
             let rows = stmt
                 .query_map(params![run_id], |row| {
                     Ok(ArtifactDescriptor {
@@ -484,11 +474,9 @@ impl HistoryStore {
                         ttl_secs: row.get::<_, Option<i64>>(6)?.map(i64_to_u64),
                     })
                 })
-                .map_err(|err| EngineError::new(format!("Failed to query run_artifacts: {err}")))?;
+                .map_err(sql_err("Failed to query run_artifacts"))?;
             for r in rows {
-                artifacts.push(
-                    r.map_err(|err| EngineError::new(format!("Decode artifact failed: {err}")))?,
-                );
+                artifacts.push(r.map_err(sql_err("Decode artifact failed"))?);
             }
         }
 
@@ -499,9 +487,7 @@ impl HistoryStore {
                     "SELECT job_id, secret_name, provider, accessed_at_ms
                      FROM secret_audit WHERE run_id = ?1 ORDER BY id ASC",
                 )
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to prepare secret_audit query: {err}"))
-                })?;
+                .map_err(sql_err("Failed to prepare secret_audit query"))?;
             let rows = stmt
                 .query_map(params![run_id], |row| {
                     Ok(SecretAuditRecord {
@@ -511,11 +497,9 @@ impl HistoryStore {
                         accessed_at_ms: i64_to_u64(row.get::<_, i64>(3)?),
                     })
                 })
-                .map_err(|err| EngineError::new(format!("Failed to query secret_audit: {err}")))?;
+                .map_err(sql_err("Failed to query secret_audit"))?;
             for r in rows {
-                secret_audits.push(r.map_err(|err| {
-                    EngineError::new(format!("Decode secret_audit failed: {err}"))
-                })?);
+                secret_audits.push(r.map_err(sql_err("Decode secret_audit failed"))?);
             }
         }
 
@@ -557,16 +541,15 @@ impl HistoryStore {
                  WHERE j.duration_ms IS NOT NULL AND j.status IN ('passed', 'failed')
                  GROUP BY j.job_id",
             )
-            .map_err(|err| EngineError::new(format!("Failed to prepare duration query: {err}")))?;
+            .map_err(sql_err("Failed to prepare duration query"))?;
         let rows = stmt
             .query_map(params![usize_to_i64(clamped)], |row| {
                 Ok((row.get::<_, String>(0)?, i64_to_u64(row.get::<_, i64>(1)?)))
             })
-            .map_err(|err| EngineError::new(format!("Failed to query job durations: {err}")))?;
+            .map_err(sql_err("Failed to query job durations"))?;
         let mut durations = BTreeMap::new();
         for row in rows {
-            let (job_id, avg_ms) =
-                row.map_err(|err| EngineError::new(format!("Decode duration failed: {err}")))?;
+            let (job_id, avg_ms) = row.map_err(sql_err("Decode duration failed"))?;
             durations.insert(job_id, avg_ms.max(1));
         }
         Ok(durations)
@@ -595,9 +578,7 @@ impl HistoryStore {
                      ) r ON j.run_id = r.run_id
                      ORDER BY r.started_at_ms DESC, j.run_id DESC",
                 )
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to prepare job diagnostic query: {err}"))
-                })?;
+                .map_err(sql_err("Failed to prepare job diagnostic query"))?;
             let rows = stmt
                 .query_map(params![usize_to_i64(clamped)], |row| {
                     Ok((
@@ -608,13 +589,10 @@ impl HistoryStore {
                         row.get::<_, Option<String>>(4)?,
                     ))
                 })
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to query job diagnostics: {err}"))
-                })?;
+                .map_err(sql_err("Failed to query job diagnostics"))?;
             for row in rows {
-                let (run_id, job_id, status, flaky, git_sha) = row.map_err(|err| {
-                    EngineError::new(format!("Decode job diagnostic row failed: {err}"))
-                })?;
+                let (run_id, job_id, status, flaky, git_sha) =
+                    row.map_err(sql_err("Decode job diagnostic row failed"))?;
                 let item = ctx.jobs.entry(job_id).or_default();
                 item.recent_statuses.push(status);
                 if flaky {
@@ -640,9 +618,7 @@ impl HistoryStore {
                      ) r ON c.run_id = r.run_id
                      ORDER BY r.started_at_ms DESC, c.run_id DESC",
                 )
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to prepare case diagnostic query: {err}"))
-                })?;
+                .map_err(sql_err("Failed to prepare case diagnostic query"))?;
             let rows = stmt
                 .query_map(params![usize_to_i64(clamped)], |row| {
                     Ok((
@@ -654,13 +630,10 @@ impl HistoryStore {
                         row.get::<_, Option<String>>(5)?,
                     ))
                 })
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to query case diagnostics: {err}"))
-                })?;
+                .map_err(sql_err("Failed to query case diagnostics"))?;
             for row in rows {
-                let (run_id, job_id, case_id, status, flaky, git_sha) = row.map_err(|err| {
-                    EngineError::new(format!("Decode case diagnostic row failed: {err}"))
-                })?;
+                let (run_id, job_id, case_id, status, flaky, git_sha) =
+                    row.map_err(sql_err("Decode case diagnostic row failed"))?;
                 let item = ctx.cases.entry((job_id, case_id)).or_default();
                 item.recent_statuses.push(status);
                 if flaky {
@@ -702,9 +675,7 @@ impl HistoryStore {
                      ) r ON c.run_id = r.run_id
                      ORDER BY r.started_at_ms ASC, c.run_id ASC",
                 )
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to prepare flaky case query: {err}"))
-                })?;
+                .map_err(sql_err("Failed to prepare flaky case query"))?;
             let rows = stmt
                 .query_map(params![usize_to_i64(clamped)], |row| {
                     Ok((
@@ -726,10 +697,9 @@ impl HistoryStore {
                         },
                     ))
                 })
-                .map_err(|err| EngineError::new(format!("Failed to query flaky cases: {err}")))?;
+                .map_err(sql_err("Failed to query flaky cases"))?;
             for row in rows {
-                let (job_id, case_id, obs) =
-                    row.map_err(|err| EngineError::new(format!("Decode flaky row failed: {err}")))?;
+                let (job_id, case_id, obs) = row.map_err(sql_err("Decode flaky row failed"))?;
                 jobs_with_cases.insert((obs.run_id.clone(), job_id.clone()));
                 out.entry((job_id, case_id)).or_default().push(obs);
             }
@@ -752,9 +722,7 @@ impl HistoryStore {
                      WHERE j.is_test = 1
                      ORDER BY r.started_at_ms ASC, j.run_id ASC",
                 )
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to prepare flaky job query: {err}"))
-                })?;
+                .map_err(sql_err("Failed to prepare flaky job query"))?;
             let rows = stmt
                 .query_map(params![usize_to_i64(clamped)], |row| {
                     Ok((
@@ -775,10 +743,9 @@ impl HistoryStore {
                         },
                     ))
                 })
-                .map_err(|err| EngineError::new(format!("Failed to query flaky jobs: {err}")))?;
+                .map_err(sql_err("Failed to query flaky jobs"))?;
             for row in rows {
-                let (job_id, obs) =
-                    row.map_err(|err| EngineError::new(format!("Decode flaky job failed: {err}")))?;
+                let (job_id, obs) = row.map_err(sql_err("Decode flaky job failed"))?;
                 if !jobs_with_cases.contains(&(obs.run_id.clone(), job_id.clone())) {
                     out.entry((job_id.clone(), job_id)).or_default().push(obs);
                 }
@@ -803,192 +770,81 @@ impl HistoryStore {
         }
         let mut conn = self.connect()?;
         let tx = conn
-            .transaction()
-            .map_err(|err| EngineError::new(format!("Failed to begin prune transaction: {err}")))?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err("Failed to begin prune transaction"))?;
 
-        let all_runs: Vec<(String, u64, Option<String>)> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT run_id, started_at_ms, snapshot_path
-                     FROM runs
-                     ORDER BY started_at_ms DESC, run_id DESC",
-                )
-                .map_err(|err| EngineError::new(format!("Failed to list runs for prune: {err}")))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        i64_to_u64(row.get::<_, i64>(1)?),
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                })
-                .map_err(|err| {
-                    EngineError::new(format!("Failed to query runs for prune: {err}"))
-                })?;
-            let mut list = Vec::new();
-            for row in rows {
-                list.push(
-                    row.map_err(|err| EngineError::new(format!("Decode prune row failed: {err}")))?,
-                );
-            }
-            list
-        };
-
-        let cutoff_ms = max_age_ms.map(|age| now_ms.saturating_sub(age));
+        let cutoff_ms = max_age_ms.map(|age| u64_to_i64(now_ms.saturating_sub(age)));
         let mut report = PruneReport::default();
 
-        for (rank, (run_id, started_at_ms, snapshot_path)) in all_runs.into_iter().enumerate() {
-            let beyond_keep = keep_last.is_some_and(|keep| rank >= keep);
-            let expired = cutoff_ms.is_some_and(|cutoff| started_at_ms <= cutoff);
-            if beyond_keep || expired {
-                tx.execute("DELETE FROM runs WHERE run_id = ?1", params![run_id])
-                    .map_err(|err| {
-                        EngineError::new(format!("Failed to delete pruned run {run_id:?}: {err}"))
-                    })?;
-                report.runs_deleted += 1;
-                if let Some(path) = snapshot_path {
-                    report.pruned_snapshot_paths.push(path);
+        {
+            let mut collect_deleted = |stmt: &mut rusqlite::Statement<'_>,
+                                       params: &[&dyn rusqlite::ToSql]|
+             -> Result<(), EngineError> {
+                let rows = stmt
+                    .query_map(params, |row| row.get::<_, Option<String>>(0))
+                    .map_err(sql_err("Failed to execute prune delete"))?;
+                for row in rows {
+                    let snapshot_path = row.map_err(sql_err("Decode pruned run failed"))?;
+                    report.runs_deleted += 1;
+                    if let Some(path) = snapshot_path {
+                        report.pruned_snapshot_paths.push(path);
+                    }
                 }
+                Ok(())
+            };
+
+            match (keep_last.map(usize_to_i64), cutoff_ms) {
+                (Some(keep), Some(cutoff)) => {
+                    let mut stmt = tx
+                        .prepare(
+                            "DELETE FROM runs
+                             WHERE run_id IN (
+                                 SELECT run_id FROM runs
+                                 ORDER BY started_at_ms DESC, run_id DESC
+                                 LIMIT -1 OFFSET ?1
+                             )
+                             OR started_at_ms <= ?2
+                             RETURNING snapshot_path",
+                        )
+                        .map_err(sql_err("Failed to prepare prune delete"))?;
+                    collect_deleted(&mut stmt, params![keep, cutoff])?;
+                }
+                (Some(keep), None) => {
+                    let mut stmt = tx
+                        .prepare(
+                            "DELETE FROM runs
+                             WHERE run_id IN (
+                                 SELECT run_id FROM runs
+                                 ORDER BY started_at_ms DESC, run_id DESC
+                                 LIMIT -1 OFFSET ?1
+                             )
+                             RETURNING snapshot_path",
+                        )
+                        .map_err(sql_err("Failed to prepare prune delete"))?;
+                    collect_deleted(&mut stmt, params![keep])?;
+                }
+                (None, Some(cutoff)) => {
+                    let mut stmt = tx
+                        .prepare(
+                            "DELETE FROM runs
+                             WHERE started_at_ms <= ?1
+                             RETURNING snapshot_path",
+                        )
+                        .map_err(sql_err("Failed to prepare prune delete"))?;
+                    collect_deleted(&mut stmt, params![cutoff])?;
+                }
+                (None, None) => {}
             }
         }
 
-        tx.commit().map_err(|err| {
-            EngineError::new(format!("Failed to commit prune transaction: {err}"))
-        })?;
+        tx.commit()
+            .map_err(sql_err("Failed to commit prune transaction"))?;
         Ok(report)
     }
 }
 
-fn migrate(conn: &Connection) -> Result<(), EngineError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (
-             version INTEGER PRIMARY KEY,
-             applied_at_ms INTEGER NOT NULL
-         );",
-    )
-    .map_err(|err| EngineError::new(format!("Failed to create schema_migrations table: {err}")))?;
-
-    let current: Option<i64> = conn
-        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-            row.get(0)
-        })
-        .map_err(|err| EngineError::new(format!("Failed to inspect schema_migrations: {err}")))?;
-    let current = u32::try_from(current.unwrap_or(0)).unwrap_or(0);
-
-    if current > HISTORY_SCHEMA_VERSION {
-        return Err(EngineError::new(format!(
-            "History database schema version {current} is newer than supported version {HISTORY_SCHEMA_VERSION}"
-        )));
-    }
-    if current < 1 {
-        conn.execute_batch(
-            "BEGIN;
-             CREATE TABLE IF NOT EXISTS runs (
-                 run_id TEXT PRIMARY KEY,
-                 started_at_ms INTEGER NOT NULL,
-                 duration_ms INTEGER NOT NULL,
-                 status TEXT NOT NULL,
-                 title TEXT NOT NULL,
-                 description TEXT NOT NULL,
-                 git_sha TEXT,
-                 git_branch TEXT,
-                 trigger TEXT NOT NULL,
-                 snapshot_path TEXT,
-                 parent_run_id TEXT,
-                 cases_total INTEGER NOT NULL,
-                 cases_passed INTEGER NOT NULL,
-                 cases_failed INTEGER NOT NULL,
-                 cases_skipped INTEGER NOT NULL,
-                 cases_cancelled INTEGER NOT NULL,
-                 cases_flaky INTEGER NOT NULL,
-                 retries_total INTEGER NOT NULL,
-                 jobs_skipped INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at_ms DESC);
-             CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
-
-             CREATE TABLE IF NOT EXISTS job_runs (
-                 run_id TEXT NOT NULL,
-                 job_id TEXT NOT NULL,
-                 title TEXT NOT NULL,
-                 is_test INTEGER NOT NULL,
-                 status TEXT NOT NULL,
-                 started_ms INTEGER,
-                 duration_ms INTEGER,
-                 attempt_count INTEGER NOT NULL,
-                 flaky INTEGER NOT NULL,
-                 failure_kind TEXT,
-                 skip_reason TEXT,
-                 PRIMARY KEY (run_id, job_id),
-                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
-             );
-
-             CREATE TABLE IF NOT EXISTS case_runs (
-                 run_id TEXT NOT NULL,
-                 job_id TEXT NOT NULL,
-                 case_id TEXT NOT NULL,
-                 title TEXT NOT NULL,
-                 status TEXT NOT NULL,
-                 started_ms INTEGER,
-                 duration_ms INTEGER,
-                 attempt_count INTEGER NOT NULL,
-                 flaky INTEGER NOT NULL,
-                 failure_kind TEXT,
-                 skip_reason TEXT,
-                 PRIMARY KEY (run_id, job_id, case_id),
-                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
-             );
-             CREATE INDEX IF NOT EXISTS idx_case_runs_lookup ON case_runs(job_id, case_id);
-
-             CREATE TABLE IF NOT EXISTS run_artifacts (
-                 run_id TEXT NOT NULL,
-                 job_id TEXT NOT NULL,
-                 name TEXT NOT NULL,
-                 sha256 TEXT NOT NULL,
-                 size_bytes INTEGER NOT NULL,
-                 original_rel_path TEXT NOT NULL,
-                 created_at_ms INTEGER NOT NULL,
-                 ttl_secs INTEGER,
-                 PRIMARY KEY (run_id, job_id, name),
-                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
-             );
-
-             CREATE TABLE IF NOT EXISTS secret_audit (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 run_id TEXT NOT NULL,
-                 job_id TEXT NOT NULL,
-                 secret_name TEXT NOT NULL,
-                 provider TEXT NOT NULL,
-                 accessed_at_ms INTEGER NOT NULL,
-                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
-             );
-
-             INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 0);
-             COMMIT;",
-        )
-        .map_err(|err| EngineError::new(format!("Failed to apply history migration v1: {err}")))?;
-    }
-    if current < 2 {
-        // Legacy migration slot reserved for historical schema continuity (v1 -> v2 -> v3).
-        conn.execute_batch(
-            "BEGIN;
-             INSERT INTO schema_migrations (version, applied_at_ms) VALUES (2, 0);
-             COMMIT;",
-        )
-        .map_err(|err| EngineError::new(format!("Failed to apply history migration v2: {err}")))?;
-    }
-    if current < 3 {
-        conn.execute_batch(
-            "BEGIN;
-             ALTER TABLE job_runs ADD COLUMN origin_kind TEXT NOT NULL DEFAULT 'static';
-             ALTER TABLE job_runs ADD COLUMN parent_job_id TEXT;
-             ALTER TABLE job_runs ADD COLUMN payload_sha256 TEXT;
-             INSERT INTO schema_migrations (version, applied_at_ms) VALUES (3, 0);
-             COMMIT;",
-        )
-        .map_err(|err| EngineError::new(format!("Failed to apply history migration v3: {err}")))?;
-    }
-    Ok(())
+fn sql_err(context: &str) -> impl FnOnce(rusqlite::Error) -> EngineError + '_ {
+    move |err| EngineError::new(format!("{context}: {err}"))
 }
 
 fn parse_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
@@ -1107,277 +963,8 @@ fn i64_to_usize(value: i64) -> usize {
     usize::try_from(value.max(0)).unwrap_or(0)
 }
 
+mod migrations;
+use migrations::{enable_wal_mode, migrate, parse_schema_version};
+
 #[cfg(test)]
-mod tests {
-    use std::thread;
-
-    use kat0_pipeline_engine::analyze_flaky_history;
-    use kat0_pipeline_protocol::model::{Case, CaseState, Column, Definition, Job, JobState, Row};
-
-    use super::*;
-
-    fn sample_snapshot(case_status: Status, elapsed_ms: u64) -> Snapshot {
-        let definition = Definition {
-            title: "CI".into(),
-            description: "History test".into(),
-            columns: vec![Column {
-                title: "Verify".into(),
-                jobs: vec![Job {
-                    id: "api".into(),
-                    title: "API".into(),
-                    is_test: true,
-                    dependencies: vec![],
-                    steps: vec![],
-                    cases: vec![Case {
-                        id: "login".into(),
-                        title: "Login".into(),
-                        steps: vec![],
-                    }],
-                    matrix_group: None,
-                    matrix_values: BTreeMap::new(),
-                    origin: JobOrigin::Static,
-                }],
-            }],
-        };
-        let row = Row::completed(case_status, 0, elapsed_ms);
-        Snapshot::from_parts(
-            definition,
-            case_status,
-            elapsed_ms,
-            BTreeMap::from([(
-                "api".into(),
-                JobState {
-                    row: row.clone(),
-                    steps: BTreeMap::new(),
-                    cases: BTreeMap::from([(
-                        "login".into(),
-                        CaseState {
-                            row,
-                            steps: BTreeMap::new(),
-                        },
-                    )]),
-                },
-            )]),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn records_queries_diffs_flaky_observations_and_prunes_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("history.db");
-        let store = HistoryStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
-        // Re-opening applies migrations idempotently.
-        let store = HistoryStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
-
-        for (idx, (status, dur)) in [
-            (Status::Passed, 100u64),
-            (Status::Failed, 250u64),
-            (Status::Passed, 120u64),
-            (Status::Failed, 300u64),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let run_id = format!("run-{}", idx + 1);
-            let meta = RunMetadata {
-                run_id: run_id.clone(),
-                started_at_ms: (idx as u64 + 1) * 10_000,
-                git_sha: Some(format!("deadbeef0{}", idx + 1)),
-                git_branch: Some("main".into()),
-                trigger: "exec".into(),
-                snapshot_path: Some(format!("/tmp/{run_id}/snapshot.json")),
-                parent_run_id: None,
-            };
-            let snap = sample_snapshot(status, dur);
-            let audits = vec![SecretAuditRecord {
-                job_id: "api".into(),
-                secret_name: "API_TOKEN".into(),
-                provider: "vault".into(),
-                accessed_at_ms: meta.started_at_ms,
-            }];
-            store.record_run(&meta, &snap, &[], &audits).unwrap();
-        }
-
-        assert_eq!(store.list_runs(&HistoryFilter::default()).unwrap().len(), 4);
-        assert_eq!(
-            store
-                .list_runs(&HistoryFilter {
-                    limit: Some(10),
-                    status: Some(Status::Failed),
-                })
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(store.latest_run().unwrap().unwrap().run_id, "run-4");
-
-        let detail = store.get_run("run-2").unwrap().unwrap();
-        assert_eq!(detail.secret_audits.len(), 1);
-        assert_eq!(detail.secret_audits[0].secret_name, "API_TOKEN");
-
-        let diff = store.diff_runs("run-1", "run-2").unwrap();
-        assert_eq!(diff.regressions.len(), 1);
-        assert_eq!(diff.total_duration_delta_ms, 150);
-
-        let durations = store.recent_job_durations(10).unwrap();
-        assert_eq!(durations.get("api"), Some(&193));
-
-        let obs = store.recent_case_observations(20).unwrap();
-        let report = analyze_flaky_history(&obs, 20, 0.15, None).unwrap();
-        assert_eq!(report.flaky_cases.len(), 1);
-        assert!(report.flaky_cases[0].flake_score > 0.5);
-
-        let diag_ctx = store.recent_diagnostic_context(20).unwrap();
-        let api_job_hist = diag_ctx.jobs.get("api").unwrap();
-        assert_eq!(api_job_hist.recent_statuses.len(), 4);
-        assert_eq!(
-            api_job_hist.classify_history(),
-            kat0_pipeline_protocol::model::FailureOrigin::KnownFlaky
-        );
-        assert_eq!(api_job_hist.last_passed_run_id.as_deref(), Some("run-3"));
-        assert_eq!(
-            api_job_hist.last_passed_git_sha.as_deref(),
-            Some("deadbeef03")
-        );
-        let login_case_hist = diag_ctx.cases.get(&("api".into(), "login".into())).unwrap();
-        assert_eq!(
-            login_case_hist.last_passed_git_sha.as_deref(),
-            Some("deadbeef03")
-        );
-
-        let pruned = store.prune(Some(2), None, 50_000).unwrap();
-        assert_eq!(pruned.runs_deleted, 2);
-        assert_eq!(store.list_runs(&HistoryFilter::default()).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn supports_concurrent_wal_reads_and_writes_across_threads() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = HistoryStore::open(dir.path().join("wal.db")).unwrap();
-
-        let mut handles = Vec::new();
-        for worker in 0..4u64 {
-            let store_clone = store.clone();
-            handles.push(thread::spawn(move || {
-                for step in 0..5u64 {
-                    let meta = RunMetadata {
-                        run_id: format!("run-w{worker}-s{step}"),
-                        started_at_ms: (worker * 100 + step + 1) * 1_000,
-                        git_sha: None,
-                        git_branch: None,
-                        trigger: "exec".into(),
-                        snapshot_path: None,
-                        parent_run_id: None,
-                    };
-                    let snap = sample_snapshot(Status::Passed, 50);
-                    store_clone.record_run(&meta, &snap, &[], &[]).unwrap();
-                    let _ = store_clone.list_runs(&HistoryFilter::default()).unwrap();
-                }
-            }));
-        }
-        for handle in handles {
-            handle.join().unwrap();
-        }
-        assert_eq!(
-            store.list_runs(&HistoryFilter::default()).unwrap().len(),
-            20
-        );
-    }
-
-    #[test]
-    fn persists_dynamic_job_origin_parent_and_payload_sha256_in_sqlite() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = HistoryStore::open(dir.path().join("dynamic.db")).unwrap();
-        let digest = "a".repeat(64);
-        let definition = Definition {
-            title: "Dynamic History".into(),
-            description: "Audit test".into(),
-            columns: vec![
-                Column {
-                    title: "Plan".into(),
-                    jobs: vec![Job {
-                        id: "plan".into(),
-                        title: "Plan".into(),
-                        is_test: false,
-                        dependencies: vec![],
-                        steps: vec![],
-                        cases: vec![],
-                        matrix_group: None,
-                        matrix_values: BTreeMap::new(),
-                        origin: JobOrigin::Static,
-                    }],
-                },
-                Column {
-                    title: "Dynamic".into(),
-                    jobs: vec![Job {
-                        id: "test__core".into(),
-                        title: "Test core".into(),
-                        is_test: true,
-                        dependencies: vec!["plan".into()],
-                        steps: vec![],
-                        cases: vec![],
-                        matrix_group: Some("test".into()),
-                        matrix_values: BTreeMap::from([("pkg".into(), "core".into())]),
-                        origin: JobOrigin::Dynamic {
-                            parent_job_id: "plan".into(),
-                            payload_sha256: digest.clone(),
-                        },
-                    }],
-                },
-            ],
-        };
-        let snap = Snapshot::from_parts(
-            definition,
-            Status::Passed,
-            200,
-            BTreeMap::from([
-                (
-                    "plan".into(),
-                    JobState {
-                        row: Row::completed(Status::Passed, 0, 50),
-                        steps: BTreeMap::new(),
-                        cases: BTreeMap::new(),
-                    },
-                ),
-                (
-                    "test__core".into(),
-                    JobState {
-                        row: Row::completed(Status::Passed, 50, 150),
-                        steps: BTreeMap::new(),
-                        cases: BTreeMap::new(),
-                    },
-                ),
-            ]),
-        )
-        .unwrap();
-        let meta = RunMetadata {
-            run_id: "run-dyn-1".into(),
-            started_at_ms: 10_000,
-            git_sha: None,
-            git_branch: None,
-            trigger: "exec".into(),
-            snapshot_path: None,
-            parent_run_id: None,
-        };
-        store.record_run(&meta, &snap, &[], &[]).unwrap();
-
-        let detail = store.get_run("run-dyn-1").unwrap().unwrap();
-        let plan_rec = detail.jobs.iter().find(|j| j.job_id == "plan").unwrap();
-        assert_eq!(plan_rec.origin, JobOrigin::Static);
-        let dyn_rec = detail
-            .jobs
-            .iter()
-            .find(|j| j.job_id == "test__core")
-            .unwrap();
-        assert_eq!(
-            dyn_rec.origin,
-            JobOrigin::Dynamic {
-                parent_job_id: "plan".into(),
-                payload_sha256: digest,
-            }
-        );
-    }
-}
+mod tests;

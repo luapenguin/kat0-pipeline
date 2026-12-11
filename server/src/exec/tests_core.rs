@@ -328,7 +328,7 @@ download = [{{ from_job = "prep__produce", name = "bundle", into = "in/out.txt" 
 async fn exec_runs_http_adapter_and_pinned_external_adapter_with_sha256_enforcement() {
     use axum::{Router, routing::get};
 
-    let server = crate::http::LocalServer::start(None, |_| {
+    let server = crate::transport::http::LocalServer::start(None, |_| {
         Router::new().route("/health", get(|| async { "service-ready" }))
     })
     .unwrap();

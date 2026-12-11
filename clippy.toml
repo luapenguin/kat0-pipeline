@@ -1,4 +1,6 @@
-# Allow `.unwrap()` and `.expect()` inside unit/integration tests while
-# denying them across all production library, CLI, and WASM paths.
+# Allow `.unwrap()`, `.expect()`, `panic!()`, and indexing inside unit/integration tests
+# while denying them across production library, CLI, and WASM paths.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

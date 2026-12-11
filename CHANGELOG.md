@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Updated `serde_json` (`1.0.154` → `1.0.157`), `serde`/`serde_core`/`serde_derive` (`1.0.229` → `1.0.230`), and `pin-project-lite` (`0.2.18` → `0.2.19`) in `Cargo.lock` and `fuzz/Cargo.lock`, resolving `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`, and all yanked crate advisories.
+- Hardened live HTTP CSP (`server/src/transport/http.rs`, `server/src/bundle.rs`) by serving `/assets/panel.js` and `/assets/panel.wasm` from `'self'` (protected by `Sec-Fetch-Site`) and removing `data:` from `script-src` in live mode while keeping offline HTML reports 100% self-contained.
+- Scoped `/artifacts/{sha256}/{filename}` strictly to digests recorded by the active run (`RunArtifactStore`), returning `404` for unrelated blobs in the same CAS store.
+- Upgraded `kat0-pipeline-store` vault KDF to RustCrypto `pbkdf2` (`PBKDF2-HMAC-SHA256`) with `DEFAULT_PBKDF2_ITERATIONS = 600_000` (OWASP recommendation, backwards-compatible with existing v1 vaults) and enforced error propagation for Unix `0700`/`0600` permissions (creating staged vault tempfiles directly with `0600`).
+- Documented the explicit loopback acceptance of requests without `Sec-Fetch-Site` for local CLI tools in `SECURITY.md`.
+
+### Changed
+
+- Offloaded CAS artifact reads and SHA-256 verification in `live_artifact_download` to `tokio::task::spawn_blocking` so large downloads never block the single-threaded Tokio executor.
+- Hardened SQLite `HistoryStore` (`kat0-pipeline-store`): atomic `BEGIN IMMEDIATE` migrations with `rusqlite::Transaction` and WAL contention retry, migration `v4` adding `idx_secret_audit_run` on `secret_audit(run_id)` and real `applied_at_ms` timestamps, explicit errors on corrupt schema versions, single-statement `DELETE ... RETURNING snapshot_path` pruning, and a unified `sql_err` helper.
+- Enabled workspace-wide `clippy::panic`, `clippy::unreachable`, and `clippy::exit` deny lints (`Cargo.toml`) plus `clippy::indexing_slicing = deny` across `protocol`, `engine`, and `client`, replacing production `[]` indexing with safe accessors and rebuilding reproducible WASM panel assets (`543,888` bytes).
+- Modularized large source files (`protocol/src/model/`, `engine/src/workflow/`, `engine/src/ingest/`, `reporter/src/harness/`, `reporter/src/reporter/`, `store/src/history/`, `server/src/transport/`), narrowed internal `server` visibility to `pub(crate)`, and added `Debug` implementations to public types (preserving opaque redaction on secret-holding types).
+
 ## [0.17.0] - 2026-12-01
 
 ### Added

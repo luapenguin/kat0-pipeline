@@ -116,25 +116,34 @@ impl Sha256 {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
 
         if self.buf_len > 0 {
-            let need = 64 - self.buf_len;
+            let need = self.buffer.len().saturating_sub(self.buf_len);
             if data.len() < need {
-                self.buffer[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
-                self.buf_len += data.len();
+                if let Some(dst) = self.buffer.get_mut(self.buf_len..self.buf_len + data.len()) {
+                    dst.copy_from_slice(data);
+                    self.buf_len += data.len();
+                }
                 return;
             }
-            self.buffer[self.buf_len..64].copy_from_slice(&data[..need]);
-            let block = self.buffer;
-            compress(&mut self.state, &block);
-            self.buf_len = 0;
-            data = &data[need..];
+            if let (Some(dst), Some((head, tail))) = (
+                self.buffer.get_mut(self.buf_len..),
+                data.split_at_checked(need),
+            ) {
+                dst.copy_from_slice(head);
+                let block = self.buffer;
+                compress(&mut self.state, &block);
+                self.buf_len = 0;
+                data = tail;
+            }
         }
 
         let (blocks, remainder) = data.as_chunks::<64>();
         for block in blocks {
             compress(&mut self.state, block);
         }
-        if !remainder.is_empty() {
-            self.buffer[..remainder.len()].copy_from_slice(remainder);
+        if !remainder.is_empty()
+            && let Some(dst) = self.buffer.get_mut(..remainder.len())
+        {
+            dst.copy_from_slice(remainder);
             self.buf_len = remainder.len();
         }
     }
@@ -143,12 +152,23 @@ impl Sha256 {
     pub fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         let mut tail = [0u8; 128];
-        tail[..self.buf_len].copy_from_slice(&self.buffer[..self.buf_len]);
-        tail[self.buf_len] = 0x80;
+        if let (Some(dst), Some(src)) = (
+            tail.get_mut(..self.buf_len),
+            self.buffer.get(..self.buf_len),
+        ) {
+            dst.copy_from_slice(src);
+        }
+        if let Some(marker) = tail.get_mut(self.buf_len) {
+            *marker = 0x80;
+        }
         let padded_len = if self.buf_len < 56 { 64 } else { 128 };
-        tail[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
-        for block in tail[..padded_len].as_chunks::<64>().0 {
-            compress(&mut self.state, block);
+        if let Some(len_slot) = tail.get_mut(padded_len - 8..padded_len) {
+            len_slot.copy_from_slice(&bit_len.to_be_bytes());
+        }
+        if let Some(padded) = tail.get(..padded_len) {
+            for block in padded.as_chunks::<64>().0 {
+                compress(&mut self.state, block);
+            }
         }
         let mut out = [0u8; 32];
         for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
@@ -169,12 +189,20 @@ pub fn digest(data: &[u8]) -> [u8; 32] {
     }
 
     let mut tail = [0u8; 128];
-    tail[..remainder.len()].copy_from_slice(remainder);
-    tail[remainder.len()] = 0x80;
+    if let Some(dst) = tail.get_mut(..remainder.len()) {
+        dst.copy_from_slice(remainder);
+    }
+    if let Some(marker) = tail.get_mut(remainder.len()) {
+        *marker = 0x80;
+    }
     let padded_len = if remainder.len() < 56 { 64 } else { 128 };
-    tail[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
-    for block in tail[..padded_len].as_chunks::<64>().0 {
-        compress(&mut state, block);
+    if let Some(len_slot) = tail.get_mut(padded_len - 8..padded_len) {
+        len_slot.copy_from_slice(&bit_len.to_be_bytes());
+    }
+    if let Some(padded) = tail.get(..padded_len) {
+        for block in padded.as_chunks::<64>().0 {
+            compress(&mut state, block);
+        }
     }
 
     let mut out = [0u8; 32];
@@ -189,7 +217,7 @@ pub fn hex_prefix(data: &[u8], byte_count: usize) -> String {
     let hash = digest(data);
     let len = byte_count.min(hash.len());
     let mut out = String::with_capacity(len * 2);
-    for byte in &hash[..len] {
+    for &byte in hash.iter().take(len) {
         let _ = write!(out, "{byte:02x}");
     }
     out
@@ -200,16 +228,18 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
         let hashed = digest(key);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
+        if let Some(dst) = key_block.get_mut(..32) {
+            dst.copy_from_slice(&hashed);
+        }
+    } else if let Some(dst) = key_block.get_mut(..key.len()) {
+        dst.copy_from_slice(key);
     }
 
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
+    for ((ip, op), &kb) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter()) {
+        *ip ^= kb;
+        *op ^= kb;
     }
 
     let mut inner_input = Vec::with_capacity(64 + data.len());
@@ -218,8 +248,9 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut inner_hash = digest(&inner_input);
 
     let mut outer_input = [0u8; 96];
-    outer_input[..64].copy_from_slice(&opad);
-    outer_input[64..].copy_from_slice(&inner_hash);
+    let (outer_pad, outer_hash) = outer_input.split_at_mut(64);
+    outer_pad.copy_from_slice(&opad);
+    outer_hash.copy_from_slice(&inner_hash);
     let result = digest(&outer_input);
 
     key_block.zeroize();
@@ -269,23 +300,26 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         *slot = u32::from_be_bytes(*bytes);
     }
     for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
+        let w15 = w.get(i - 15).copied().unwrap_or(0);
+        let w2 = w.get(i - 2).copied().unwrap_or(0);
+        let w16 = w.get(i - 16).copied().unwrap_or(0);
+        let w7 = w.get(i - 7).copied().unwrap_or(0);
+        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+        if let Some(slot) = w.get_mut(i) {
+            *slot = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
+        }
     }
 
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for i in 0..64 {
+    for (&k, &wi) in ROUND_CONSTANTS.iter().zip(w.iter()) {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let ch = (e & f) ^ ((!e) & g);
         let temp1 = h
             .wrapping_add(s1)
             .wrapping_add(ch)
-            .wrapping_add(ROUND_CONSTANTS[i])
-            .wrapping_add(w[i]);
+            .wrapping_add(k)
+            .wrapping_add(wi);
         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let maj = (a & b) ^ (a & c) ^ (b & c);
         let temp2 = s0.wrapping_add(maj);

@@ -23,7 +23,7 @@ use tokio::{net::TcpListener, runtime::Handle, sync::watch, task::JoinHandle, ti
 
 use crate::{
     bundle::Bundle,
-    sse::{ClientPool, PublishedSnapshot, spawn_file_poller, watch_events},
+    transport::sse::{ClientPool, PublishedSnapshot, spawn_file_poller, watch_events},
     wire,
 };
 
@@ -37,26 +37,26 @@ struct SecurityState {
 
 fn build_csp_header(script_hash: Option<&str>) -> io::Result<HeaderValue> {
     let script_src = match script_hash {
-        Some(hash) => format!("{hash} data: 'wasm-unsafe-eval'"),
+        Some(hash) => format!("{hash} 'self' 'wasm-unsafe-eval'"),
         None => "'none'".to_owned(),
     };
     let policy = format!(
-        "default-src 'none'; script-src {script_src}; style-src data:; style-src-elem data:; style-src-attr 'unsafe-inline'; connect-src 'self' data:; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+        "default-src 'none'; script-src {script_src}; style-src data:; style-src-elem data:; style-src-attr 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
     );
     HeaderValue::from_str(&policy)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
 /// Cloneable signal triggered before Axum waits for open connections to drain.
-#[derive(Clone)]
-pub struct ShutdownSignal(watch::Receiver<bool>);
+#[derive(Clone, Debug)]
+pub(crate) struct ShutdownSignal(watch::Receiver<bool>);
 
 impl ShutdownSignal {
-    pub fn is_triggered(&self) -> bool {
+    pub(crate) fn is_triggered(&self) -> bool {
         *self.0.borrow()
     }
 
-    pub async fn triggered(&mut self) {
+    pub(crate) async fn triggered(&mut self) {
         if *self.0.borrow_and_update() {
             return;
         }
@@ -68,7 +68,8 @@ impl ShutdownSignal {
     }
 }
 
-pub struct LocalServer {
+#[derive(Debug)]
+pub(crate) struct LocalServer {
     origin: String,
     // Notifying or dropping the owner triggers ShutdownSignal and lets Axum drain.
     shutdown: watch::Sender<bool>,
@@ -76,7 +77,7 @@ pub struct LocalServer {
 }
 
 impl LocalServer {
-    pub fn start(
+    pub(crate) fn start(
         script_hash: Option<&str>,
         build_router: impl FnOnce(ShutdownSignal) -> Router,
     ) -> io::Result<Self> {
@@ -109,11 +110,11 @@ impl LocalServer {
         })
     }
 
-    pub fn origin(&self) -> &str {
+    pub(crate) fn origin(&self) -> &str {
         &self.origin
     }
 
-    pub async fn close(self) -> io::Result<()> {
+    pub(crate) async fn close(self) -> io::Result<()> {
         let _ = self.shutdown.send(true);
         drop(self.shutdown);
         let mut task = self.task;
@@ -130,19 +131,38 @@ impl LocalServer {
     }
 }
 
+/// Active run-scoped CAS store reference preventing `/artifacts/` from serving blobs belonging
+/// to unrelated historical runs in the same CAS directory.
+#[derive(Clone)]
+pub(crate) struct RunArtifactStore {
+    store: Arc<LocalCasStore>,
+    run_id: Arc<str>,
+}
+
+impl RunArtifactStore {
+    pub(crate) fn new(store: Arc<LocalCasStore>, run_id: impl Into<Arc<str>>) -> Self {
+        Self {
+            store,
+            run_id: run_id.into(),
+        }
+    }
+}
+
 /// Serves an in-memory live run backed by a `watch` channel of pre-serialized snapshots with
-/// SSE (`/events`), fallback `/snapshot`, and optional safe CAS artifact downloads
-/// (`/artifacts/{sha256}/{filename}`).
-pub fn live_routes_with_artifacts(
+/// SSE (`/events`), fallback `/snapshot`, `'self'` panel assets (`/assets/panel.{js,wasm}`),
+/// and optional run-scoped CAS artifact downloads (`/artifacts/{sha256}/{filename}`).
+pub(crate) fn live_routes_with_artifacts(
     updates: watch::Receiver<PublishedSnapshot>,
     bundle: Arc<Bundle>,
     shutdown: ShutdownSignal,
-    artifact_store: Option<Arc<LocalCasStore>>,
+    artifact_store: Option<RunArtifactStore>,
 ) -> Router {
     Router::new()
         .route("/", get(live_panel_page))
         .route("/snapshot", get(live_snapshot))
         .route("/events", get(live_sse))
+        .route("/assets/panel.js", get(live_panel_js))
+        .route("/assets/panel.wasm", get(live_panel_wasm))
         .route(
             "/artifacts/{sha256}/{filename}",
             get(live_artifact_download),
@@ -158,7 +178,7 @@ pub fn live_routes_with_artifacts(
 
 /// Serves an in-memory live run without an attached artifact store.
 #[cfg(test)]
-pub fn live_routes(
+pub(crate) fn live_routes(
     updates: watch::Receiver<PublishedSnapshot>,
     bundle: Arc<Bundle>,
     shutdown: ShutdownSignal,
@@ -172,15 +192,23 @@ struct LiveState {
     bundle: Arc<Bundle>,
     shutdown: ShutdownSignal,
     clients: ClientPool,
-    artifact_store: Option<Arc<LocalCasStore>>,
+    artifact_store: Option<RunArtifactStore>,
 }
 
 async fn live_panel_page(State(state): State<LiveState>) -> impl IntoResponse {
     let published = state.updates.borrow().clone();
     let html = state
         .bundle
-        .render_json(published.json(), !published.is_terminal());
+        .render_live_json(published.json(), !published.is_terminal());
     ([(header::CACHE_CONTROL, "no-store")], Html(html))
+}
+
+async fn live_panel_js(State(state): State<LiveState>) -> impl IntoResponse {
+    panel_js_response(&state.bundle)
+}
+
+async fn live_panel_wasm(State(state): State<LiveState>) -> impl IntoResponse {
+    panel_wasm_response(&state.bundle)
 }
 
 async fn live_snapshot(State(state): State<LiveState>) -> impl IntoResponse {
@@ -202,15 +230,30 @@ async fn live_artifact_download(
     State(state): State<LiveState>,
     AxumPath((sha256, filename)): AxumPath<(String, String)>,
 ) -> Response {
-    let Some(store) = state.artifact_store.as_ref() else {
+    let Some(scoped) = state.artifact_store.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if validate_sha256_hex(&sha256).is_err() || validate_artifact_name(&filename).is_err() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let bytes = match store.get_bytes(&sha256) {
-        Ok(bytes) => bytes,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    let store = Arc::clone(&scoped.store);
+    let run_id = Arc::clone(&scoped.run_id);
+    let sha256_for_io = sha256.clone();
+    let bytes = match tokio::task::spawn_blocking(move || {
+        let allowed = store
+            .list_run_artifacts(&run_id)?
+            .into_iter()
+            .any(|entry| entry.sha256 == sha256_for_io);
+        if !allowed {
+            return Ok(None);
+        }
+        store.get_bytes(&sha256_for_io).map(Some)
+    })
+    .await
+    {
+        Ok(Ok(Some(bytes))) => bytes,
+        Ok(Ok(None) | Err(_)) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let disposition = format!("attachment; filename=\"{filename}\"");
     let Ok(disposition_header) = HeaderValue::from_str(&disposition) else {
@@ -231,7 +274,7 @@ async fn live_artifact_download(
 }
 
 /// The client keeps the initial definition; a live publisher may change only the rows and clock.
-pub fn file_routes(
+pub(crate) fn file_routes(
     path: PathBuf,
     initial: Snapshot,
     bundle: Arc<Bundle>,
@@ -244,6 +287,8 @@ pub fn file_routes(
         .route("/", get(file_panel_page))
         .route("/snapshot", get(file_snapshot))
         .route("/events", get(file_sse))
+        .route("/assets/panel.js", get(file_panel_js))
+        .route("/assets/panel.wasm", get(file_panel_wasm))
         .with_state(FileState {
             path,
             initial,
@@ -289,9 +334,39 @@ async fn file_sse(State(state): State<FileState>) -> Response {
     watch_events(state.updates, state.shutdown, &state.clients)
 }
 
+async fn file_panel_js(State(state): State<FileState>) -> impl IntoResponse {
+    panel_js_response(&state.bundle)
+}
+
+async fn file_panel_wasm(State(state): State<FileState>) -> impl IntoResponse {
+    panel_wasm_response(&state.bundle)
+}
+
+fn panel_js_response(bundle: &Bundle) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bundle.panel_js().to_vec(),
+    )
+        .into_response()
+}
+
+fn panel_wasm_response(bundle: &Bundle) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/wasm"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bundle.panel_wasm().to_vec(),
+    )
+        .into_response()
+}
+
 fn render_panel(bundle: &Bundle, snapshot: &Snapshot) -> Response {
     let live = !snapshot.status.is_terminal();
-    let response = match bundle.render(snapshot, live) {
+    let response = match bundle.render_live(snapshot, live) {
         Ok(html) => Ok(Html(html)),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
@@ -318,7 +393,9 @@ async fn security_guard(
     }
 
     let path = request.uri().path();
-    if (matches!(path, "/events" | "/snapshot") || path.starts_with("/artifacts/"))
+    if (matches!(path, "/events" | "/snapshot")
+        || path.starts_with("/artifacts/")
+        || path.starts_with("/assets/"))
         && let Some(fetch_site) = request
             .headers()
             .get(&SEC_FETCH_SITE)
@@ -361,7 +438,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::sse::MAX_CLIENTS;
+    use crate::transport::sse::MAX_CLIENTS;
 
     async fn request(server: &LocalServer, path: &str) -> String {
         let address = server.origin().strip_prefix("http://").unwrap();
@@ -590,7 +667,7 @@ mod tests {
     async fn serves_dynamic_panel_and_file_updates_only_with_initial_definition() {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("state.json");
-        let bytes = include_bytes!("../fixtures/web_regression.json");
+        let bytes = include_bytes!("../../fixtures/web_regression.json");
         let mut doc: Value = serde_json::from_slice(bytes).unwrap();
         fs::write(&path, bytes).await.unwrap();
         let initial = wire::decode(bytes).unwrap();
@@ -796,13 +873,32 @@ mod tests {
         assert!(lower.contains("referrer-policy: no-referrer"));
         assert!(lower.contains("content-security-policy: default-src 'none'"));
         assert!(ok.contains(&format!(
-            "script-src {expected_hash} data: 'wasm-unsafe-eval'"
+            "script-src {expected_hash} 'self' 'wasm-unsafe-eval'"
         )));
+        assert!(!ok.contains("data: 'wasm-unsafe-eval'"));
         assert!(!lower.contains("script-src 'unsafe-inline'"));
         assert!(!lower.contains("style-src 'unsafe-inline'"));
         assert!(!lower.contains("style-src-elem 'unsafe-inline'"));
         assert!(
             lower.contains("style-src data:; style-src-elem data:; style-src-attr 'unsafe-inline'")
+        );
+
+        // Live HTTP serves panel JS and WASM via 'self' endpoints.
+        let panel_js = request(&server, "/assets/panel.js").await;
+        assert!(panel_js.starts_with("HTTP/1.1 200"));
+        assert!(
+            panel_js
+                .to_ascii_lowercase()
+                .contains("content-type: text/javascript")
+        );
+        assert!(panel_js.ends_with("js"));
+
+        let panel_wasm = request(&server, "/assets/panel.wasm").await;
+        assert!(panel_wasm.starts_with("HTTP/1.1 200"));
+        assert!(
+            panel_wasm
+                .to_ascii_lowercase()
+                .contains("content-type: application/wasm")
         );
 
         // Mismatched Host header (DNS rebinding) is rejected with 421.
@@ -820,7 +916,12 @@ mod tests {
 
         // Cross-site and same-site browser fetches to /snapshot or /events are rejected with 403.
         for site in ["cross-site", "same-site"] {
-            for path in ["/snapshot", "/events"] {
+            for path in [
+                "/snapshot",
+                "/events",
+                "/assets/panel.js",
+                "/assets/panel.wasm",
+            ] {
                 let blocked = raw_request(
                     &server,
                     &format!(
@@ -883,12 +984,26 @@ mod tests {
                 b"PK\x03\x04payload",
             )
             .unwrap();
+        let other_desc = store
+            .put_bytes(
+                kat0_pipeline_engine::ArtifactPutRequest {
+                    run_id: "run-other",
+                    job_id: "build",
+                    name: "secret.log",
+                    original_rel_path: "logs/secret.log",
+                    created_at_ms: 1_100,
+                    ttl_secs: None,
+                },
+                b"other-run-artifact",
+            )
+            .unwrap();
 
         let (_tx, rx) = watch::channel(published(Status::Running, 50));
         let bundle = Arc::new(Bundle::for_test());
         let hash = bundle.loader_csp_hash().to_owned();
+        let scoped = RunArtifactStore::new(store, "run-http");
         let server = LocalServer::start(Some(&hash), move |shutdown| {
-            live_routes_with_artifacts(rx, bundle, shutdown, Some(store))
+            live_routes_with_artifacts(rx, bundle, shutdown, Some(scoped))
         })
         .unwrap();
 
@@ -899,6 +1014,17 @@ mod tests {
         assert!(lower.contains("content-disposition: attachment; filename=\"trace.zip\""));
         assert!(lower.contains("x-content-type-options: nosniff"));
         assert!(ok_resp.ends_with("PK\x03\x04payload"));
+
+        // Blob belonging to another run in the same CAS is NOT served (least privilege).
+        let other_run_resp = request(
+            &server,
+            &format!("/artifacts/{}/secret.log", other_desc.sha256),
+        )
+        .await;
+        assert!(
+            other_run_resp.starts_with("HTTP/1.1 404"),
+            "expected 404 for cross-run blob, got: {other_run_resp}"
+        );
 
         // Invalid digest or filename rejected with 400.
         let bad_sha = request(&server, "/artifacts/not-a-sha/trace.zip").await;
@@ -917,6 +1043,56 @@ mod tests {
         let mut cross_resp = String::new();
         client.read_to_string(&mut cross_resp).await.unwrap();
         assert!(cross_resp.starts_with("HTTP/1.1 403"), "got: {cross_resp}");
+
+        server.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn artifact_download_runs_off_executor_without_blocking_snapshot_endpoint() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            LocalCasStore::open(
+                store_dir.path(),
+                kat0_pipeline_engine::ArtifactQuota::default(),
+            )
+            .unwrap(),
+        );
+        let payload = vec![0x5Au8; 1024 * 1024];
+        let desc = store
+            .put_bytes(
+                kat0_pipeline_engine::ArtifactPutRequest {
+                    run_id: "run-concurrent",
+                    job_id: "build",
+                    name: "bundle.bin",
+                    original_rel_path: "dist/bundle.bin",
+                    created_at_ms: 2_000,
+                    ttl_secs: None,
+                },
+                &payload,
+            )
+            .unwrap();
+
+        let (_tx, rx) = watch::channel(published(Status::Running, 50));
+        let bundle = Arc::new(Bundle::for_test());
+        let hash = bundle.loader_csp_hash().to_owned();
+        let scoped = RunArtifactStore::new(store, "run-concurrent");
+        let server = LocalServer::start(Some(&hash), move |shutdown| {
+            live_routes_with_artifacts(rx, bundle, shutdown, Some(scoped))
+        })
+        .unwrap();
+
+        let artifact_path = format!("/artifacts/{}/bundle.bin", desc.sha256);
+        let (artifact_resp, snapshot_resp) = tokio::join!(
+            request(&server, &artifact_path),
+            request(&server, "/snapshot")
+        );
+        assert!(artifact_resp.starts_with("HTTP/1.1 200"));
+        assert!(artifact_resp.ends_with(&"Z".repeat(64)));
+        assert!(snapshot_resp.starts_with("HTTP/1.1 200"));
+
+        let missing_sha = "0".repeat(64);
+        let missing_resp = request(&server, &format!("/artifacts/{missing_sha}/bundle.bin")).await;
+        assert!(missing_resp.starts_with("HTTP/1.1 404"));
 
         server.close().await.unwrap();
     }

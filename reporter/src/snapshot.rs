@@ -13,6 +13,7 @@ use kat0_pipeline_protocol::{model::Snapshot, v2};
 use crate::{error::RunResult, reporter::Reporter};
 
 /// Reserved unique `run-*/snapshot.json` file handle with atomic writes.
+#[derive(Debug)]
 pub struct SnapshotFile(PathBuf);
 
 impl SnapshotFile {
@@ -59,6 +60,7 @@ impl SnapshotFile {
 
 /// Orchestrator-aware snapshot destination that writes atomically in standalone runs and acts as
 /// a no-op when a parent `kat0-pipeline` orchestrator already publishes `snapshot.json`.
+#[derive(Debug)]
 pub enum SnapshotSink {
     /// Standalone run backed by a reserved [`SnapshotFile`].
     Standalone(SnapshotFile),

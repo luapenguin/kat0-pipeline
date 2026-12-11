@@ -56,6 +56,15 @@ pub struct FixtureContext {
     values: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
+impl std::fmt::Debug for FixtureContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixtureContext")
+            .field("meta", &self.meta)
+            .field("value_count", &self.values.len())
+            .finish()
+    }
+}
+
 impl FixtureContext {
     /// Returns metadata for the current execution scope.
     pub fn meta(&self) -> &FixtureMeta {
@@ -125,6 +134,14 @@ struct RegisteredFixture {
 pub struct FixtureRegistry {
     fixtures: Vec<RegisteredFixture>,
     seen: BTreeSet<TypeId>,
+}
+
+impl std::fmt::Debug for FixtureRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixtureRegistry")
+            .field("fixture_count", &self.fixtures.len())
+            .finish()
+    }
 }
 
 impl FixtureRegistry {
@@ -348,6 +365,14 @@ pub struct FixturePlan {
     by_scope: BTreeMap<FixtureScope, Vec<usize>>,
 }
 
+impl std::fmt::Debug for FixturePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixturePlan")
+            .field("fixture_count", &self.fixtures.len())
+            .finish()
+    }
+}
+
 impl FixturePlan {
     /// Enters a `Run` scope, executes `work`, and guarantees LIFO teardown of all `Run` fixtures.
     pub async fn with_run<T>(
@@ -386,6 +411,16 @@ pub struct FixtureScopeGuard {
     meta: FixtureMeta,
     values: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     owned: Vec<LiveFixture>,
+}
+
+impl std::fmt::Debug for FixtureScopeGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixtureScopeGuard")
+            .field("scope", &self.scope)
+            .field("meta", &self.meta)
+            .field("owned_count", &self.owned.len())
+            .finish()
+    }
 }
 
 impl FixtureScopeGuard {

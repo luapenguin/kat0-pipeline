@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 
 use kat0_pipeline_protocol::model::{
     AttemptRecord, Definition, FailureKind, Job, JobOrigin, Snapshot, Status,

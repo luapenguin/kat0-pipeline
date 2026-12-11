@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::thread;
+
+use kat0_pipeline_engine::analyze_flaky_history;
+use kat0_pipeline_protocol::model::{Case, CaseState, Column, Definition, Job, JobState, Row};
+
+use super::*;
+
+fn sample_snapshot(case_status: Status, elapsed_ms: u64) -> Snapshot {
+    let definition = Definition {
+        title: "CI".into(),
+        description: "History test".into(),
+        columns: vec![Column {
+            title: "Verify".into(),
+            jobs: vec![Job {
+                id: "api".into(),
+                title: "API".into(),
+                is_test: true,
+                dependencies: vec![],
+                steps: vec![],
+                cases: vec![Case {
+                    id: "login".into(),
+                    title: "Login".into(),
+                    steps: vec![],
+                }],
+                matrix_group: None,
+                matrix_values: BTreeMap::new(),
+                origin: JobOrigin::Static,
+            }],
+        }],
+    };
+    let row = Row::completed(case_status, 0, elapsed_ms);
+    Snapshot::from_parts(
+        definition,
+        case_status,
+        elapsed_ms,
+        BTreeMap::from([(
+            "api".into(),
+            JobState {
+                row: row.clone(),
+                steps: BTreeMap::new(),
+                cases: BTreeMap::from([(
+                    "login".into(),
+                    CaseState {
+                        row,
+                        steps: BTreeMap::new(),
+                    },
+                )]),
+            },
+        )]),
+    )
+    .unwrap()
+}
+
+#[test]
+fn records_queries_diffs_flaky_observations_and_prunes_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("history.db");
+    let store = HistoryStore::open(&db_path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
+    // Re-opening applies migrations idempotently.
+    let store = HistoryStore::open(&db_path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
+
+    for (idx, (status, dur)) in [
+        (Status::Passed, 100u64),
+        (Status::Failed, 250u64),
+        (Status::Passed, 120u64),
+        (Status::Failed, 300u64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run_id = format!("run-{}", idx + 1);
+        let meta = RunMetadata {
+            run_id: run_id.clone(),
+            started_at_ms: (idx as u64 + 1) * 10_000,
+            git_sha: Some(format!("deadbeef0{}", idx + 1)),
+            git_branch: Some("main".into()),
+            trigger: "exec".into(),
+            snapshot_path: Some(format!("/tmp/{run_id}/snapshot.json")),
+            parent_run_id: None,
+        };
+        let snap = sample_snapshot(status, dur);
+        let audits = vec![SecretAuditRecord {
+            job_id: "api".into(),
+            secret_name: "API_TOKEN".into(),
+            provider: "vault".into(),
+            accessed_at_ms: meta.started_at_ms,
+        }];
+        store.record_run(&meta, &snap, &[], &audits).unwrap();
+    }
+
+    assert_eq!(store.list_runs(&HistoryFilter::default()).unwrap().len(), 4);
+    assert_eq!(
+        store
+            .list_runs(&HistoryFilter {
+                limit: Some(10),
+                status: Some(Status::Failed),
+            })
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(store.latest_run().unwrap().unwrap().run_id, "run-4");
+
+    let detail = store.get_run("run-2").unwrap().unwrap();
+    assert_eq!(detail.secret_audits.len(), 1);
+    assert_eq!(detail.secret_audits[0].secret_name, "API_TOKEN");
+
+    let diff = store.diff_runs("run-1", "run-2").unwrap();
+    assert_eq!(diff.regressions.len(), 1);
+    assert_eq!(diff.total_duration_delta_ms, 150);
+
+    let durations = store.recent_job_durations(10).unwrap();
+    assert_eq!(durations.get("api"), Some(&193));
+
+    let obs = store.recent_case_observations(20).unwrap();
+    let report = analyze_flaky_history(&obs, 20, 0.15, None).unwrap();
+    assert_eq!(report.flaky_cases.len(), 1);
+    assert!(report.flaky_cases[0].flake_score > 0.5);
+
+    let diag_ctx = store.recent_diagnostic_context(20).unwrap();
+    let api_job_hist = diag_ctx.jobs.get("api").unwrap();
+    assert_eq!(api_job_hist.recent_statuses.len(), 4);
+    assert_eq!(
+        api_job_hist.classify_history(),
+        kat0_pipeline_protocol::model::FailureOrigin::KnownFlaky
+    );
+    assert_eq!(api_job_hist.last_passed_run_id.as_deref(), Some("run-3"));
+    assert_eq!(
+        api_job_hist.last_passed_git_sha.as_deref(),
+        Some("deadbeef03")
+    );
+    let login_case_hist = diag_ctx.cases.get(&("api".into(), "login".into())).unwrap();
+    assert_eq!(
+        login_case_hist.last_passed_git_sha.as_deref(),
+        Some("deadbeef03")
+    );
+
+    let pruned = store.prune(Some(2), None, 50_000).unwrap();
+    assert_eq!(pruned.runs_deleted, 2);
+    assert_eq!(store.list_runs(&HistoryFilter::default()).unwrap().len(), 2);
+}
+
+#[test]
+fn supports_concurrent_wal_reads_and_writes_across_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::open(dir.path().join("wal.db")).unwrap();
+
+    let mut handles = Vec::new();
+    for worker in 0..4u64 {
+        let store_clone = store.clone();
+        handles.push(thread::spawn(move || {
+            for step in 0..5u64 {
+                let meta = RunMetadata {
+                    run_id: format!("run-w{worker}-s{step}"),
+                    started_at_ms: (worker * 100 + step + 1) * 1_000,
+                    git_sha: None,
+                    git_branch: None,
+                    trigger: "exec".into(),
+                    snapshot_path: None,
+                    parent_run_id: None,
+                };
+                let snap = sample_snapshot(Status::Passed, 50);
+                store_clone.record_run(&meta, &snap, &[], &[]).unwrap();
+                let _ = store_clone.list_runs(&HistoryFilter::default()).unwrap();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(
+        store.list_runs(&HistoryFilter::default()).unwrap().len(),
+        20
+    );
+}
+
+#[test]
+fn persists_dynamic_job_origin_parent_and_payload_sha256_in_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::open(dir.path().join("dynamic.db")).unwrap();
+    let digest = "a".repeat(64);
+    let definition = Definition {
+        title: "Dynamic History".into(),
+        description: "Audit test".into(),
+        columns: vec![
+            Column {
+                title: "Plan".into(),
+                jobs: vec![Job {
+                    id: "plan".into(),
+                    title: "Plan".into(),
+                    is_test: false,
+                    dependencies: vec![],
+                    steps: vec![],
+                    cases: vec![],
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
+                    origin: JobOrigin::Static,
+                }],
+            },
+            Column {
+                title: "Dynamic".into(),
+                jobs: vec![Job {
+                    id: "test__core".into(),
+                    title: "Test core".into(),
+                    is_test: true,
+                    dependencies: vec!["plan".into()],
+                    steps: vec![],
+                    cases: vec![],
+                    matrix_group: Some("test".into()),
+                    matrix_values: BTreeMap::from([("pkg".into(), "core".into())]),
+                    origin: JobOrigin::Dynamic {
+                        parent_job_id: "plan".into(),
+                        payload_sha256: digest.clone(),
+                    },
+                }],
+            },
+        ],
+    };
+    let snap = Snapshot::from_parts(
+        definition,
+        Status::Passed,
+        200,
+        BTreeMap::from([
+            (
+                "plan".into(),
+                JobState {
+                    row: Row::completed(Status::Passed, 0, 50),
+                    steps: BTreeMap::new(),
+                    cases: BTreeMap::new(),
+                },
+            ),
+            (
+                "test__core".into(),
+                JobState {
+                    row: Row::completed(Status::Passed, 50, 150),
+                    steps: BTreeMap::new(),
+                    cases: BTreeMap::new(),
+                },
+            ),
+        ]),
+    )
+    .unwrap();
+    let meta = RunMetadata {
+        run_id: "run-dyn-1".into(),
+        started_at_ms: 10_000,
+        git_sha: None,
+        git_branch: None,
+        trigger: "exec".into(),
+        snapshot_path: None,
+        parent_run_id: None,
+    };
+    store.record_run(&meta, &snap, &[], &[]).unwrap();
+
+    let detail = store.get_run("run-dyn-1").unwrap().unwrap();
+    let plan_rec = detail.jobs.iter().find(|j| j.job_id == "plan").unwrap();
+    assert_eq!(plan_rec.origin, JobOrigin::Static);
+    let dyn_rec = detail
+        .jobs
+        .iter()
+        .find(|j| j.job_id == "test__core")
+        .unwrap();
+    assert_eq!(
+        dyn_rec.origin,
+        JobOrigin::Dynamic {
+            parent_job_id: "plan".into(),
+            payload_sha256: digest,
+        }
+    );
+}
+
+#[test]
+fn concurrent_open_migrates_safely_and_creates_secret_audit_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("concurrent_migrate.db");
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let path = db_path.clone();
+        handles.push(thread::spawn(move || {
+            let store = HistoryStore::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let conn = Connection::open(&db_path).unwrap();
+    let index_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_secret_audit_run'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(index_exists, 1);
+
+    let applied_at: i64 = conn
+        .query_row(
+            "SELECT applied_at_ms FROM schema_migrations WHERE version = 4",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(applied_at > 0);
+}
+
+#[test]
+fn rejects_negative_schema_version_as_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("corrupt.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+         INSERT INTO schema_migrations (version, applied_at_ms) VALUES (-1, 0);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let err = HistoryStore::open(&db_path).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Invalid history database schema version")
+    );
+}
+
+#[test]
+fn prune_handles_keep_last_max_age_ties_and_null_snapshot_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::open(dir.path().join("prune.db")).unwrap();
+
+    for (run_id, started_at_ms, snapshot_path) in [
+        ("run-a", 1_000u64, Some("/tmp/a.json")),
+        ("run-b", 2_000u64, None),
+        ("run-c", 2_000u64, Some("/tmp/c.json")),
+        ("run-d", 5_000u64, Some("/tmp/d.json")),
+    ] {
+        let meta = RunMetadata {
+            run_id: run_id.into(),
+            started_at_ms,
+            git_sha: None,
+            git_branch: None,
+            trigger: "exec".into(),
+            snapshot_path: snapshot_path.map(str::to_owned),
+            parent_run_id: None,
+        };
+        let audits = vec![SecretAuditRecord {
+            job_id: "api".into(),
+            secret_name: "TOKEN".into(),
+            provider: "vault".into(),
+            accessed_at_ms: started_at_ms,
+        }];
+        store
+            .record_run(&meta, &sample_snapshot(Status::Passed, 10), &[], &audits)
+            .unwrap();
+    }
+
+    // Keep top 2 (run-d @ 5000, run-c @ 2000 because run-c > run-b on tie) and also expire <= 1500.
+    let report = store.prune(Some(2), Some(3_500), 5_000).unwrap();
+    assert_eq!(report.runs_deleted, 2);
+    assert_eq!(report.pruned_snapshot_paths, vec!["/tmp/a.json".to_owned()]);
+
+    let remaining: Vec<String> = store
+        .list_runs(&HistoryFilter::default())
+        .unwrap()
+        .into_iter()
+        .map(|r| r.run_id)
+        .collect();
+    assert_eq!(remaining, vec!["run-d".to_owned(), "run-c".to_owned()]);
+
+    // keep_last = 0 deletes all remaining runs.
+    let report_all = store.prune(Some(0), None, 10_000).unwrap();
+    assert_eq!(report_all.runs_deleted, 2);
+    assert!(
+        store
+            .list_runs(&HistoryFilter::default())
+            .unwrap()
+            .is_empty()
+    );
+}

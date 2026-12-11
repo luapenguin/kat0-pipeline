@@ -37,6 +37,7 @@ tokio = { version = "1", default-features = false }
 zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.4"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["sha2"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 
 [workspace.lints.rust]
@@ -44,9 +45,12 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
+exit = "deny"
 expect_used = "deny"
+panic = "deny"
 todo = "deny"
 unimplemented = "deny"
+unreachable = "deny"
 unwrap_used = "deny"
 
 [[workspace.metadata.leptos]]

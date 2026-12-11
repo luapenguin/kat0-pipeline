@@ -27,11 +27,11 @@ async fn read_bytes(path: &Path, max_bytes: usize) -> RunResult<Vec<u8>> {
     Ok(bytes)
 }
 
-pub async fn read(path: &Path) -> RunResult<Snapshot> {
+pub(crate) async fn read(path: &Path) -> RunResult<Snapshot> {
     decode(&read_bytes(path, MAX_SNAPSHOT_BYTES).await?)
 }
 
-pub fn decode(bytes: &[u8]) -> RunResult<Snapshot> {
+pub(crate) fn decode(bytes: &[u8]) -> RunResult<Snapshot> {
     Ok(v2::decode(bytes)?)
 }
 

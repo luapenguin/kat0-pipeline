@@ -97,8 +97,8 @@ fn parse_list(args: &[OsString]) -> Result<ParsedHistory, String> {
     let mut json = false;
     let mut idx = 0;
 
-    while idx < args.len() {
-        match args[idx].to_str() {
+    while let Some(arg) = args.get(idx) {
+        match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedHistory::Help),
             Some("--history-db") => {
                 let val = args
@@ -158,8 +158,8 @@ fn parse_show(args: &[OsString]) -> Result<ParsedHistory, String> {
     let mut json = false;
     let mut idx = 0;
 
-    while idx < args.len() {
-        match args[idx].to_str() {
+    while let Some(arg) = args.get(idx) {
+        match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedHistory::Help),
             Some("--history-db") => {
                 let val = args
@@ -202,8 +202,8 @@ fn parse_diff(args: &[OsString]) -> Result<ParsedHistory, String> {
     let mut json = false;
     let mut idx = 0;
 
-    while idx < args.len() {
-        match args[idx].to_str() {
+    while let Some(arg) = args.get(idx) {
+        match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedHistory::Help),
             Some("--history-db") => {
                 let val = args
@@ -249,8 +249,8 @@ fn parse_prune(args: &[OsString]) -> Result<ParsedHistory, String> {
     let mut json = false;
     let mut idx = 0;
 
-    while idx < args.len() {
-        match args[idx].to_str() {
+    while let Some(arg) = args.get(idx) {
+        match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedHistory::Help),
             Some("--history-db") => {
                 let val = args

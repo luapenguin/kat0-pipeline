@@ -9,7 +9,7 @@ use std::{
 use crate::{
     RunResult,
     bundle::Bundle,
-    http::{LocalServer, file_routes},
+    transport::http::{LocalServer, file_routes},
     wire,
 };
 

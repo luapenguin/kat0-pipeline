@@ -81,6 +81,7 @@ pub(super) struct StepScope {
 type FailureTarget = (String, Option<String>, Option<String>);
 
 /// Pure in-memory reducer that validates and applies NDJSON v3 events into a [`Snapshot`].
+#[derive(Debug)]
 pub struct RunState {
     pub(super) snapshot: Snapshot,
     workers: u16,

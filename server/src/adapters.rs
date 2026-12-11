@@ -39,8 +39,8 @@ use tokio::{
 
 use crate::{
     exec::{JOB_OUTPUT_ENV, StepRunOutcome, build_shell_command, terminate_child},
-    ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
     signal,
+    transport::ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
 };
 
 /// Maximum HTTP response bytes read by the built-in `http` probe adapter (64 KiB).

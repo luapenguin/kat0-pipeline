@@ -263,7 +263,7 @@ pub fn analyze_flaky_history(
                 .then_with(|| a.run_id.cmp(&b.run_id))
         });
         let start = executed.len().saturating_sub(window);
-        let slice = &executed[start..];
+        let slice = executed.get(start..).unwrap_or(&[]);
 
         let stats = compute_case_stats(job_id, case_id, slice, quarantine);
         if stats.flake_score >= threshold {
@@ -326,8 +326,9 @@ fn compute_case_stats(
     let mut same_commit_flips = 0usize;
     let transitions = sample_count.saturating_sub(1);
     for pair in slice.windows(2) {
-        let prev = pair[0];
-        let curr = pair[1];
+        let [prev, curr] = pair else {
+            continue;
+        };
         if prev.status != curr.status {
             oscillation_count += 1;
             let same_commit = prev.commit_sha.is_some() && prev.commit_sha == curr.commit_sha;

@@ -992,7 +992,7 @@ fn validate_semver_tag(version: &str) -> Result<(), EngineError> {
         || !version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-        || !version.as_bytes()[0].is_ascii_digit()
+        || !version.as_bytes().first().is_some_and(u8::is_ascii_digit)
     {
         return Err(EngineError::new(format!(
             "Invalid kat0-pipeline version {version:?} for CI export"
