@@ -8,9 +8,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+use kat0_pipeline_engine::sha256;
 use serde::{Deserialize, Serialize};
-
-use crate::sha256;
 
 const BUILD_CMD: &str = "cargo leptos build --release --frontend-only --cargo-locked";
 const OUTPUT_NAME: &str = "kat0-pipeline";
@@ -64,7 +63,7 @@ impl BuiltAssets {
             .map(|(file, bytes)| AssetEntry {
                 file: file.to_owned(),
                 bytes: bytes.len(),
-                sha256: sha256::digest_hex(bytes),
+                sha256: sha256::hex_prefix(bytes, 32),
             })
             .collect();
         AssetManifest {
@@ -188,7 +187,7 @@ fn verify_manifest_on_disk(assets_dir: &Path, manifest: &AssetManifest) -> TaskR
             )
             .into());
         }
-        let actual_hash = sha256::digest_hex(&bytes);
+        let actual_hash = sha256::hex_prefix(&bytes, 32);
         if actual_hash != entry.sha256 {
             return Err(format!(
                 "SHA-256 mismatch for {}: expected {}, got {actual_hash}",

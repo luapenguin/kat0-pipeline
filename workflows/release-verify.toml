@@ -1,0 +1,53 @@
+schema_version = 1
+title = "Release Verify"
+workers = 4
+fail_fast = true
+
+[jobs.version]
+title = "Clean derived release outputs, validate version, and record tools"
+stage = "Validate"
+is_test = false
+timeout_ms = 300000
+steps = [
+  { id = "clean", title = "Clean prior dist/, release-notes.md, and tool-versions.json", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "release", "clean"] },
+  { id = "validate-version", title = "Validate Cargo.toml version and git tag", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "release", "validate-version"] },
+  { id = "tool-versions", title = "Write target/kat0-release/reports/tool-versions.json", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "release", "tool-versions"] },
+]
+
+[jobs.audit]
+title = "Supply-chain and license audit"
+stage = "Verify"
+needs = ["version"]
+timeout_ms = 600000
+steps = [
+  { id = "cargo-deny", title = "Run cargo deny check", command = ["cargo", "deny", "--locked", "check"] },
+]
+
+[jobs.tests]
+title = "Lint, unit tests, packaging, and clean install"
+stage = "Verify"
+needs = ["version"]
+timeout_ms = 1800000
+steps = [
+  { id = "xtask-ci", title = "Run xtask ci lint-and-unit and package-and-install", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "ci", "--only", "lint-and-unit,package-and-install"] },
+]
+
+[jobs.notes]
+title = "Extract and validate release notes"
+stage = "Verify"
+needs = ["version"]
+is_test = false
+timeout_ms = 300000
+steps = [
+  { id = "release-notes", title = "Write target/kat0-release/release-notes.md from CHANGELOG.md", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "release", "notes"] },
+]
+
+[jobs.crates-dry-run]
+title = "Verify workspace crates.io dry-run"
+stage = "Verify"
+needs = ["tests"]
+is_test = false
+timeout_ms = 1200000
+steps = [
+  { id = "publish-dry-run", title = "Run cargo publish --workspace --dry-run", command = ["cargo", "publish", "--locked", "--workspace", "--dry-run"] },
+]

@@ -1,0 +1,13 @@
+schema_version = 1
+title = "Release Gate"
+workers = 1
+fail_fast = true
+
+[jobs.checksums]
+title = "Verify per-archive .sha256 digests and generate SHA256SUMS.txt"
+stage = "Gate"
+is_test = false
+timeout_ms = 300000
+steps = [
+  { id = "checksums", title = "Verify dist/*.sha256 and write deterministic SHA256SUMS.txt", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "release", "checksums"] },
+]

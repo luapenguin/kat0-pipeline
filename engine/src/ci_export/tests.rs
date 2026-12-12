@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use kat0_pipeline_protocol::limits::{
-    MAX_CI_BRANCH_BYTES, MAX_CI_CONCURRENCY_GROUP_BYTES, MAX_CI_PR_TYPES, MAX_CI_TRIGGER_BRANCHES,
+    MAX_CI_ACTION_PIN_OVERRIDES, MAX_CI_BRANCH_BYTES, MAX_CI_CONCURRENCY_GROUP_BYTES,
+    MAX_CI_PR_TYPES, MAX_CI_TAG_BYTES, MAX_CI_TRIGGER_BRANCHES, MAX_CI_TRIGGER_TAGS,
+    MAX_RELEASE_CROSS_APT_PACKAGES, MAX_RELEASE_TARGETS,
 };
 
 use super::*;
@@ -613,4 +615,248 @@ cancel_in_progress = true
     assert_eq!(compiled_base.jobs, compiled_custom.jobs);
     assert_eq!(compiled_base.workers, compiled_custom.workers);
     assert_eq!(compiled_base.fail_fast, compiled_custom.fail_fast);
+}
+
+#[test]
+fn export_ci_renders_github_push_tags_and_validates_tag_quotas() {
+    let opts = CiExportOptions::new("kat0-pipeline.toml", "0.17.2");
+    let doc = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.github.triggers]
+push = { tags = ["v*.*.*", "release-1"] }
+workflow_dispatch = true
+"#,
+    ))
+    .unwrap();
+    let yaml = export_ci_yaml(&doc, CiProvider::Github, &opts).unwrap();
+    assert!(
+        yaml.contains("  push:\n    tags: [\"v*.*.*\", release-1]\n"),
+        "unexpected yaml:\n{yaml}"
+    );
+    assert!(yaml.contains("  workflow_dispatch:\n"));
+
+    // Duplicate tag filter rejected.
+    let dup = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.github.triggers]
+push = { tags = ["v*.*.*", "v*.*.*"] }
+"#,
+    ))
+    .unwrap();
+    assert!(export_ci_yaml(&dup, CiProvider::Github, &opts).is_err());
+
+    // Over MAX_CI_TRIGGER_TAGS rejected.
+    let too_many: Vec<String> = (0..=MAX_CI_TRIGGER_TAGS)
+        .map(|i| format!("\"v{i}.0.0\""))
+        .collect();
+    let over_tags = WorkflowDoc::parse_toml(&minimal_workflow_toml(&format!(
+        "[ci.github.triggers]\npush = {{ tags = [{}] }}",
+        too_many.join(", ")
+    )))
+    .unwrap();
+    assert!(export_ci_yaml(&over_tags, CiProvider::Github, &opts).is_err());
+
+    // Over MAX_CI_TAG_BYTES rejected.
+    let long_tag = "v".to_owned() + &"1".repeat(MAX_CI_TAG_BYTES);
+    let over_len = WorkflowDoc::parse_toml(&minimal_workflow_toml(&format!(
+        "[ci.github.triggers]\npush = {{ tags = [\"{long_tag}\"] }}"
+    )))
+    .unwrap();
+    assert!(export_ci_yaml(&over_len, CiProvider::Github, &opts).is_err());
+}
+
+#[test]
+fn validates_ci_release_schema_action_pins_debian_cross_apt_and_layout() {
+    let sha1_pin = "a".repeat(40);
+    let sha256_digest = "b".repeat(64);
+    let valid_toml = minimal_workflow_toml(&format!(
+        r#"
+[ci.github.triggers]
+push = {{ tags = ["v*.*.*"] }}
+workflow_dispatch = true
+
+[ci.github.action_pins]
+"actions/checkout" = "{sha1_pin}"
+
+[ci.release]
+provider_environment = "release"
+kat0_from = "source"
+crates_auth = "oidc"
+publish_on_tag_prefix = "v"
+
+[ci.release.kat0_digests]
+x86_64-unknown-linux-gnu = "{sha256_digest}"
+
+[[ci.release.targets]]
+triple = "x86_64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+native_smoke = true
+
+[[ci.release.targets]]
+triple = "aarch64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+native_smoke = false
+cross_apt = ["gcc-aarch64-linux-gnu", "libc6-dev-arm64-cross"]
+
+[[ci.release.targets]]
+triple = "x86_64-pc-windows-msvc"
+os = "windows"
+archive = "zip"
+native_smoke = true
+"#
+    ));
+    let doc = WorkflowDoc::parse_toml(&valid_toml).unwrap();
+    let compiled = doc.compile().unwrap();
+    assert!(!compiled.jobs.is_empty());
+
+    let release = doc.ci.as_ref().unwrap().release.as_ref().unwrap();
+    assert_eq!(release.kat0_from, ReleaseKat0Source::Source);
+    assert_eq!(release.crates_auth, ReleaseCratesAuth::Oidc);
+    assert_eq!(release.targets.len(), 3);
+    assert_eq!(release.workflows.verify, "workflows/release-verify.toml");
+    assert_eq!(release.workflows.promote, "workflows/release-promote.toml");
+
+    // Unknown field under [ci.release] rejected (`deny_unknown_fields`).
+    assert!(
+        WorkflowDoc::parse_toml(&minimal_workflow_toml(
+            r#"
+[ci.release]
+bogus = true
+[[ci.release.targets]]
+triple = "x86_64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+"#
+        ))
+        .is_err()
+    );
+
+    // Hostile Debian package name in cross_apt rejected.
+    let hostile_apt = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.release]
+[[ci.release.targets]]
+triple = "aarch64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+cross_apt = ["gcc; rm -rf /"]
+"#,
+    ))
+    .unwrap();
+    assert!(hostile_apt.compile().is_err());
+    assert!(validate_debian_package_name("a").is_err());
+    assert!(validate_debian_package_name("UpperCase").is_err());
+    assert!(validate_debian_package_name("-leading-dash").is_err());
+    assert!(validate_debian_package_name("g++").is_ok());
+
+    // cross_apt on non-Linux rejected.
+    let mac_apt = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.release]
+[[ci.release.targets]]
+triple = "aarch64-apple-darwin"
+os = "macos"
+archive = "tar.gz"
+cross_apt = ["gcc-aarch64-linux-gnu"]
+"#,
+    ))
+    .unwrap();
+    assert!(mac_apt.compile().is_err());
+
+    // Over MAX_RELEASE_CROSS_APT_PACKAGES rejected.
+    let many_pkgs: Vec<String> = (0..=MAX_RELEASE_CROSS_APT_PACKAGES)
+        .map(|i| format!("\"pkg-{i}\""))
+        .collect();
+    let over_apt = WorkflowDoc::parse_toml(&minimal_workflow_toml(&format!(
+        r#"
+[ci.release]
+[[ci.release.targets]]
+triple = "aarch64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+cross_apt = [{}]
+"#,
+        many_pkgs.join(", ")
+    )))
+    .unwrap();
+    assert!(over_apt.compile().is_err());
+
+    // Empty targets and duplicate targets rejected.
+    let empty_targets =
+        WorkflowDoc::parse_toml(&minimal_workflow_toml("[ci.release]\ntargets = []\n")).unwrap();
+    assert!(empty_targets.compile().is_err());
+
+    let dup_targets = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.release]
+[[ci.release.targets]]
+triple = "x86_64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+[[ci.release.targets]]
+triple = "x86_64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+"#,
+    ))
+    .unwrap();
+    assert!(dup_targets.compile().is_err());
+
+    // Over MAX_RELEASE_TARGETS rejected.
+    let mut many_targets = String::from("[ci.release]\n");
+    for i in 0..=MAX_RELEASE_TARGETS {
+        many_targets.push_str(&format!(
+            "[[ci.release.targets]]\ntriple = \"arch{i}-unknown-linux-gnu\"\nos = \"linux\"\narchive = \"tar.gz\"\n"
+        ));
+    }
+    let over_targets = WorkflowDoc::parse_toml(&minimal_workflow_toml(&many_targets)).unwrap();
+    assert!(over_targets.compile().is_err());
+
+    // Invalid action_pins SHA-1 (wrong length / uppercase / over quota) rejected.
+    let bad_pin = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        "[ci.github.action_pins]\n\"actions/checkout\" = \"v5\"\n",
+    ))
+    .unwrap();
+    assert!(bad_pin.compile().is_err());
+
+    let mut over_pins = String::from("[ci.github.action_pins]\n");
+    for i in 0..=MAX_CI_ACTION_PIN_OVERRIDES {
+        over_pins.push_str(&format!("\"org/action-{i}\" = \"{sha1_pin}\"\n"));
+    }
+    let over_pins_doc = WorkflowDoc::parse_toml(&minimal_workflow_toml(&over_pins)).unwrap();
+    assert!(over_pins_doc.compile().is_err());
+
+    // Workflow traversal in [ci.release.workflows] rejected.
+    let bad_wf = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.release]
+[ci.release.workflows]
+verify = "../escape.toml"
+[[ci.release.targets]]
+triple = "x86_64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+"#,
+    ))
+    .unwrap();
+    assert!(bad_wf.compile().is_err());
+
+    // Layout path formatters.
+    assert_eq!(
+        release_layout::release_build_report_dir("x86_64-unknown-linux-gnu"),
+        "target/kat0-release/reports/build-x86_64-unknown-linux-gnu"
+    );
+    let archive =
+        release_layout::release_archive_filename("v0.17.2", "x86_64-pc-windows-msvc", "zip");
+    assert_eq!(archive, "kat0-pipeline-v0.17.2-x86_64-pc-windows-msvc.zip");
+    assert_eq!(
+        release_layout::release_digest_filename(&archive),
+        "kat0-pipeline-v0.17.2-x86_64-pc-windows-msvc.zip.sha256"
+    );
+    assert_eq!(
+        release_layout::format_checksum_line(&sha256_digest, &archive),
+        format!("{sha256_digest}  {archive}\n")
+    );
 }

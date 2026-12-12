@@ -33,18 +33,18 @@ const SOURCE_ROOTS: [&str; 10] = [
     "fuzz",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct CargoMetadata {
     packages: Vec<MetadataPackage>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct MetadataPackage {
     name: String,
     dependencies: Vec<MetadataDependency>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct MetadataDependency {
     name: String,
     #[serde(default)]
@@ -228,6 +228,12 @@ fn validate_metadata_boundaries(metadata: &CargoMetadata) -> TaskResult<usize> {
         &["kat0-pipeline-protocol"],
         &["axum", "tokio", "playwright-rs", "tempfile"],
     );
+    // Layer 3: workspace automation CLI (may depend on protocol/engine only; zero web/WASM/browser crates).
+    check_crate(
+        "xtask",
+        &["kat0-pipeline-protocol", "kat0-pipeline-engine"],
+        &["tokio", "axum", "leptos", "playwright-rs"],
+    );
 
     if !violations.is_empty() {
         return Err(format!(
@@ -237,7 +243,7 @@ fn validate_metadata_boundaries(metadata: &CargoMetadata) -> TaskResult<usize> {
         )
         .into());
     }
-    Ok(7)
+    Ok(8)
 }
 
 #[cfg(test)]
@@ -310,9 +316,26 @@ mod tests {
                     "kat0-pipeline-client",
                     &["kat0-pipeline-protocol", "leptos"],
                 ),
+                pkg("xtask", &["kat0-pipeline-engine", "serde", "toml"]),
             ],
         };
-        assert_eq!(validate_metadata_boundaries(&valid).unwrap(), 7);
+        assert_eq!(validate_metadata_boundaries(&valid).unwrap(), 8);
+
+        let mut broken_xtask = valid.clone();
+        broken_xtask
+            .packages
+            .last_mut()
+            .unwrap()
+            .dependencies
+            .push(MetadataDependency {
+                name: "tokio".to_owned(),
+                kind: None,
+            });
+        let xtask_err = validate_metadata_boundaries(&broken_xtask)
+            .unwrap_err()
+            .to_string();
+        assert!(xtask_err.contains("xtask"));
+        assert!(xtask_err.contains("tokio"));
 
         let mut broken_engine = valid;
         broken_engine.packages[1]

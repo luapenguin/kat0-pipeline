@@ -3,11 +3,14 @@
 //! Contract tests for release workflows and `--workspace-root` execution parity.
 
 use std::{
+    collections::BTreeMap,
     error::Error,
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
+
+use kat0_pipeline_engine::{EngineError, WorkflowDoc, WorkflowSource, resolve_workflow};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -250,6 +253,155 @@ uses = "./workflows/sub.toml"
     assert!(
         !bad_exec.status.success(),
         "exec must reject workflow outside --workspace-root"
+    );
+    Ok(())
+}
+
+struct RepoWorkflowSource {
+    root: PathBuf,
+}
+
+impl WorkflowSource for RepoWorkflowSource {
+    fn load(&self, canonical_rel_path: &str) -> Result<String, EngineError> {
+        let full = self.root.join(canonical_rel_path);
+        fs::read_to_string(&full).map_err(|err| {
+            EngineError::new(format!(
+                "Failed to load reusable workflow {canonical_rel_path:?} ({}): {err}",
+                full.display()
+            ))
+        })
+    }
+}
+
+fn repo_root() -> TestResult<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "CARGO_MANIFEST_DIR has no parent workspace root".into())
+}
+
+/// Contract Tests 1–4 (PR 1B):
+/// 1. `release.toml` and `workflows/release-{verify,build,gate}.toml` parse and validate cleanly
+///    against `WorkflowDoc` and `[ci.release]`.
+/// 2. Expanding `uses` on `release.toml` compiles a valid `DagPlan` preserving `verify -> build -> gate`.
+/// 3. Zero expanded jobs in `release.toml` declare any `secrets` (structural local-publish guard).
+/// 4. Every job in every pre-release sub-workflow declares an explicit `timeout_ms`.
+#[test]
+fn contract_1_to_4_release_toml_and_prerelease_subworkflows() -> TestResult {
+    let root = repo_root()?;
+    let release_toml_path = root.join("release.toml");
+    let release_raw = fs::read_to_string(&release_toml_path)?;
+    let release_doc = WorkflowDoc::parse_toml(&release_raw)?;
+
+    let ci = release_doc
+        .ci
+        .as_ref()
+        .ok_or("release.toml must declare [ci]")?;
+    ci.validate()?;
+    let release_cfg = ci
+        .release
+        .as_ref()
+        .ok_or("release.toml must declare [ci.release]")?;
+    assert_eq!(release_cfg.targets.len(), 5);
+
+    let sub_workflows = [
+        release_cfg.workflows.verify.as_str(),
+        release_cfg.workflows.build.as_str(),
+        release_cfg.workflows.gate.as_str(),
+    ];
+
+    // Contract 1 & 4: each sub-workflow parses, compiles standalone, and sets `timeout_ms` on every job.
+    for rel_path in sub_workflows {
+        let raw = fs::read_to_string(root.join(rel_path))?;
+        let sub_doc = WorkflowDoc::parse_toml(&raw)?;
+        assert!(
+            !sub_doc.jobs.is_empty(),
+            "Sub-workflow {rel_path} must define at least one job"
+        );
+        for (job_id, job) in &sub_doc.jobs {
+            assert!(
+                job.timeout_ms.is_some(),
+                "Sub-workflow {rel_path} job {job_id:?} must declare explicit timeout_ms"
+            );
+        }
+        sub_doc.compile()?;
+
+        // Verify `kat0-pipeline check --workspace-root . <sub-workflow>` succeeds too.
+        let check = Command::new(kat0_bin())
+            .current_dir(&root)
+            .args(["check", "--workspace-root", ".", rel_path])
+            .output()?;
+        assert!(
+            check.status.success(),
+            "`kat0-pipeline check --workspace-root . {rel_path}` failed:\n{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+
+    // Contract 2 & 3: resolve `uses` on `release.toml`, verify topological order `verify -> build -> gate`,
+    // and assert zero secrets in any expanded local job.
+    let source = RepoWorkflowSource { root: root.clone() };
+    let resolved = resolve_workflow(&release_doc, "release.toml", &source, None)?;
+    let compiled = resolved.compile()?;
+
+    for (job_id, job) in &compiled.jobs {
+        assert!(
+            job.allowed_secrets.is_empty(),
+            "Local release.toml expanded job {job_id:?} must not declare secrets (found {:?})",
+            job.allowed_secrets
+        );
+    }
+
+    let order: BTreeMap<&str, usize> = compiled
+        .plan
+        .topological_order()
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.as_str(), idx))
+        .collect();
+    let verify_max = order
+        .iter()
+        .filter(|(id, _)| id.starts_with("verify"))
+        .map(|(_, &idx)| idx)
+        .max()
+        .ok_or("missing expanded verify jobs")?;
+    let build_min = order
+        .iter()
+        .filter(|(id, _)| id.starts_with("build"))
+        .map(|(_, &idx)| idx)
+        .min()
+        .ok_or("missing expanded build jobs")?;
+    let build_max = order
+        .iter()
+        .filter(|(id, _)| id.starts_with("build"))
+        .map(|(_, &idx)| idx)
+        .max()
+        .ok_or("missing expanded build jobs")?;
+    let gate_min = order
+        .iter()
+        .filter(|(id, _)| id.starts_with("gate"))
+        .map(|(_, &idx)| idx)
+        .min()
+        .ok_or("missing expanded gate jobs")?;
+
+    assert!(
+        verify_max < build_min,
+        "Expected all verify jobs before build jobs: {order:?}"
+    );
+    assert!(
+        build_max < gate_min,
+        "Expected all build jobs before gate jobs: {order:?}"
+    );
+
+    // Also verify `kat0-pipeline check release.toml` passes end-to-end.
+    let root_check = Command::new(kat0_bin())
+        .current_dir(&root)
+        .args(["check", "release.toml"])
+        .output()?;
+    assert!(
+        root_check.status.success(),
+        "`kat0-pipeline check release.toml` failed:\n{}",
+        String::from_utf8_lossy(&root_check.stderr)
     );
     Ok(())
 }

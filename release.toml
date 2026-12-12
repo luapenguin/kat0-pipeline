@@ -1,0 +1,80 @@
+# kat0-pipeline declarative release workflow (Single Source of Truth)
+# Local dry-run (repeatable):
+#   kat0-pipeline exec --report-dir target/kat0-release/local-runs release.toml
+schema_version = 1
+title = "kat0-pipeline Release (Pre-Release Verification)"
+description = "Local-first release verification, host build, packaging, and checksum gate"
+workers = 4
+fail_fast = true
+default_timeout_ms = 1800000
+
+[ci.github.triggers]
+push = { tags = ["v*.*.*"] }
+workflow_dispatch = true
+
+[ci.github.concurrency]
+enabled = true
+group = "release-${{ github.ref }}"
+cancel_in_progress = false
+
+[ci.release]
+provider_environment = "release"
+kat0_from = "source"
+crates_auth = "oidc"
+publish_on_tag_prefix = "v"
+
+[ci.release.workflows]
+verify = "workflows/release-verify.toml"
+build = "workflows/release-build.toml"
+gate = "workflows/release-gate.toml"
+publish_draft = "workflows/release-publish-draft.toml"
+publish_crates = "workflows/release-publish-crates.toml"
+promote = "workflows/release-promote.toml"
+
+[[ci.release.targets]]
+triple = "x86_64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+native_smoke = true
+
+[[ci.release.targets]]
+triple = "aarch64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+native_smoke = false
+cross_apt = ["gcc-aarch64-linux-gnu", "libc6-dev-arm64-cross"]
+
+[[ci.release.targets]]
+triple = "aarch64-apple-darwin"
+os = "macos"
+archive = "tar.gz"
+native_smoke = true
+
+[[ci.release.targets]]
+triple = "x86_64-apple-darwin"
+os = "macos"
+archive = "tar.gz"
+native_smoke = false
+
+[[ci.release.targets]]
+triple = "x86_64-pc-windows-msvc"
+os = "windows"
+archive = "zip"
+native_smoke = true
+
+[jobs.verify]
+title = "Verify workspace, audit, notes, and crates dry-run"
+stage = "Verify"
+uses = "./workflows/release-verify.toml"
+
+[jobs.build]
+title = "Build, smoke-test, and package host release archive"
+stage = "Build"
+needs = ["verify"]
+uses = "./workflows/release-build.toml"
+
+[jobs.gate]
+title = "Verify archive digests and generate SHA256SUMS.txt"
+stage = "Gate"
+needs = ["verify", "build"]
+uses = "./workflows/release-gate.toml"
