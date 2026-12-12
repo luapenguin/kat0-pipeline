@@ -26,6 +26,11 @@ publish_crates = false
 crates_auth = "oidc"
 publish_on_tag_prefix = "v"
 
+[ci.release.supply_chain]
+sbom = true
+attest_provenance = true
+cosign = true
+
 [ci.release.workflows]
 verify = "workflows/release-verify.toml"
 build = "workflows/release-build.toml"

@@ -1134,3 +1134,135 @@ publish_gitlab = "workflows/gitlab/release-publish.toml"
     assert!(escaped_gh.contains("name: \"Release\\\" permissions:   contents: write\""));
     assert!(escaped_gh.contains("\npermissions: {}\n"));
 }
+
+#[test]
+fn export_release_yaml_covers_supply_chain_attestation_cosign_sbom_and_gh_verify() {
+    let custom_attest_sha = "1111111111111111111111111111111111111111";
+    let custom_cosign_sha = "2222222222222222222222222222222222222222";
+    let toml_src = minimal_workflow_toml(&format!(
+        r#"
+[ci.github.action_pins]
+"actions/attest-build-provenance" = "{custom_attest_sha}"
+"sigstore/cosign-installer" = "{custom_cosign_sha}"
+
+[ci.release]
+provider_environment = "release"
+kat0_from = "release"
+kat0_verify = "both"
+publish_github = true
+publish_gitlab = true
+publish_crates = false
+
+[ci.release.supply_chain]
+sbom = true
+attest_provenance = true
+cosign = true
+
+[ci.release.kat0_digests]
+x86_64-unknown-linux-gnu = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[ci.release.workflows]
+verify = "workflows/release-verify.toml"
+build = "workflows/release-build.toml"
+gate = "workflows/release-gate.toml"
+publish_draft = "workflows/github/release-publish-draft.toml"
+promote = "workflows/github/release-promote.toml"
+publish_gitlab = "workflows/gitlab/release-publish.toml"
+
+[[ci.release.targets]]
+triple = "x86_64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+native_smoke = true
+
+[[ci.release.targets]]
+triple = "aarch64-apple-darwin"
+os = "macos"
+archive = "tar.gz"
+native_smoke = true
+
+[[ci.release.targets]]
+triple = "x86_64-pc-windows-msvc"
+os = "windows"
+archive = "zip"
+native_smoke = true
+"#
+    ));
+
+    let doc = WorkflowDoc::parse_toml(&toml_src).unwrap();
+    let opts = ReleaseExportOptions::new("release.toml", "0.21.0");
+    let gh_a = export_release_yaml(&doc, CiProvider::Github, &opts).unwrap();
+    let gh_b = export_release_yaml(&doc, CiProvider::Github, &opts).unwrap();
+    assert_eq!(gh_a, gh_b);
+
+    // 1. Both SHA-256 and `gh attestation verify` are rendered for Linux/macOS/Windows.
+    assert!(gh_a.contains("SHA-256 + gh attestation verified"));
+    assert_eq!(
+        gh_a.matches("gh attestation verify \"${archive}\" --repo \"${KAT0_REPO}\"")
+            .count(),
+        3
+    );
+
+    // 2. Dedicated `attest` job runs with least-privilege permissions, zero `cargo`,
+    //    custom SHA pins, SBOM subject-path, and Cosign signing.
+    let attest_start = gh_a.find("\n  attest:\n").expect("missing attest job");
+    let draft_start = gh_a
+        .find("\n  publish-draft:\n")
+        .expect("missing publish-draft job");
+    let attest_block = &gh_a[attest_start..draft_start];
+    assert!(attest_block.contains("needs: [verify, build, gate]"));
+    assert!(attest_block.contains("contents: read"));
+    assert!(attest_block.contains("id-token: write"));
+    assert!(attest_block.contains("attestations: write"));
+    assert!(!attest_block.contains("contents: write"));
+    assert!(!attest_block.contains("cargo "));
+    assert!(attest_block.contains(&format!(
+        "actions/attest-build-provenance@{custom_attest_sha} # override"
+    )));
+    assert!(attest_block.contains(&format!(
+        "sigstore/cosign-installer@{custom_cosign_sha} # override"
+    )));
+    assert!(attest_block.contains("target/kat0-release/dist/sbom.cdx.json"));
+    assert!(attest_block.contains("target/kat0-release/dist/SHA256SUMS.txt.sigstore.json"));
+    assert!(attest_block.contains("name: release-signatures"));
+
+    // 3. Downstream publish-draft and promote depend on `attest` and download `release-signatures`.
+    assert!(gh_a.contains("needs: [verify, build, gate, attest]"));
+    assert_eq!(gh_a.matches("name: release-signatures").count(), 3);
+
+    // 4. `kat0_verify = "attestation"` omits `kat0_digest` matrix entries and uses attestation only.
+    let mut attest_only = doc.clone();
+    let rel = attest_only
+        .ci
+        .as_mut()
+        .and_then(|ci| ci.release.as_mut())
+        .expect("release config");
+    rel.kat0_verify = ReleaseKat0Verify::Attestation;
+    let gh_attest_only = export_release_yaml(&attest_only, CiProvider::Github, &opts).unwrap();
+    assert!(gh_attest_only.contains("(gh attestation verified)"));
+    assert!(!gh_attest_only.contains("kat0_digest:"));
+
+    // 5. GitLab export emits `attest` stage with `release_sign_cosign` and `gh attestation verify`.
+    let gl = export_release_yaml(&doc, CiProvider::Gitlab, &opts).unwrap();
+    assert!(gl.contains("  - attest\n"));
+    assert!(gl.contains("release_sign_cosign:"));
+    assert!(gl.contains("SIGSTORE_ID_TOKEN:"));
+    assert!(gl.contains("cosign sign-blob --yes --identity-token"));
+    assert!(gl.contains("gh attestation verify \"/tmp/${archive}\" --repo \"${KAT0_REPO}\""));
+    assert!(gl.contains("job: release_sign_cosign"));
+
+    // 6. ReleaseKat0Verify::parse round-trips and rejects invalid values.
+    assert_eq!(
+        ReleaseKat0Verify::parse("sha256").unwrap(),
+        ReleaseKat0Verify::Sha256
+    );
+    assert_eq!(
+        ReleaseKat0Verify::parse("attestation").unwrap(),
+        ReleaseKat0Verify::Attestation
+    );
+    assert_eq!(
+        ReleaseKat0Verify::parse("both").unwrap(),
+        ReleaseKat0Verify::Both
+    );
+    assert!(ReleaseKat0Verify::parse("none").is_err());
+}

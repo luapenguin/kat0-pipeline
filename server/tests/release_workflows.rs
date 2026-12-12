@@ -688,9 +688,36 @@ fn github_release_yml_matches_export_release_and_enforces_security_guards() -> T
     );
 
     let mut expected_publish_jobs = 0usize;
+    let has_attest_job = release_cfg.supply_chain.needs_github_attest_job();
     assert!(yaml.contains("workflows/release-verify.toml"));
     assert!(yaml.contains("workflows/release-build.toml"));
     assert!(yaml.contains("workflows/release-gate.toml"));
+    if has_attest_job {
+        let attest_start = yaml
+            .find("\n  attest:\n")
+            .ok_or("release.yml must emit dedicated attest job when supply_chain is enabled")?;
+        let next_job = yaml[attest_start + 10..]
+            .find("\n  publish-")
+            .map(|rel| attest_start + 10 + rel)
+            .unwrap_or(yaml.len());
+        let attest_block = &yaml[attest_start..next_job];
+        assert!(
+            !attest_block.contains("cargo "),
+            "attest job must never invoke cargo while holding id-token/attestations permissions"
+        );
+        assert!(attest_block.contains("id-token: write"));
+        if release_cfg.supply_chain.attest_provenance {
+            assert!(attest_block.contains("attestations: write"));
+            assert!(attest_block.contains("actions/attest-build-provenance@"));
+            if release_cfg.supply_chain.sbom {
+                assert!(attest_block.contains("target/kat0-release/dist/sbom.cdx.json"));
+            }
+        }
+        if release_cfg.supply_chain.cosign {
+            assert!(attest_block.contains("sigstore/cosign-installer@"));
+            assert!(attest_block.contains("target/kat0-release/dist/SHA256SUMS.txt.sigstore.json"));
+        }
+    }
     if release_cfg.publish_github {
         assert!(yaml.contains("workflows/github/release-publish-draft.toml"));
         assert!(yaml.contains("workflows/github/release-promote.toml"));
@@ -702,9 +729,12 @@ fn github_release_yml_matches_export_release_and_enforces_security_guards() -> T
         expected_publish_jobs += 1;
     } else {
         assert!(!yaml.contains("\n  publish-crates:\n"));
-        assert!(!yaml.contains("id-token: write"));
+        if !has_attest_job {
+            assert!(!yaml.contains("id-token: write"));
+        }
     }
 
+    let expected_protected_jobs = expected_publish_jobs + usize::from(has_attest_job);
     assert!(yaml.contains("--workspace-root ."));
     assert!(yaml.contains("target/kat0-release/reports/build-*/snapshot.json"));
     assert_eq!(
@@ -714,14 +744,14 @@ fn github_release_yml_matches_export_release_and_enforces_security_guards() -> T
     );
     assert_eq!(
         yaml.matches("environment: \"release\"").count(),
-        expected_publish_jobs,
-        "Every active publication job must target environment: release"
+        expected_protected_jobs,
+        "Every active publication/attestation job must target environment: release"
     );
     assert_eq!(
         yaml.matches("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
             .count(),
-        expected_publish_jobs,
-        "Every active publication job must be guarded against workflow_dispatch"
+        expected_protected_jobs,
+        "Every active publication/attestation job must be guarded against workflow_dispatch"
     );
 
     // 2. Also verify full dual-channel (GitHub + crates.io OIDC) rendering from the real release.toml.

@@ -84,9 +84,10 @@ pub use ci_export::{
     GITHUB_PULL_REQUEST_ACTIVITY_TYPES, GithubCiConfig, GithubConcurrencyConfig,
     GithubPullRequestTrigger, GithubPushTrigger, GithubTriggersConfig, InitTemplate,
     ReleaseArchiveFormat, ReleaseCiConfig, ReleaseCratesAuth, ReleaseExportOptions,
-    ReleaseKat0Source, ReleaseTargetSpec, ReleaseWorkflowsConfig, WorkflowCiConfig, actions_pins,
-    export_ci_yaml, export_release_yaml, render_init_template, validate_debian_package_name,
-    validate_target_triple, workflow_has_pinned_digests,
+    ReleaseKat0Source, ReleaseKat0Verify, ReleaseSupplyChainConfig, ReleaseTargetSpec,
+    ReleaseWorkflowsConfig, WorkflowCiConfig, actions_pins, export_ci_yaml, export_release_yaml,
+    render_init_template, validate_debian_package_name, validate_target_triple,
+    workflow_has_pinned_digests,
 };
 pub use dag::{
     DagJobSpec, DagPlan, DagScheduler, DynamicExpansionOutcome, JobOutcome, ScheduleAction,

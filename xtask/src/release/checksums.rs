@@ -35,6 +35,7 @@ pub(super) fn verify_and_write_sums(paths: &ReleasePaths, tag: &str) -> ReleaseR
 
     let expected_prefix = format!("kat0-pipeline-{tag}-");
     let mut archives: BTreeSet<String> = BTreeSet::new();
+    let mut artifacts: BTreeSet<String> = BTreeSet::new();
     let mut sidecars: BTreeMap<String, String> = BTreeMap::new();
 
     for entry in fs::read_dir(&dist_dir)? {
@@ -61,16 +62,19 @@ pub(super) fn verify_and_write_sums(paths: &ReleasePaths, tag: &str) -> ReleaseR
             )
             .into());
         }
-        if let Some(archive_name) = name.strip_suffix(".sha256") {
-            if !is_expected_archive(archive_name, &expected_prefix) {
+        if let Some(artifact_name) = name.strip_suffix(".sha256") {
+            if !is_expected_dist_artifact(artifact_name, &expected_prefix) {
                 return Err(format!(
                     "Unexpected or stale sidecar {name:?} in dist/ (expected prefix {expected_prefix:?})"
                 )
                 .into());
             }
-            sidecars.insert(archive_name.to_owned(), name);
-        } else if is_expected_archive(&name, &expected_prefix) {
-            archives.insert(name);
+            sidecars.insert(artifact_name.to_owned(), name);
+        } else if is_expected_dist_artifact(&name, &expected_prefix) {
+            if is_expected_archive(&name, &expected_prefix) {
+                archives.insert(name.clone());
+            }
+            artifacts.insert(name);
         } else {
             return Err(format!(
                 "Unexpected or stale file {name:?} in dist/ (expected prefix {expected_prefix:?})"
@@ -87,19 +91,19 @@ pub(super) fn verify_and_write_sums(paths: &ReleasePaths, tag: &str) -> ReleaseR
         .into());
     }
 
-    for archive_name in &archives {
-        if !sidecars.contains_key(archive_name) {
+    for artifact_name in &artifacts {
+        if !sidecars.contains_key(artifact_name) {
             return Err(format!(
-                "Missing .sha256 sidecar for archive {archive_name:?} in {}",
+                "Missing .sha256 sidecar for artifact {artifact_name:?} in {}",
                 dist_dir.display()
             )
             .into());
         }
     }
-    for archive_name in sidecars.keys() {
-        if !archives.contains(archive_name) {
+    for artifact_name in sidecars.keys() {
+        if !artifacts.contains(artifact_name) {
             return Err(format!(
-                "Orphan .sha256 sidecar for missing archive {archive_name:?} in {}",
+                "Orphan .sha256 sidecar for missing artifact {artifact_name:?} in {}",
                 dist_dir.display()
             )
             .into());
@@ -108,8 +112,8 @@ pub(super) fn verify_and_write_sums(paths: &ReleasePaths, tag: &str) -> ReleaseR
 
     // BTreeSet yields strict byte-lexicographic (`LC_ALL=C`) deterministic ordering.
     let mut manifest = String::new();
-    for archive_name in &archives {
-        let sidecar_name = release_layout::release_digest_filename(archive_name);
+    for artifact_name in &artifacts {
+        let sidecar_name = release_layout::release_digest_filename(artifact_name);
         let sidecar_raw = fs::read_to_string(dist_dir.join(&sidecar_name))?;
         let lines: Vec<&str> = sidecar_raw.lines().collect();
         if lines.len() != 1 {
@@ -120,33 +124,38 @@ pub(super) fn verify_and_write_sums(paths: &ReleasePaths, tag: &str) -> ReleaseR
             .into());
         }
         let (expected_hex, recorded_name) = parse_checksum_line(lines[0])?;
-        if recorded_name != *archive_name {
+        if recorded_name != *artifact_name {
             return Err(format!(
-                "Sidecar {sidecar_name:?} references {recorded_name:?}, expected {archive_name:?}"
+                "Sidecar {sidecar_name:?} references {recorded_name:?}, expected {artifact_name:?}"
             )
             .into());
         }
-        let actual_hex = sha256_file_hex(&dist_dir.join(archive_name))?;
+        let actual_hex = sha256_file_hex(&dist_dir.join(artifact_name))?;
         if actual_hex != expected_hex {
             return Err(format!(
-                "SHA-256 mismatch for {archive_name}: sidecar expects {expected_hex}, actual {actual_hex}"
+                "SHA-256 mismatch for {artifact_name}: sidecar expects {expected_hex}, actual {actual_hex}"
             )
             .into());
         }
         manifest.push_str(&release_layout::format_checksum_line(
             &actual_hex,
-            archive_name,
+            artifact_name,
         ));
     }
 
     let out_path = paths.sha256sums_path();
     write_atomic_noclobber(&out_path, manifest.as_bytes())?;
     println!(
-        "Verified {} archive(s) and wrote {}",
+        "Verified {} release artifact(s) ({} archive(s)) and wrote {}",
+        artifacts.len(),
         archives.len(),
         out_path.display()
     );
     Ok(())
+}
+
+fn is_expected_dist_artifact(name: &str, expected_prefix: &str) -> bool {
+    is_expected_archive(name, expected_prefix) || name == release_layout::RELEASE_SBOM_FILE
 }
 
 fn is_expected_archive(name: &str, expected_prefix: &str) -> bool {

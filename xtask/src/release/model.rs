@@ -50,6 +50,15 @@ impl ReleasePaths {
             .join(release_layout::RELEASE_SHA256SUMS_PATH)
     }
 
+    pub(super) fn sbom_path(&self) -> PathBuf {
+        self.workspace_root.join(release_layout::RELEASE_SBOM_PATH)
+    }
+
+    pub(super) fn sha256sums_bundle_path(&self) -> PathBuf {
+        self.workspace_root
+            .join(release_layout::RELEASE_SHA256SUMS_BUNDLE_PATH)
+    }
+
     pub(super) fn notes_path(&self) -> PathBuf {
         self.workspace_root.join(release_layout::RELEASE_NOTES_PATH)
     }
@@ -333,6 +342,34 @@ pub(super) fn load_verified_expected_assets(
 
     let sums_hex = sha256_file_hex(&sums_path)?;
     expected.insert(release_layout::RELEASE_SHA256SUMS_FILE.to_owned(), sums_hex);
+
+    // Include optional Cosign Sigstore bundle for SHA256SUMS.txt when staged in dist/.
+    let bundle_path = paths.sha256sums_bundle_path();
+    match fs::symlink_metadata(&bundle_path) {
+        Ok(_) => {
+            verify_regular_nonempty_file(
+                &bundle_path,
+                release_layout::RELEASE_SHA256SUMS_BUNDLE_FILE,
+            )?;
+            let bundle_raw = fs::read_to_string(&bundle_path)
+                .map_err(|err| format!("Failed to read {}: {err}", bundle_path.display()))?;
+            let _: serde_json::Value = serde_json::from_str(&bundle_raw).map_err(|err| {
+                format!(
+                    "Invalid JSON in Cosign Sigstore bundle {}: {err}",
+                    bundle_path.display()
+                )
+            })?;
+            let bundle_hex = sha256_file_hex(&bundle_path)?;
+            expected.insert(
+                release_layout::RELEASE_SHA256SUMS_BUNDLE_FILE.to_owned(),
+                bundle_hex,
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("Failed to inspect {}: {err}", bundle_path.display()).into());
+        }
+    }
     Ok(expected)
 }
 
