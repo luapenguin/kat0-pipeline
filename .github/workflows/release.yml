@@ -1,3 +1,5 @@
+# Stage 3 dogfooding workflow orchestrating workflows/release-*.toml via kat0-pipeline exec.
+# In Stage 4 this file will be generated and drift-checked by `kat0-pipeline export-release --github --check`.
 name: Release
 
 on:
@@ -6,8 +8,7 @@ on:
       - "v*.*.*"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -18,144 +19,67 @@ env:
 
 jobs:
   verify:
-    name: Verify core CLI and crates before release
+    name: Verify workspace, audit, notes, and crates dry-run
     runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
-      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Validate release version
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          crate_version="$(python3 -c '
-          import tomllib
-          with open("Cargo.toml", "rb") as f:
-              print(tomllib.load(f)["workspace"]["package"]["version"])
-          ')"
-          expected_tag="v${crate_version}"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            if [[ "${GITHUB_REF_NAME}" != "${expected_tag}" ]]; then
-              echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version ${crate_version} (expected ${expected_tag})." >&2
-              exit 1
-            fi
-            tag="${GITHUB_REF_NAME}"
-          else
-            tag="${expected_tag}"
-          fi
-          is_prerelease="false"
-          if [[ "${tag}" == *-* ]]; then
-            is_prerelease="true"
-          fi
-          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
-          echo "is_prerelease=${is_prerelease}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved release tag: ${tag} (prerelease=${is_prerelease})"
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy (publishable host crates and xtask)
-        env:
-          PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD: "1"
-        run: >
-          cargo clippy --locked
-          -p kat0-pipeline-protocol
-          -p kat0-pipeline-engine
-          -p kat0-pipeline-reporter
-          -p kat0-pipeline-store
-          -p kat0-pipeline-playwright
-          -p kat0-pipeline
-          -p xtask
-          --all-targets -- -D warnings
-
-      - name: Clippy (WASM client)
-        run: >
-          cargo clippy --locked
-          -p kat0-pipeline-client
-          --lib --target wasm32-unknown-unknown -- -D warnings
-
-      - name: Rustdoc (all library crates)
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-          PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD: "1"
-        run: >
-          cargo doc --locked
-          -p kat0-pipeline-protocol
-          -p kat0-pipeline-engine
-          -p kat0-pipeline-reporter
-          -p kat0-pipeline-store
-          -p kat0-pipeline-playwright
-          --no-deps
-
-      - name: Unit and doc tests (all publishable crates and xtask)
-        env:
-          PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD: "1"
-        run: >
-          cargo test --locked
-          -p kat0-pipeline-protocol
-          -p kat0-pipeline-engine
-          -p kat0-pipeline-reporter
-          -p kat0-pipeline-store
-          -p kat0-pipeline-playwright
-          -p kat0-pipeline
-          -p xtask
-
-      - name: Verify shared fixtures parity
-        run: cmp -s protocol/fixtures/web_regression_v3.ndjson server/fixtures/web_regression_v3.ndjson
-
-      - name: Verify workspace policy (SPDX headers & crate layer boundaries)
-        run: cargo run --locked -p xtask -- check-policy
-
-      - name: Verify embedded panel manifest
-        run: cargo run --locked -p xtask -- verify-panel --manifest-only
-
-      - name: Supply-chain and license audit (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
-          command: check
-          arguments: --locked
+          tool: cargo-deny
 
-      - name: Verify all 6 publishable crates (LICENSE, README, < 10 MiB)
+      - name: Build kat0-pipeline orchestrator and record SHA-256 (source dogfooding)
         shell: bash
         run: |
           set -euo pipefail
-          max_bytes=$((10 * 1024 * 1024))
-          for pkg in kat0-pipeline-protocol kat0-pipeline-engine kat0-pipeline-reporter kat0-pipeline-store kat0-pipeline-playwright kat0-pipeline; do
-            files="$(cargo package --list --locked -p "${pkg}")"
-            grep -qx 'LICENSE' <<< "${files}" || { echo "${pkg} is missing LICENSE"; exit 1; }
-            grep -qx 'README.md' <<< "${files}" || { echo "${pkg} is missing README.md"; exit 1; }
-          done
-          cargo package --locked -p kat0-pipeline-protocol
-          cargo package --locked --no-verify \
-            -p kat0-pipeline-protocol \
-            -p kat0-pipeline-engine \
-            -p kat0-pipeline-reporter \
-            -p kat0-pipeline-store \
-            -p kat0-pipeline-playwright \
-            -p kat0-pipeline
-          for crate in target/package/*.crate; do
-            size="$(stat -c%s "${crate}")"
-            echo "${crate}: ${size} bytes"
-            if (( size >= max_bytes )); then
-              echo "${crate} exceeds crates.io 10 MiB limit" >&2
-              exit 1
-            fi
-          done
+          cargo build --locked -p kat0-pipeline --bin kat0-pipeline
+          mkdir -p target/kat0-release/bin
+          cp target/debug/kat0-pipeline target/kat0-release/bin/kat0-pipeline
+          (cd target/kat0-release/bin && sha256sum kat0-pipeline > kat0-pipeline.sha256)
+          cat target/kat0-release/bin/kat0-pipeline.sha256
+
+      - name: Run workflows/release-verify.toml
+        shell: bash
+        run: >
+          ./target/kat0-release/bin/kat0-pipeline exec
+          --workspace-root .
+          --ui terminal
+          --output-dir target/kat0-release/reports/verify
+          workflows/release-verify.toml
+
+      - name: Upload kat0-pipeline Linux orchestrator binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kat0-pipeline-linux-bin
+          path: |
+            target/kat0-release/bin/kat0-pipeline
+            target/kat0-release/bin/kat0-pipeline.sha256
+          if-no-files-found: error
+
+      - name: Upload verify notes and report artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-verify-outputs
+          path: |
+            target/kat0-release/release-notes.md
+            target/kat0-release/reports/tool-versions.json
+            target/kat0-release/reports/verify/
+          if-no-files-found: error
 
   build:
     name: Build (${{ matrix.target }})
-    needs: verify
+    needs: [verify]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -163,152 +87,323 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-            native_smoke: true
+            native_smoke: "true"
             cross_aarch64_linux: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-            native_smoke: false
+            native_smoke: "false"
             cross_aarch64_linux: true
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
-            native_smoke: true
+            native_smoke: "true"
             cross_aarch64_linux: false
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
-            native_smoke: false
+            native_smoke: "false"
             cross_aarch64_linux: false
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
-            native_smoke: true
+            native_smoke: "true"
             cross_aarch64_linux: false
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-
       - name: Install Linux aarch64 cross-linker
         if: matrix.cross_aarch64_linux
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
-      - name: Build kat0-pipeline release binary
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-        run: >
-          cargo build --release --locked
-          -p kat0-pipeline
-          --target ${{ matrix.target }}
-
-      - name: Smoke test binary (Unix)
-        if: matrix.native_smoke && runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          "target/${{ matrix.target }}/release/kat0-pipeline" --version
-          out_dir="$(mktemp -d)"
-          PIPELINE_REPORT_ROOT="${out_dir}" PIPELINE_NO_OPEN=1 \
-            "target/${{ matrix.target }}/release/kat0-pipeline" sample
-          find "${out_dir}" -name 'index.html' | grep -q 'index.html'
-
-      - name: Smoke test binary (Windows)
-        if: matrix.native_smoke && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          & "target\${{ matrix.target }}\release\kat0-pipeline.exe" --version
-          $outDir = Join-Path $env:RUNNER_TEMP "kat0-smoke"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $env:PIPELINE_REPORT_ROOT = $outDir
-          $env:PIPELINE_NO_OPEN = "1"
-          & "target\${{ matrix.target }}\release\kat0-pipeline.exe" sample
-          $html = Get-ChildItem -Path $outDir -Recurse -Filter "index.html"
-          if (-not $html) { throw "sample did not produce index.html" }
-
-      - name: Package release archive (Unix)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
-        env:
-          TAG: ${{ needs.verify.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          mkdir -p out
-          stage="dist/kat0-pipeline"
-          rm -rf "${stage}"
-          mkdir -p "${stage}"
-          cp "target/${TARGET}/release/kat0-pipeline" "${stage}/kat0-pipeline"
-          cp LICENSE README.md "${stage}/"
-          tar -C "${stage}" -czf "out/kat0-pipeline-${TAG}-${TARGET}.tar.gz" kat0-pipeline LICENSE README.md
-
-      - name: Package release archive (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        env:
-          TAG: ${{ needs.verify.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path out | Out-Null
-          $stage = "dist\kat0-pipeline"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target\${env:TARGET}\release\kat0-pipeline.exe" "${stage}\kat0-pipeline.exe"
-          Copy-Item LICENSE, README.md "${stage}\"
-          Compress-Archive -Force -Path "${stage}\kat0-pipeline.exe", "${stage}\LICENSE", "${stage}\README.md" -DestinationPath "out\kat0-pipeline-${env:TAG}-${env:TARGET}.zip"
-
-      - uses: actions/upload-artifact@v4
+      - name: Download kat0-pipeline Linux orchestrator binary
+        if: runner.os == 'Linux'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-${{ matrix.target }}
-          path: out/
+          name: kat0-pipeline-linux-bin
+          path: target/kat0-release/bin
+
+      - name: Verify kat0-pipeline Linux orchestrator SHA-256
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x target/kat0-release/bin/kat0-pipeline
+          (cd target/kat0-release/bin && sha256sum -c kat0-pipeline.sha256)
+
+      - name: Build host kat0-pipeline orchestrator (macOS/Windows)
+        if: runner.os != 'Linux'
+        run: cargo build --locked -p kat0-pipeline --bin kat0-pipeline
+
+      - name: Run workflows/release-build.toml (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          KAT0_RELEASE_TARGET: ${{ matrix.target }}
+          KAT0_RELEASE_ARCHIVE: ${{ matrix.archive }}
+          KAT0_RELEASE_NATIVE_SMOKE: ${{ matrix.native_smoke }}
+        run: >
+          ./target/kat0-release/bin/kat0-pipeline exec
+          --workspace-root .
+          --ui terminal
+          --output-dir "target/kat0-release/reports/build-${{ matrix.target }}"
+          workflows/release-build.toml
+
+      - name: Run workflows/release-build.toml (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          KAT0_RELEASE_TARGET: ${{ matrix.target }}
+          KAT0_RELEASE_ARCHIVE: ${{ matrix.archive }}
+          KAT0_RELEASE_NATIVE_SMOKE: ${{ matrix.native_smoke }}
+        run: >
+          ./target/debug/kat0-pipeline exec
+          --workspace-root .
+          --ui terminal
+          --output-dir "target/kat0-release/reports/build-${{ matrix.target }}"
+          workflows/release-build.toml
+
+      - name: Run workflows/release-build.toml (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          KAT0_RELEASE_TARGET: ${{ matrix.target }}
+          KAT0_RELEASE_ARCHIVE: ${{ matrix.archive }}
+          KAT0_RELEASE_NATIVE_SMOKE: ${{ matrix.native_smoke }}
+        run: >
+          target\debug\kat0-pipeline.exe exec
+          --workspace-root .
+          --ui terminal
+          --output-dir target/kat0-release/reports/build-${{ matrix.target }}
+          workflows/release-build.toml
+
+      - name: Upload packaged archive, sidecar digest, and build report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-build-${{ matrix.target }}
+          path: |
+            target/kat0-release/dist/
+            target/kat0-release/reports/build-${{ matrix.target }}/
           if-no-files-found: error
 
-  publish-release:
-    name: Publish GitHub Release
+  gate:
+    name: Verify archive digests, write SHA256SUMS.txt, and merge reports
     needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Download kat0-pipeline Linux orchestrator binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: kat0-pipeline-linux-bin
+          path: target/kat0-release/bin
+
+      - name: Verify kat0-pipeline Linux orchestrator SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x target/kat0-release/bin/kat0-pipeline
+          (cd target/kat0-release/bin && sha256sum -c kat0-pipeline.sha256)
+
+      - name: Download verify outputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-verify-outputs
+          path: target/kat0-release
+
+      - name: Download all target build archives and reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-build-*
+          merge-multiple: true
+          path: target/kat0-release
+
+      - name: Run workflows/release-gate.toml
+        shell: bash
+        run: >
+          ./target/kat0-release/bin/kat0-pipeline exec
+          --workspace-root .
+          --ui terminal
+          --output-dir target/kat0-release/reports/gate-exec
+          workflows/release-gate.toml
+
+      - name: Merge 5-target build snapshots into unified offline report and JUnit XML
+        shell: bash
+        run: >
+          ./target/kat0-release/bin/kat0-pipeline merge
+          --output-dir target/kat0-release/reports/merged
+          --junit target/kat0-release/reports/merged/junit.xml
+          target/kat0-release/reports/build-*/snapshot.json
+
+      - name: Upload verified release bundle (dist + SHA256SUMS.txt + release-notes.md)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-bundle
+          path: |
+            target/kat0-release/dist/
+            target/kat0-release/release-notes.md
+          if-no-files-found: error
+
+      - name: Upload consolidated kat0-pipeline release reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kat0-report
+          path: target/kat0-release/reports/
+          if-no-files-found: warn
+
+  publish-draft:
+    name: Stage verified draft GitHub Release
+    needs: [verify, build, gate]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Download kat0-pipeline Linux orchestrator binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: release-*
-          merge-multiple: true
-          path: release-assets
+          name: kat0-pipeline-linux-bin
+          path: target/kat0-release/bin
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
+      - name: Verify kat0-pipeline Linux orchestrator SHA-256
+        shell: bash
         run: |
           set -euo pipefail
-          LC_ALL=C ls -1 kat0-pipeline-* | xargs sha256sum > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          chmod +x target/kat0-release/bin/kat0-pipeline
+          (cd target/kat0-release/bin && sha256sum -c kat0-pipeline.sha256)
 
-      - name: Create GitHub Release
+      - name: Download verified release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
+          path: target/kat0-release
+
+      - name: Precompile xtask without tokens
+        shell: bash
+        run: cargo build --locked -p xtask
+
+      - name: Run workflows/release-publish-draft.toml
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.verify.outputs.tag }}
-          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: >
+          ./target/kat0-release/bin/kat0-pipeline exec
+          --workspace-root .
+          --ui terminal
+          --shutdown-grace-ms 60000
+          --output-dir target/kat0-release/reports/publish-draft
+          workflows/release-publish-draft.toml
+
+  publish-crates:
+    name: Publish 6 workspace crates to crates.io (OIDC)
+    needs: [publish-draft]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Download kat0-pipeline Linux orchestrator binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: kat0-pipeline-linux-bin
+          path: target/kat0-release/bin
+
+      - name: Verify kat0-pipeline Linux orchestrator SHA-256
+        shell: bash
         run: |
           set -euo pipefail
-          prerelease_flag=()
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            prerelease_flag=(--prerelease)
-          fi
-          gh release create "${TAG}" release-assets/* \
-            --title "kat0-pipeline ${TAG}" \
-            --generate-notes \
-            "${prerelease_flag[@]}" \
-            --notes "Licensed under \`AGPL-3.0-only\`. Each archive includes the \`LICENSE\` file and corresponds to git tag \`${TAG}\`. Verify downloads with \`sha256sum -c SHA256SUMS.txt\`."
+          chmod +x target/kat0-release/bin/kat0-pipeline
+          (cd target/kat0-release/bin && sha256sum -c kat0-pipeline.sha256)
+
+      - name: Precompile xtask without tokens
+        shell: bash
+        run: cargo build --locked -p xtask
+
+      - name: Authenticate with crates.io (OIDC Trusted Publishing)
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Run workflows/release-publish-crates.toml
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: >
+          ./target/kat0-release/bin/kat0-pipeline exec
+          --workspace-root .
+          --ui terminal
+          --shutdown-grace-ms 60000
+          --output-dir target/kat0-release/reports/publish-crates
+          workflows/release-publish-crates.toml
+
+  promote:
+    name: Promote verified draft GitHub Release to public
+    needs: [publish-draft, publish-crates]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Download kat0-pipeline Linux orchestrator binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: kat0-pipeline-linux-bin
+          path: target/kat0-release/bin
+
+      - name: Verify kat0-pipeline Linux orchestrator SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x target/kat0-release/bin/kat0-pipeline
+          (cd target/kat0-release/bin && sha256sum -c kat0-pipeline.sha256)
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
+          path: target/kat0-release
+
+      - name: Precompile xtask without tokens
+        shell: bash
+        run: cargo build --locked -p xtask
+
+      - name: Run workflows/release-promote.toml
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          ./target/kat0-release/bin/kat0-pipeline exec
+          --workspace-root .
+          --ui terminal
+          --shutdown-grace-ms 60000
+          --output-dir target/kat0-release/reports/promote
+          workflows/release-promote.toml
