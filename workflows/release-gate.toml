@@ -4,10 +4,11 @@ workers = 1
 fail_fast = true
 
 [jobs.checksums]
-title = "Verify per-archive .sha256 digests and generate SHA256SUMS.txt"
+title = "Generate deterministic CycloneDX SBOM, verify .sha256 digests, and write SHA256SUMS.txt"
 stage = "Gate"
 is_test = false
 timeout_ms = 300000
 steps = [
+  { id = "sbom", title = "Generate deterministic CycloneDX 1.5 SBOM (dist/sbom.cdx.json)", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "release", "sbom"] },
   { id = "checksums", title = "Verify dist/*.sha256 and write deterministic SHA256SUMS.txt", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "release", "checksums"] },
 ]

@@ -268,9 +268,58 @@ jobs:
           path: target/kat0-release/reports/
           if-no-files-found: warn
 
+  attest:
+    name: Attest build provenance and sign release manifest
+    needs: [verify, build, gate]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: "release"
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
+          path: target/kat0-release
+
+      - name: Verify SHA256SUMS.txt before attestation or signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd target/kat0-release/dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: |
+            target/kat0-release/dist/*.tar.gz
+            target/kat0-release/dist/*.zip
+            target/kat0-release/dist/SHA256SUMS.txt
+            target/kat0-release/dist/sbom.cdx.json
+
+      - name: Install Cosign (Sigstore)
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign SHA256SUMS.txt with keyless Cosign (Sigstore)
+        shell: bash
+        run: >
+          cosign sign-blob --yes
+          --bundle target/kat0-release/dist/SHA256SUMS.txt.sigstore.json
+          target/kat0-release/dist/SHA256SUMS.txt
+
+      - name: Upload Cosign Sigstore signature bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-signatures
+          path: target/kat0-release/dist/SHA256SUMS.txt.sigstore.json
+          if-no-files-found: error
+
   publish-draft:
     name: Stage verified draft GitHub Release
-    needs: [verify, build, gate]
+    needs: [verify, build, gate, attest]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: "release"
@@ -299,6 +348,12 @@ jobs:
         with:
           name: release-bundle
           path: target/kat0-release
+
+      - name: Download Cosign Sigstore signature bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-signatures
+          path: target/kat0-release/dist
 
       - name: Precompile xtask without tokens
         shell: bash
@@ -347,6 +402,12 @@ jobs:
         with:
           name: release-bundle
           path: target/kat0-release
+
+      - name: Download Cosign Sigstore signature bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-signatures
+          path: target/kat0-release/dist
 
       - name: Precompile xtask without tokens
         shell: bash

@@ -11,8 +11,8 @@ use crate::WorkflowDoc;
 
 use crate::ci_export::{
     CiProvider, CiTargetOs, GENERATED_RELEASE_CI_HEADER, ReleaseCiConfig, ReleaseExportOptions,
-    ReleaseKat0Source, release_layout, sanitize_comment, verify_release_sync_hint,
-    yaml_double_quoted,
+    ReleaseKat0Source, ReleaseKat0Verify, release_layout, sanitize_comment,
+    verify_release_sync_hint, yaml_double_quoted,
 };
 
 pub(crate) fn render_gitlab_release(
@@ -42,6 +42,9 @@ pub(crate) fn render_gitlab_release(
     );
 
     yaml.push_str("\nstages:\n  - verify\n  - build\n  - gate\n");
+    if release.supply_chain.cosign {
+        yaml.push_str("  - attest\n");
+    }
     if release.publish_gitlab || release.publish_crates {
         yaml.push_str("  - publish\n");
     }
@@ -57,9 +60,24 @@ pub(crate) fn render_gitlab_release(
         ReleaseKat0Source::Source => format!(
             "    - cargo build --locked -p kat0-pipeline --bin kat0-pipeline\n    - mkdir -p {root_dir}/bin\n    - cp target/debug/kat0-pipeline {root_dir}/bin/kat0-pipeline\n    - (cd {root_dir}/bin && sha256sum kat0-pipeline > kat0-pipeline.sha256)\n"
         ),
-        ReleaseKat0Source::Release => format!(
-            "    - archive=\"kat0-pipeline-v${{KAT0_VERSION}}-x86_64-unknown-linux-gnu.tar.gz\"\n    - base_url=\"https://github.com/${{KAT0_REPO}}/releases/download/v${{KAT0_VERSION}}\"\n    - curl -fsSL \"${{base_url}}/${{archive}}\" -o \"/tmp/${{archive}}\"\n    - curl -fsSL \"${{base_url}}/SHA256SUMS.txt\" -o /tmp/SHA256SUMS.txt\n    - (cd /tmp && grep \" ${{archive}}$\" SHA256SUMS.txt | sha256sum -c -)\n    - mkdir -p {root_dir}/bin\n    - tar -xzf \"/tmp/${{archive}}\" -C {root_dir}/bin kat0-pipeline\n    - (cd {root_dir}/bin && sha256sum kat0-pipeline > kat0-pipeline.sha256)\n"
-        ),
+        ReleaseKat0Source::Release => {
+            let sha_lines = match release.kat0_digests.get("x86_64-unknown-linux-gnu") {
+                Some(digest) => format!(
+                    "    - printf '%s  %s\\n' \"{digest}\" \"/tmp/${{archive}}\" | sha256sum -c -\n"
+                ),
+                None => "    - curl -fsSL \"${base_url}/SHA256SUMS.txt\" -o /tmp/SHA256SUMS.txt\n    - (cd /tmp && grep \" ${archive}$\" SHA256SUMS.txt | sha256sum -c -)\n".to_owned(),
+            };
+            let attest_line =
+                "    - gh attestation verify \"/tmp/${archive}\" --repo \"${KAT0_REPO}\"\n";
+            let verify_lines = match release.kat0_verify {
+                ReleaseKat0Verify::Sha256 => sha_lines,
+                ReleaseKat0Verify::Attestation => attest_line.to_owned(),
+                ReleaseKat0Verify::Both => format!("{sha_lines}{attest_line}"),
+            };
+            format!(
+                "    - archive=\"kat0-pipeline-v${{KAT0_VERSION}}-x86_64-unknown-linux-gnu.tar.gz\"\n    - base_url=\"https://github.com/${{KAT0_REPO}}/releases/download/v${{KAT0_VERSION}}\"\n    - curl -fsSL \"${{base_url}}/${{archive}}\" -o \"/tmp/${{archive}}\"\n{verify_lines}    - mkdir -p {root_dir}/bin\n    - tar -xzf \"/tmp/${{archive}}\" -C {root_dir}/bin kat0-pipeline\n    - (cd {root_dir}/bin && sha256sum kat0-pipeline > kat0-pipeline.sha256)\n"
+            )
+        }
     };
 
     let _ = write!(
@@ -119,6 +137,17 @@ pub(crate) fn render_gitlab_release(
         "\nrelease_gate:\n  stage: gate\n  needs:\n{gate_needs}  script:\n    - chmod +x {root_dir}/bin/kat0-pipeline\n    - (cd {root_dir}/bin && sha256sum -c kat0-pipeline.sha256)\n    - ./{root_dir}/bin/kat0-pipeline exec --workspace-root . --ui terminal --output-dir {gate_report_dir} {gate_wf}\n    - ./{root_dir}/bin/kat0-pipeline merge --output-dir {merged_report_dir} --junit {merged_report_dir}/junit.xml {reports_dir}/build-*/snapshot.json\n  artifacts:\n    when: always\n    paths:\n      - {dist_dir}/\n      - {notes_path}\n      - {reports_dir}/\n    reports:\n      junit: {merged_report_dir}/junit.xml\n"
     );
 
+    if release.supply_chain.cosign {
+        let bundle_path = release_layout::RELEASE_SHA256SUMS_BUNDLE_PATH;
+        let sums_path = release_layout::RELEASE_SHA256SUMS_PATH;
+        let _ = write!(
+            yaml,
+            "\nrelease_sign_cosign:\n  stage: attest\n  environment:\n    name: {}\n  id_tokens:\n    SIGSTORE_ID_TOKEN:\n      aud: sigstore\n  rules:\n    - if: '$CI_COMMIT_TAG =~ /^{tag_regex}/'\n  needs:\n    - job: release_gate\n      artifacts: true\n  script:\n    - (cd {dist_dir} && sha256sum -c {})\n    - cosign sign-blob --yes --identity-token \"$SIGSTORE_ID_TOKEN\" --bundle {bundle_path} {sums_path}\n  artifacts:\n    paths:\n      - {bundle_path}\n",
+            yaml_double_quoted(&release.provider_environment),
+            release_layout::RELEASE_SHA256SUMS_FILE,
+        );
+    }
+
     if release.publish_crates
         && let Some(publish_crates_wf) = release.workflows.publish_crates.as_deref()
     {
@@ -132,11 +161,15 @@ pub(crate) fn render_gitlab_release(
     if release.publish_gitlab
         && let Some(publish_gitlab_wf) = release.workflows.publish_gitlab.as_deref()
     {
-        let publish_needs = if release.publish_crates {
-            "    - job: release_verify\n      artifacts: true\n    - job: release_gate\n      artifacts: true\n    - job: release_publish_crates\n      artifacts: false\n"
-        } else {
-            "    - job: release_verify\n      artifacts: true\n    - job: release_gate\n      artifacts: true\n"
-        };
+        let mut publish_needs = String::from(
+            "    - job: release_verify\n      artifacts: true\n    - job: release_gate\n      artifacts: true\n",
+        );
+        if release.supply_chain.cosign {
+            publish_needs.push_str("    - job: release_sign_cosign\n      artifacts: true\n");
+        }
+        if release.publish_crates {
+            publish_needs.push_str("    - job: release_publish_crates\n      artifacts: false\n");
+        }
         let _ = write!(
             yaml,
             "\nrelease_publish_gitlab:\n  stage: publish\n  environment:\n    name: {}\n  rules:\n    - if: '$CI_COMMIT_TAG =~ /^{tag_regex}/'\n  needs:\n{publish_needs}  script:\n    - chmod +x {root_dir}/bin/kat0-pipeline\n    - (cd {root_dir}/bin && sha256sum -c kat0-pipeline.sha256)\n    - cargo build --locked -p xtask\n    - ./{root_dir}/bin/kat0-pipeline exec --workspace-root . --ui terminal --shutdown-grace-ms 60000 --output-dir {reports_dir}/publish-gitlab {publish_gitlab_wf}\n",

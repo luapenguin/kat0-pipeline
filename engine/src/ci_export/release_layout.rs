@@ -17,6 +17,19 @@ pub const RELEASE_SHA256SUMS_FILE: &str = "SHA256SUMS.txt";
 /// Repository-relative POSIX path to the consolidated checksum manifest.
 pub const RELEASE_SHA256SUMS_PATH: &str = "target/kat0-release/dist/SHA256SUMS.txt";
 
+/// Basename of the deterministic CycloneDX 1.5 JSON SBOM generated in the release gate.
+pub const RELEASE_SBOM_FILE: &str = "sbom.cdx.json";
+
+/// Repository-relative POSIX path to the deterministic CycloneDX 1.5 JSON SBOM.
+pub const RELEASE_SBOM_PATH: &str = "target/kat0-release/dist/sbom.cdx.json";
+
+/// Basename of the keyless Cosign/Sigstore bundle signing `SHA256SUMS.txt`.
+pub const RELEASE_SHA256SUMS_BUNDLE_FILE: &str = "SHA256SUMS.txt.sigstore.json";
+
+/// Repository-relative POSIX path to the keyless Cosign/Sigstore bundle signing `SHA256SUMS.txt`.
+pub const RELEASE_SHA256SUMS_BUNDLE_PATH: &str =
+    "target/kat0-release/dist/SHA256SUMS.txt.sigstore.json";
+
 /// Repository-relative POSIX path to the extracted release notes markdown file.
 pub const RELEASE_NOTES_PATH: &str = "target/kat0-release/release-notes.md";
 

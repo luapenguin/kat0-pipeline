@@ -603,6 +603,74 @@ impl ReleaseKat0Source {
     }
 }
 
+/// Verification strategy when downloading `kat0-pipeline` from GitHub Releases
+/// (`kat0_from = "release"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseKat0Verify {
+    /// Verify downloaded archives against `[ci.release.kat0_digests]` (or `SHA256SUMS.txt`).
+    #[default]
+    Sha256,
+    /// Verify downloaded archives cryptographically via `gh attestation verify --repo <KAT0_REPO>`.
+    Attestation,
+    /// Verify both SHA-256 (`kat0_digests`/`SHA256SUMS.txt`) and `gh attestation verify`
+    /// (defense-in-depth).
+    Both,
+}
+
+impl ReleaseKat0Verify {
+    /// Canonical lowercase identifier (`sha256`, `attestation`, or `both`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Attestation => "attestation",
+            Self::Both => "both",
+        }
+    }
+
+    /// Parses a canonical `kat0_verify` strategy string (`sha256`, `attestation`, or `both`).
+    pub fn parse(raw: &str) -> Result<Self, EngineError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sha256" => Ok(Self::Sha256),
+            "attestation" => Ok(Self::Attestation),
+            "both" => Ok(Self::Both),
+            other => Err(EngineError::new(format!(
+                "Unknown kat0_verify strategy {other:?}. Valid values: sha256, attestation, both"
+            ))),
+        }
+    }
+}
+
+/// Optional supply-chain traceability settings declared under `[ci.release.supply_chain]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseSupplyChainConfig {
+    /// Generate a deterministic CycloneDX 1.5 JSON SBOM (`dist/sbom.cdx.json`) in `gate`
+    /// (default: `false`).
+    #[serde(default)]
+    pub sbom: bool,
+    /// Emit GitHub SLSA build provenance attestations (`actions/attest-build-provenance`) in a
+    /// dedicated token-isolated `attest` job on release tags (default: `false`).
+    #[serde(default)]
+    pub attest_provenance: bool,
+    /// Sign `dist/SHA256SUMS.txt` with keyless Cosign/Sigstore producing
+    /// `dist/SHA256SUMS.txt.sigstore.json` on release tags (default: `false`).
+    #[serde(default)]
+    pub cosign: bool,
+}
+
+impl ReleaseSupplyChainConfig {
+    /// Returns `true` when all optional supply-chain features are disabled.
+    pub fn is_empty(&self) -> bool {
+        !self.sbom && !self.attest_provenance && !self.cosign
+    }
+
+    /// Returns `true` when GitHub Actions export should emit the dedicated `attest` job.
+    pub fn needs_github_attest_job(&self) -> bool {
+        self.attest_provenance || self.cosign
+    }
+}
+
 /// Authentication mode for publishing workspace crates to crates.io.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -826,6 +894,13 @@ pub struct ReleaseCiConfig {
     /// Strategy for obtaining the `kat0-pipeline` binary inside CI (`release` or `source`).
     #[serde(default)]
     pub kat0_from: ReleaseKat0Source,
+    /// Verification strategy when downloading `kat0-pipeline` in `kat0_from = "release"` mode
+    /// (`sha256`, `attestation`, or `both`; default: `sha256`).
+    #[serde(default)]
+    pub kat0_verify: ReleaseKat0Verify,
+    /// Optional supply-chain traceability controls (`sbom`, `attest_provenance`, `cosign`).
+    #[serde(default, skip_serializing_if = "ReleaseSupplyChainConfig::is_empty")]
+    pub supply_chain: ReleaseSupplyChainConfig,
     /// Whether to emit GitHub release staging and promotion jobs (`publish-draft` + `promote`;
     /// default: `true`).
     #[serde(default = "default_true")]

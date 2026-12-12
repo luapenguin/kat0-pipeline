@@ -16,6 +16,7 @@ mod lock;
 mod model;
 mod notes;
 mod package;
+mod sbom;
 mod version;
 
 use model::{ReleasePaths, ReleaseResult};
@@ -28,6 +29,7 @@ Usage:
     cargo run --locked -p xtask -- release notes
     cargo run --locked -p xtask -- release build
     cargo run --locked -p xtask -- release package
+    cargo run --locked -p xtask -- release sbom
     cargo run --locked -p xtask -- release checksums
     cargo run --locked -p xtask -- release lock [--check]
     cargo run --locked -p xtask -- release publish-draft
@@ -45,6 +47,7 @@ pub enum ReleaseAction {
     Notes,
     Build,
     Package,
+    Sbom,
     Checksums,
     Lock { check: bool },
     PublishDraft,
@@ -66,6 +69,7 @@ pub fn parse_args(args: &[&str]) -> ReleaseResult<ReleaseAction> {
         ["notes"] => Ok(ReleaseAction::Notes),
         ["build"] => Ok(ReleaseAction::Build),
         ["package"] => Ok(ReleaseAction::Package),
+        ["sbom"] => Ok(ReleaseAction::Sbom),
         ["checksums"] => Ok(ReleaseAction::Checksums),
         ["lock"] => Ok(ReleaseAction::Lock { check: false }),
         ["lock", "--check"] => Ok(ReleaseAction::Lock { check: true }),
@@ -88,6 +92,7 @@ pub fn execute(action: ReleaseAction) -> ReleaseResult {
         ReleaseAction::Notes => notes::run(&paths),
         ReleaseAction::Build => build::run(&paths),
         ReleaseAction::Package => package::run(&paths),
+        ReleaseAction::Sbom => sbom::run(&paths),
         ReleaseAction::Checksums => checksums::run(&paths),
         ReleaseAction::Lock { check } => lock::run(&paths, check),
         ReleaseAction::PublishDraft => github::run_publish_draft(&paths),
@@ -129,6 +134,7 @@ mod tests {
         assert_eq!(parse_args(&["notes"]).unwrap(), ReleaseAction::Notes);
         assert_eq!(parse_args(&["build"]).unwrap(), ReleaseAction::Build);
         assert_eq!(parse_args(&["package"]).unwrap(), ReleaseAction::Package);
+        assert_eq!(parse_args(&["sbom"]).unwrap(), ReleaseAction::Sbom);
         assert_eq!(
             parse_args(&["checksums"]).unwrap(),
             ReleaseAction::Checksums
@@ -271,5 +277,42 @@ mod tests {
             .unwrap();
         fs::write(dist.join(archive_a), b"tampered").unwrap();
         assert!(checksums::verify_and_write_sums(&paths, "v0.18.0").is_err());
+    }
+
+    #[test]
+    fn load_verified_expected_assets_includes_valid_cosign_bundle_and_rejects_malformed_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ReleasePaths::new(dir.path().to_path_buf());
+        let dist = paths.dist_dir();
+        fs::create_dir_all(&dist).unwrap();
+
+        let archive = "kat0-pipeline-v0.21.0-x86_64-unknown-linux-gnu.tar.gz";
+        let archive_bytes = b"verified-release-archive";
+        let archive_hex = sha256::hex_prefix(archive_bytes, 32);
+        fs::write(dist.join(archive), archive_bytes).unwrap();
+        fs::write(
+            paths.sha256sums_path(),
+            release_layout::format_checksum_line(&archive_hex, archive),
+        )
+        .unwrap();
+
+        // Without Cosign bundle: only archive + SHA256SUMS.txt.
+        let base_assets = model::load_verified_expected_assets(&paths).unwrap();
+        assert_eq!(base_assets.len(), 2);
+        assert!(!base_assets.contains_key(release_layout::RELEASE_SHA256SUMS_BUNDLE_FILE));
+
+        // With valid Cosign Sigstore bundle JSON: included with exact SHA-256.
+        let bundle_bytes = br#"{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}"#;
+        fs::write(paths.sha256sums_bundle_path(), bundle_bytes).unwrap();
+        let with_bundle = model::load_verified_expected_assets(&paths).unwrap();
+        assert_eq!(with_bundle.len(), 3);
+        assert_eq!(
+            with_bundle.get(release_layout::RELEASE_SHA256SUMS_BUNDLE_FILE),
+            Some(&sha256::hex_prefix(bundle_bytes, 32))
+        );
+
+        // Corrupted JSON bundle is rejected fail-closed.
+        fs::write(paths.sha256sums_bundle_path(), b"{not-valid-json").unwrap();
+        assert!(model::load_verified_expected_assets(&paths).is_err());
     }
 }

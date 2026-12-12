@@ -47,6 +47,20 @@ pub const ACTION_CRATES_IO_AUTH_SHA: &str = "3268eb413133e2960fa4ae0e963ca76380c
 /// Human-readable version tag comment for `ACTION_CRATES_IO_AUTH_SHA`.
 pub const ACTION_CRATES_IO_AUTH_VERSION: &str = "v1.0.6";
 
+/// Action repository slug for GitHub SLSA build provenance attestations.
+pub const ACTION_ATTEST_BUILD_PROVENANCE: &str = "actions/attest-build-provenance";
+/// Default full commit SHA-1 for `actions/attest-build-provenance` (`v3.2.0`).
+pub const ACTION_ATTEST_BUILD_PROVENANCE_SHA: &str = "96278af6caaf10aea03fd8d33a09a777ca52d62f";
+/// Human-readable version tag comment for `ACTION_ATTEST_BUILD_PROVENANCE_SHA`.
+pub const ACTION_ATTEST_BUILD_PROVENANCE_VERSION: &str = "v3.2.0";
+
+/// Action repository slug for installing Cosign (Sigstore keyless blob signing).
+pub const ACTION_COSIGN_INSTALLER: &str = "sigstore/cosign-installer";
+/// Default full commit SHA-1 for `sigstore/cosign-installer` (`v4.1.4`).
+pub const ACTION_COSIGN_INSTALLER_SHA: &str = "881c63bd87e38389154debd8331404ce7ca8a3ab";
+/// Human-readable version tag comment for `ACTION_COSIGN_INSTALLER_SHA`.
+pub const ACTION_COSIGN_INSTALLER_VERSION: &str = "v4.1.4";
+
 /// Resolves a GitHub Actions `uses:` reference pinned to a 40-hex commit SHA-1, applying any
 /// validated override from `[ci.github.action_pins]`.
 pub fn resolve_action_uses(

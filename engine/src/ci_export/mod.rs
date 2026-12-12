@@ -19,8 +19,9 @@ pub mod release_layout;
 pub use config::{
     DEFAULT_GITHUB_CONCURRENCY_GROUP, GITHUB_PULL_REQUEST_ACTIVITY_TYPES, GithubCiConfig,
     GithubConcurrencyConfig, GithubPullRequestTrigger, GithubPushTrigger, GithubTriggersConfig,
-    ReleaseArchiveFormat, ReleaseCiConfig, ReleaseCratesAuth, ReleaseKat0Source, ReleaseTargetSpec,
-    ReleaseWorkflowsConfig, WorkflowCiConfig, validate_debian_package_name, validate_target_triple,
+    ReleaseArchiveFormat, ReleaseCiConfig, ReleaseCratesAuth, ReleaseKat0Source, ReleaseKat0Verify,
+    ReleaseSupplyChainConfig, ReleaseTargetSpec, ReleaseWorkflowsConfig, WorkflowCiConfig,
+    validate_debian_package_name, validate_target_triple,
 };
 pub use github::actions_pins;
 

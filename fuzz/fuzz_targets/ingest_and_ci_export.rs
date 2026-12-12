@@ -4,8 +4,8 @@
 
 use kat0_pipeline_engine::{
     CiExportOptions, CiProvider, CiTargetOs, IngestFormat, IngestOptions, ReleaseExportOptions,
-    WorkflowDoc, compute_impact_selection, export_ci_yaml, export_release_yaml, glob_matches,
-    ingest_report, workflow_has_pinned_digests,
+    ReleaseKat0Verify, WorkflowDoc, compute_impact_selection, export_ci_yaml, export_release_yaml,
+    glob_matches, ingest_report, workflow_has_pinned_digests,
 };
 use kat0_pipeline_protocol::v3::RunState;
 use libfuzzer_sys::fuzz_target;
@@ -32,6 +32,7 @@ fuzz_target!(|data: &[u8]| {
 
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = CiTargetOs::parse(text);
+        let _ = ReleaseKat0Verify::parse(text);
         if let Some((pat, candidate)) = text.split_once('\n') {
             let _ = glob_matches(pat, candidate);
         }

@@ -186,7 +186,42 @@ steps = [
 
 ---
 
-## 6. Cross-Platform & Security Checklist
+## 6. Supply-Chain Traceability: Provenance, SBOM, Cosign & `gh attestation verify`
+
+Enable verifiable supply-chain controls under `[ci.release]` and `[ci.release.supply_chain]`:
+
+```toml
+[ci.release]
+kat0_from = "release"
+kat0_verify = "both"             # "sha256" (default), "attestation" (gh attestation verify), or "both"
+
+[ci.release.supply_chain]
+sbom = true                      # Deterministic CycloneDX 1.5 JSON (dist/sbom.cdx.json) via xtask release sbom
+attest_provenance = true         # Token-isolated `attest` job running SHA-pinned actions/attest-build-provenance
+cosign = true                    # Keyless Sigstore bundle (dist/SHA256SUMS.txt.sigstore.json)
+```
+
+- **Token-isolated `attest` job (GitHub Actions):** Runs only on release tags (`push` to `refs/tags/<prefix>*`), holds `contents: read` + `id-token: write` (+ `attestations: write`), executes **zero `cargo` commands**, verifies `SHA256SUMS.txt` on disk, attests all archives + `SHA256SUMS.txt` (+ `sbom.cdx.json`), and optionally signs `SHA256SUMS.txt` with keyless Cosign (`sigstore/cosign-installer`, SHA-pinned).
+- **Deterministic CycloneDX 1.5 SBOM:** `xtask release sbom` generates `target/kat0-release/dist/sbom.cdx.json` and `sbom.cdx.json.sha256` directly from `Cargo.toml`, `Cargo.lock`, and staged `dist/` archives (zero external tools, zero network, byte-reproducible), verified and included in `SHA256SUMS.txt` by `xtask release checksums`.
+- **Verifying downloaded `kat0-pipeline` binaries:** Set `kat0_verify = "attestation"` or `kat0_verify = "both"` to verify release archives via `gh attestation verify "${archive}" --repo "${KAT0_REPO}"` alongside or instead of `[ci.release.kat0_digests]`.
+- **End-user verification:**
+  ```bash
+  # 1. Verify archive & SBOM checksums
+  sha256sum -c SHA256SUMS.txt
+
+  # 2. Verify GitHub SLSA build provenance attestation
+  gh attestation verify kat0-pipeline-v0.21.0-x86_64-unknown-linux-gnu.tar.gz --repo luapenguin/kat0-pipeline
+
+  # 3. Verify keyless Cosign/Sigstore signature bundle on SHA256SUMS.txt
+  cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
+    --certificate-identity-regexp '^https://github\.com/luapenguin/kat0-pipeline/' \
+    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+    SHA256SUMS.txt
+  ```
+
+---
+
+## 7. Cross-Platform & Security Checklist
 
 Before enabling automated publishing on a new repository, verify:
 
