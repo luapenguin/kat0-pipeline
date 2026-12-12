@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsStr,
     fs as std_fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
 };
 
@@ -206,9 +206,160 @@ async fn load_lockfile(
     Ok(Some(lockfile))
 }
 
+/// Resolves and validates the workspace root and canonical repository-relative POSIX path for
+/// `workflow_path`.
+///
+/// Uses `std::fs::canonicalize` to enforce anti-symlink and containment invariants (ensuring
+/// `workflow_path` resides inside the workspace root) and to compute `root_rel_path` for both
+/// explicit `--workspace-root` and default modes. Returns `std::path::absolute` for the runtime
+/// `workspace_root` so subprocess `cwd` and resolved relative programs are always absolute without
+/// Windows UNC verbatim (`\\?\`) prefixes that break `cmd /C`.
+pub(crate) fn resolve_workspace_root(
+    workflow_path: &Path,
+    explicit_root: Option<&Path>,
+) -> RunResult<(PathBuf, String)> {
+    let candidate_root = match explicit_root {
+        Some(root) => root.to_path_buf(),
+        None => workflow_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+
+    let root_meta = std_fs::symlink_metadata(&candidate_root).map_err(|err| {
+        format!(
+            "Failed to access workspace root {}: {err}",
+            candidate_root.display()
+        )
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Workspace root {} must not be a symlink",
+            candidate_root.display()
+        )
+        .into());
+    }
+    if !root_meta.is_dir() {
+        return Err(format!(
+            "Workspace root {} is not a directory",
+            candidate_root.display()
+        )
+        .into());
+    }
+
+    let wf_meta = std_fs::symlink_metadata(workflow_path).map_err(|err| {
+        format!(
+            "Failed to inspect workflow {}: {err}",
+            workflow_path.display()
+        )
+    })?;
+    if wf_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to read workflow through symlink: {}",
+            workflow_path.display()
+        )
+        .into());
+    }
+    if !wf_meta.is_file() {
+        return Err(format!(
+            "Workflow path {} is not a regular file",
+            workflow_path.display()
+        )
+        .into());
+    }
+
+    let abs_root = std::path::absolute(&candidate_root).map_err(|err| {
+        format!(
+            "Failed to resolve absolute workspace root {}: {err}",
+            candidate_root.display()
+        )
+    })?;
+    let abs_workflow = std::path::absolute(workflow_path).map_err(|err| {
+        format!(
+            "Failed to resolve absolute workflow path {}: {err}",
+            workflow_path.display()
+        )
+    })?;
+
+    if let Ok(lexical_rel) = abs_workflow.strip_prefix(&abs_root) {
+        let mut cursor = abs_root.clone();
+        for comp in lexical_rel.components() {
+            cursor.push(comp);
+            let meta = std_fs::symlink_metadata(&cursor).map_err(|err| {
+                format!(
+                    "Failed to inspect workflow path segment {}: {err}",
+                    cursor.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Workflow {} must not traverse a symlink ({})",
+                    workflow_path.display(),
+                    cursor.display()
+                )
+                .into());
+            }
+        }
+    }
+
+    let canonical_root = std_fs::canonicalize(&candidate_root).map_err(|err| {
+        format!(
+            "Failed to canonicalize workspace root {}: {err}",
+            candidate_root.display()
+        )
+    })?;
+    let canonical_workflow = std_fs::canonicalize(workflow_path).map_err(|err| {
+        format!(
+            "Failed to canonicalize workflow {}: {err}",
+            workflow_path.display()
+        )
+    })?;
+    let rel = canonical_workflow
+        .strip_prefix(&canonical_root)
+        .map_err(|_| {
+            format!(
+                "Workflow {} must reside within workspace root {}",
+                workflow_path.display(),
+                candidate_root.display()
+            )
+        })?;
+
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(segment) = comp else {
+            return Err(format!(
+                "Workflow {} resolves to an invalid relative path inside workspace root {}",
+                workflow_path.display(),
+                candidate_root.display()
+            )
+            .into());
+        };
+        let text = segment.to_str().ok_or_else(|| {
+            format!(
+                "Workflow {} contains non-UTF-8 path components",
+                workflow_path.display()
+            )
+        })?;
+        parts.push(text);
+    }
+    let root_rel_path = parts.join("/");
+    if root_rel_path.is_empty() {
+        return Err(format!(
+            "Workflow {} must be a file inside workspace root {}",
+            workflow_path.display(),
+            candidate_root.display()
+        )
+        .into());
+    }
+    let normalized_root_rel = normalize_workflow_ref("", &root_rel_path)?;
+    Ok((abs_root, normalized_root_rel))
+}
+
 pub(crate) async fn load_and_compile_workflow(
     path: &Path,
     workspace_root: &Path,
+    root_rel_path: &str,
     lockfile_path: Option<&Path>,
 ) -> RunResult<CompiledWorkflow> {
     let format = WorkflowDoc::format_from_extension(path.extension().and_then(OsStr::to_str))?;
@@ -231,7 +382,7 @@ pub(crate) async fn load_and_compile_workflow(
     let source = FsWorkflowSource {
         workspace_root: workspace_root.to_path_buf(),
     };
-    let resolved = resolve_workflow(&doc, "", &source, lockfile.as_ref())?;
+    let resolved = resolve_workflow(&doc, root_rel_path, &source, lockfile.as_ref())?;
     Ok(resolved.compile()?)
 }
 

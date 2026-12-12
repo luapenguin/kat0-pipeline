@@ -20,7 +20,7 @@ mod workflow;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -70,7 +70,7 @@ pub(crate) use self::{
         StepRunOutcome, build_shell_command, pump_redacted_stream,
         pump_redacted_stream_with_capture, terminate_child,
     },
-    workflow::load_and_compile_workflow,
+    workflow::{load_and_compile_workflow, resolve_workspace_root},
 };
 
 /// Environment variable pointing to a per-job temporary `KEY=VALUE` output file.
@@ -78,6 +78,7 @@ pub(crate) const JOB_OUTPUT_ENV: &str = "KAT0_PIPELINE_OUTPUT";
 
 pub(crate) struct ExecOptions {
     pub(crate) workflow_path: PathBuf,
+    pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) ui: UiMode,
     pub(crate) write_html: bool,
     pub(crate) fail_fast_override: Option<bool>,
@@ -114,6 +115,7 @@ impl ExecOptions {
         let open_browser = std::env::var_os("PIPELINE_NO_OPEN").as_deref() != Some("1".as_ref());
         Self {
             workflow_path,
+            workspace_root: None,
             ui: UiMode::Terminal,
             write_html: true,
             fail_fast_override: None,
@@ -186,16 +188,13 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
         junit::validate_target(junit_path).await?;
     }
 
-    let workspace_root = options
-        .workflow_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let (workspace_root, root_rel_path) =
+        resolve_workspace_root(&options.workflow_path, options.workspace_root.as_deref())?;
 
     let mut workflow = load_and_compile_workflow(
         &options.workflow_path,
         &workspace_root,
+        &root_rel_path,
         options.lockfile_path.as_deref(),
     )
     .await?;

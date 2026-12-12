@@ -5,7 +5,10 @@ use std::{ffi::OsString, path::PathBuf};
 use kat0_pipeline_engine::PortabilityIssue;
 use serde::Serialize;
 
-use crate::{RunResult, exec::load_and_compile_workflow};
+use crate::{
+    RunResult,
+    exec::{load_and_compile_workflow, resolve_workspace_root},
+};
 
 const DEFAULT_WORKFLOW_PATH: &str = "kat0-pipeline.toml";
 
@@ -17,11 +20,12 @@ Validates a declarative TOML/JSON workflow (schema, DAG acyclicity, lockfile SHA
 adapters, dynamic templates) and audits native steps for cross-platform shell portability.
 
 OPTIONS:
-    --lockfile <FILE>     SHA-256 lockfile pinning reusable workflows (defaults to .kat0/workflows.lock if present)
-    --strict-digests      Require explicit SHA-256 `image_digest` on all sandbox profiles and service containers
-    --strict-portable     Fail if any native (non-sandboxed) step uses OS-specific shell syntax
-    --json                Emit compact machine-readable JSON validation report to stdout
-    -h, --help            Print help information";
+    --workspace-root <DIR>  Repository/workspace root directory containing the workflow (defaults to workflow parent dir)
+    --lockfile <FILE>       SHA-256 lockfile pinning reusable workflows (defaults to .kat0/workflows.lock if present)
+    --strict-digests        Require explicit SHA-256 `image_digest` on all sandbox profiles and service containers
+    --strict-portable       Fail if any native (non-sandboxed) step uses OS-specific shell syntax
+    --json                  Emit compact machine-readable JSON validation report to stdout
+    -h, --help              Print help information";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ParsedCheck {
@@ -32,6 +36,7 @@ pub(super) enum ParsedCheck {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct CheckCommand {
     pub(super) workflow_path: PathBuf,
+    pub(super) workspace_root: Option<PathBuf>,
     pub(super) lockfile_path: Option<PathBuf>,
     pub(super) strict_digests: bool,
     pub(super) strict_portable: bool,
@@ -49,6 +54,7 @@ struct CheckReportJson {
 
 pub(super) fn parse(args: &[OsString]) -> Result<ParsedCheck, String> {
     let mut workflow_path: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
     let mut lockfile_path: Option<PathBuf> = None;
     let mut strict_digests = false;
     let mut strict_portable = false;
@@ -59,6 +65,13 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedCheck, String> {
         let arg = &args[index];
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedCheck::Help),
+            Some("--workspace-root") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing directory path after --workspace-root".to_owned())?;
+                workspace_root = Some(PathBuf::from(value));
+                index += 2;
+            }
             Some("--lockfile") => {
                 let value = args
                     .get(index + 1)
@@ -96,6 +109,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedCheck, String> {
 
     Ok(ParsedCheck::Command(CheckCommand {
         workflow_path: workflow_path.unwrap_or_else(|| PathBuf::from(DEFAULT_WORKFLOW_PATH)),
+        workspace_root,
         lockfile_path,
         strict_digests,
         strict_portable,
@@ -104,16 +118,13 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedCheck, String> {
 }
 
 pub(super) async fn execute(command: CheckCommand) -> RunResult {
-    let workspace_root = command
-        .workflow_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let (workspace_root, root_rel_path) =
+        resolve_workspace_root(&command.workflow_path, command.workspace_root.as_deref())?;
 
     let workflow = load_and_compile_workflow(
         &command.workflow_path,
         &workspace_root,
+        &root_rel_path,
         command.lockfile_path.as_deref(),
     )
     .await?;
@@ -181,6 +192,7 @@ mod tests {
             default,
             ParsedCheck::Command(CheckCommand {
                 workflow_path: PathBuf::from(DEFAULT_WORKFLOW_PATH),
+                workspace_root: None,
                 lockfile_path: None,
                 strict_digests: false,
                 strict_portable: false,
@@ -188,24 +200,28 @@ mod tests {
             })
         );
         let strict = parse(&os(&[
+            "--workspace-root",
+            ".",
             "--strict-digests",
             "--strict-portable",
             "--json",
             "--lockfile",
             ".kat0/workflows.lock",
-            "ci.toml",
+            "workflows/ci.toml",
         ]))
         .unwrap();
         assert_eq!(
             strict,
             ParsedCheck::Command(CheckCommand {
-                workflow_path: PathBuf::from("ci.toml"),
+                workflow_path: PathBuf::from("workflows/ci.toml"),
+                workspace_root: Some(PathBuf::from(".")),
                 lockfile_path: Some(PathBuf::from(".kat0/workflows.lock")),
                 strict_digests: true,
                 strict_portable: true,
                 json_output: true,
             })
         );
+        assert!(parse(&os(&["--workspace-root"])).is_err());
         assert!(parse(&os(&["a.toml", "b.toml"])).is_err());
         assert!(parse(&os(&["--bogus"])).is_err());
     }
@@ -234,6 +250,7 @@ steps = [{ id = "s1", title = "Step", command = ["echo", "ok"] }]
 
         let err = execute(CheckCommand {
             workflow_path: wf,
+            workspace_root: None,
             lockfile_path: None,
             strict_digests: false,
             strict_portable: false,

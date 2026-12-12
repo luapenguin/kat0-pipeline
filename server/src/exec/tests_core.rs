@@ -502,3 +502,236 @@ steps = [{ id = "docs-step", title = "Docs check", run = "echo docs" }]
     assert_eq!(snapshot.job_status("web"), Some(Status::Passed));
     assert_eq!(snapshot.job_status("docs"), Some(Status::Skipped));
 }
+
+#[test]
+fn resolve_workspace_root_validates_containment_symlinks_and_returns_absolute_root() {
+    use super::workflow::resolve_workspace_root;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let wf_dir = root.join("workflows");
+    std_fs::create_dir_all(&wf_dir).unwrap();
+    let root_wf = root.join("release.toml");
+    let sub_wf = wf_dir.join("release-verify.toml");
+    std_fs::write(&root_wf, "schema_version = 1\n").unwrap();
+    std_fs::write(&sub_wf, "schema_version = 1\n").unwrap();
+
+    // Default mode (no explicit root) returns an absolute root and the real filename.
+    let (resolved_default, default_rel) = resolve_workspace_root(&root_wf, None).unwrap();
+    assert!(resolved_default.is_absolute());
+    assert_eq!(default_rel, "release.toml");
+
+    // Explicit ancestor root resolves POSIX relative path and returns an absolute root.
+    let (resolved_explicit, explicit_rel) = resolve_workspace_root(&sub_wf, Some(root)).unwrap();
+    assert!(resolved_explicit.is_absolute());
+    assert_eq!(explicit_rel, "workflows/release-verify.toml");
+
+    // Rejects workflow outside explicit workspace root.
+    let outside_err = resolve_workspace_root(&root_wf, Some(&wf_dir)).unwrap_err();
+    assert!(
+        outside_err
+            .to_string()
+            .contains("must reside within workspace root"),
+        "unexpected error: {outside_err}"
+    );
+
+    // Rejects non-existent root and file-as-root.
+    assert!(resolve_workspace_root(&root_wf, Some(&root.join("missing"))).is_err());
+    assert!(resolve_workspace_root(&root_wf, Some(&root_wf)).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let link_root = root.join("root-link");
+        symlink(root, &link_root).unwrap();
+        let link_root_err = resolve_workspace_root(&root_wf, Some(&link_root)).unwrap_err();
+        assert!(
+            link_root_err.to_string().contains("must not be a symlink"),
+            "unexpected error: {link_root_err}"
+        );
+
+        let link_wf = wf_dir.join("link.toml");
+        symlink(&sub_wf, &link_wf).unwrap();
+        let link_wf_err = resolve_workspace_root(&link_wf, Some(root)).unwrap_err();
+        assert!(
+            link_wf_err.to_string().contains("symlink"),
+            "unexpected error: {link_wf_err}"
+        );
+
+        let link_dir = root.join("linked-workflows");
+        symlink(&wf_dir, &link_dir).unwrap();
+        let link_dir_wf = link_dir.join("release-verify.toml");
+        let link_dir_err = resolve_workspace_root(&link_dir_wf, Some(root)).unwrap_err();
+        assert!(
+            link_dir_err.to_string().contains("symlink"),
+            "unexpected error: {link_dir_err}"
+        );
+    }
+}
+
+#[test]
+fn resolve_argv_program_resolves_relative_paths_with_separators_against_absolute_cwd() {
+    use std::path::{Path, PathBuf};
+
+    use super::step::resolve_argv_program;
+
+    let dir = tempfile::tempdir().unwrap();
+    let abs_root = std::path::absolute(dir.path()).unwrap();
+    let working_dir = abs_root.join("server");
+
+    let rel_target = resolve_argv_program("target/debug/xtask", &abs_root);
+    assert!(rel_target.is_absolute());
+    assert_eq!(rel_target, abs_root.join("target/debug/xtask"));
+
+    let rel_working = resolve_argv_program("./scripts/tool", &working_dir);
+    assert!(rel_working.is_absolute());
+    assert_eq!(rel_working, working_dir.join("./scripts/tool"));
+
+    let rel_backslash = resolve_argv_program(r"scripts\tool.exe", &working_dir);
+    assert!(rel_backslash.is_absolute());
+    assert_eq!(rel_backslash, working_dir.join(r"scripts\tool.exe"));
+
+    // Bare executable names stay bare for PATH lookup.
+    assert_eq!(
+        resolve_argv_program("cargo", &working_dir),
+        PathBuf::from("cargo")
+    );
+
+    // Already-absolute executable paths are preserved verbatim.
+    let abs_bin = abs_root.join("bin").join("mytool");
+    let abs_str = abs_bin.to_str().unwrap();
+    assert_eq!(resolve_argv_program(abs_str, &working_dir), abs_bin);
+    assert!(Path::new(abs_str).is_absolute());
+}
+
+#[tokio::test]
+async fn exec_detects_direct_cycle_using_real_root_filename_without_workspace_root_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let wf_dir = root.join("workflows");
+    std_fs::create_dir_all(&wf_dir).unwrap();
+
+    let release_wf = root.join("release.toml");
+    std_fs::write(
+        &release_wf,
+        r#"
+schema_version = 1
+title = "Release Cycle Root"
+
+[jobs.sub]
+title = "Sub"
+uses = "./workflows/sub.toml"
+"#,
+    )
+    .unwrap();
+    std_fs::write(
+        wf_dir.join("sub.toml"),
+        r#"
+schema_version = 1
+title = "Sub Cycle"
+
+[jobs.back]
+title = "Back to release"
+uses = "../release.toml"
+"#,
+    )
+    .unwrap();
+
+    let report_dir = dir.path().join("report");
+    let mut opts = ExecOptions::with_output(release_wf, OutputTarget::FlatDir(report_dir));
+    opts.write_html = false;
+
+    let err = execute(opts).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("cycle") && msg.contains("release.toml -> workflows/sub.toml -> release.toml"),
+        "expected direct cycle with real root filename, got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn exec_resolves_relative_program_with_working_dir_and_executes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tool_dir = root.join("sub").join("scripts");
+    std_fs::create_dir_all(&tool_dir).unwrap();
+
+    #[cfg(not(windows))]
+    let (script_rel, script_path) = {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let p = tool_dir.join("emit.sh");
+        std_fs::write(
+            &p,
+            "#!/bin/sh\nset -eu\nprintf '%s\\n%s\\n' \"$0\" \"$(pwd)\" > \"$1\"\nprintf 'ok=yes\\n' >> \"$KAT0_PIPELINE_OUTPUT\"\n",
+        )
+        .unwrap();
+        let mut perms = std_fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std_fs::set_permissions(&p, perms).unwrap();
+        ("./scripts/emit.sh", p)
+    };
+    #[cfg(windows)]
+    let (script_rel, script_path) = {
+        let p = tool_dir.join("emit.cmd");
+        std_fs::write(
+            &p,
+            "@echo off\r\necho %~f0>\"%~1\"\r\necho %CD%>>\"%~1\"\r\necho ok=yes>>\"%KAT0_PIPELINE_OUTPUT%\"\r\n",
+        )
+        .unwrap();
+        ("scripts\\emit.cmd", p)
+    };
+    assert!(script_path.is_file());
+
+    let workflow_path = root.join("kat0-pipeline.toml");
+    let expected_sub = std_fs::canonicalize(root.join("sub")).unwrap();
+    let out_file = root.join("captured.txt");
+    let out_file_arg = out_file.to_str().unwrap();
+
+    let wf_body = format!(
+        r#"
+schema_version = 1
+title = "Relative Program With Working Dir"
+
+[jobs.run_tool]
+title = "Run relative helper inside working_dir"
+working_dir = "sub"
+steps = [
+  {{ id = "run", title = "Invoke relative script", command = [{script_rel:?}, {out_file_arg:?}] }},
+]
+
+[jobs.check_output]
+title = "Verify downstream condition sees output"
+needs = ["run_tool"]
+if = "needs.run_tool.outputs.ok == 'yes'"
+steps = [
+  {{ id = "ok", title = "Confirm passed", run = "echo ok" }},
+]
+"#
+    );
+    std_fs::write(&workflow_path, wf_body).unwrap();
+
+    let report_dir = dir.path().join("report");
+    let mut opts =
+        ExecOptions::with_output(workflow_path, OutputTarget::FlatDir(report_dir.clone()));
+    opts.write_html = false;
+
+    execute(opts).await.unwrap();
+
+    let snap_bytes = std_fs::read(report_dir.join("snapshot.json")).unwrap();
+    let snapshot = v2::decode(&snap_bytes).unwrap();
+    assert_eq!(snapshot.job_status("check_output"), Some(Status::Passed));
+
+    let captured = std_fs::read_to_string(&out_file).unwrap();
+    let lines: Vec<&str> = captured.lines().map(str::trim).collect();
+    assert_eq!(lines.len(), 2, "unexpected captured output: {captured:?}");
+    let resolved_argv0 = std::path::Path::new(lines[0]);
+    let observed_cwd = std_fs::canonicalize(lines[1]).unwrap();
+    assert!(
+        resolved_argv0.is_absolute(),
+        "expected absolute resolved program path, got {:?}",
+        lines[0]
+    );
+    assert_eq!(observed_cwd, expected_sub);
+}
