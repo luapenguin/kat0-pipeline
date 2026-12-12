@@ -1,0 +1,14 @@
+schema_version = 1
+title = "Release Publish Draft (GitHub)"
+workers = 1
+fail_fast = true
+
+[jobs.publish-draft]
+title = "Create/reuse draft release (--verify-tag), upload missing assets, and verify SHA-256 (no promote)"
+stage = "Publish"
+is_test = false
+timeout_ms = 900000
+secrets = ["GH_TOKEN"]
+steps = [
+  { id = "publish-draft", title = "Stage verified draft GitHub release", command = ["target/debug/xtask", "release", "publish-draft"] },
+]

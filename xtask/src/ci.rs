@@ -19,7 +19,7 @@ const MSRV_CORE: &str = "1.89.0";
 const MSRV_PLAYWRIGHT: &str = "1.95.0";
 const MAX_CRATE_BYTES: u64 = 10 * 1024 * 1024;
 
-const PUBLISHABLE_CRATES: [&str; 6] = [
+pub(crate) const PUBLISHABLE_CRATES: [&str; 6] = [
     "kat0-pipeline-protocol",
     "kat0-pipeline-engine",
     "kat0-pipeline-reporter",

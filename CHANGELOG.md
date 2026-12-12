@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Workspace release publication automation (`xtask` & CI publication sub-workflows):
+  - Added crates.io RFC 2789 sparse index client (`xtask/src/release/sparse_index.rs`) over HTTPS (`curl --proto =https`, without `-f`) classifying `Missing`, `Published`, and `Yanked` with bounded retries on transient 5xx/429/transport errors.
+  - Added atomic, idempotent GitHub release publication commands (`xtask release publish-draft` with `--draft --verify-tag`, `gh api` draft-discovery fallback, and remote SHA-256 verification via asset `digest` or `gh release download` fallback; `xtask release promote` requiring all 6 workspace crates to be `Published` and non-yanked before `gh release edit --draft=false`).
+  - Added idempotent crates.io workspace publisher (`xtask release publish-crates`) always passing `--locked --no-verify`, skipping `Published`/`Yanked` crates via `--exclude`, providing a bounded sequential fallback (`<= 240s`/crate) for partial resumes, and reporting clear OIDC re-authentication guidance on 401/403 while redacting tokens from diagnostics.
+  - Added CI publication sub-workflows (`workflows/release-publish-draft.toml`, `workflows/release-publish-crates.toml`, `workflows/release-promote.toml`) invoking only precompiled `target/debug/xtask` (zero `cargo` under secrets), extended Contract Tests 1–7, and added end-to-end secret non-leakage tests covering NDJSON, `snapshot.json`, JUnit XML, HTML, and stderr.
+
 ## [0.19.0] - 2026-12-12
 
 ### Added
