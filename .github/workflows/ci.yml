@@ -1,14 +1,13 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
-      - development
   pull_request:
     branches:
       - main
-      - development
+    types:
+      - opened
+      - synchronize
+      - reopened
   workflow_dispatch:
     inputs:
       run_msrv:
@@ -202,7 +201,6 @@ jobs:
   msrv:
     name: MSRV core (Rust 1.89)
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && github.base_ref == 'main') ||
       (github.event_name == 'workflow_dispatch' && inputs.run_msrv)
     runs-on: ubuntu-latest
@@ -227,7 +225,6 @@ jobs:
   msrv-playwright:
     name: MSRV playwright (Rust 1.95)
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && github.base_ref == 'main') ||
       (github.event_name == 'workflow_dispatch' && inputs.run_msrv)
     runs-on: ubuntu-latest
@@ -248,7 +245,6 @@ jobs:
   assets-reproducibility:
     name: Panel assets reproducibility
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && github.base_ref == 'main') ||
       (github.event_name == 'workflow_dispatch' && inputs.run_panel_rebuild)
     runs-on: ubuntu-latest
@@ -277,7 +273,6 @@ jobs:
   e2e-firefox:
     name: E2E viewer (Playwright Firefox)
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && github.base_ref == 'main') ||
       (github.event_name == 'workflow_dispatch' && inputs.run_e2e_firefox)
     runs-on: ubuntu-latest

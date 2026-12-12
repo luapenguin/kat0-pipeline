@@ -1,12 +1,22 @@
 # kat0-pipeline self-verification workflow (dogfooding)
 # Portability check: kat0-pipeline check --strict-portable kat0-pipeline.toml
 # Local execution:   kat0-pipeline exec --output-dir target/kat0-dogfood kat0-pipeline.toml
+# CI wrapper preview: kat0-pipeline export-ci --github --out /tmp/kat0-pipeline.yml
 schema_version = 1
 title = "kat0-pipeline Workspace Verification"
 description = "Cross-platform dogfooding pipeline verifying formatting, workspace policy, embedded panel manifest, and core crates"
 workers = 2
 fail_fast = true
 default_timeout_ms = 300000
+
+[ci.github.triggers]
+push = false
+pull_request = { branches = ["main"], types = ["opened", "synchronize", "reopened"] }
+workflow_dispatch = true
+
+[ci.github.concurrency]
+enabled = true
+cancel_in_progress = true
 
 [jobs.fmt]
 title = "Format check"
