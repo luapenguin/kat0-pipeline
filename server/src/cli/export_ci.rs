@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{
-    ffi::OsString,
-    io::{self, Write as _},
-    path::{Path, PathBuf},
-};
+use std::{ffi::OsString, path::PathBuf};
 
 use kat0_pipeline_engine::{
     CiExportOptions, CiProvider, CiTargetOs, DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER,
-    ShardStrategy, WorkflowDoc, export_ci_yaml,
+    ShardStrategy, export_ci_yaml,
 };
-use kat0_pipeline_protocol::limits::{MAX_SHARDS, MAX_WORKFLOW_BYTES};
+use kat0_pipeline_protocol::limits::MAX_SHARDS;
 
+use super::export_common;
 use crate::RunResult;
 
 const DEFAULT_WORKFLOW_PATH: &str = "kat0-pipeline.toml";
-const MAX_CI_YAML_BYTES: u64 = 256 * 1024;
 
 pub(super) const HELP: &str = "\
 USAGE:
@@ -228,7 +224,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExportCi, String> {
         );
     }
 
-    let workflow_rel_path = workflow_rel_path_for_ci(&workflow_path)?;
+    let workflow_rel_path = export_common::workflow_rel_path_for_ci(&workflow_path)?;
     let output_path = output_path.unwrap_or_else(|| PathBuf::from(provider.default_output_path()));
     if output_path.file_name().is_none() {
         return Err(format!(
@@ -272,24 +268,8 @@ fn parse_target_os_list(raw: &str) -> Result<Vec<CiTargetOs>, String> {
     Ok(parsed)
 }
 
-fn workflow_rel_path_for_ci(path: &Path) -> Result<String, String> {
-    if path.is_absolute() {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("Invalid --workflow path: {}", path.display()))?;
-        return Ok(name.to_owned());
-    }
-    let raw = path
-        .to_str()
-        .ok_or_else(|| format!("--workflow path is not valid UTF-8: {}", path.display()))?;
-    let normalized = raw.replace('\\', "/");
-    let stripped = normalized.strip_prefix("./").unwrap_or(&normalized);
-    Ok(stripped.to_owned())
-}
-
 pub(super) async fn execute(command: ExportCiCommand) -> RunResult {
-    let doc = load_workflow_doc(&command.workflow_path).await?;
+    let doc = export_common::load_workflow_doc(&command.workflow_path).await?;
     let export_opts = CiExportOptions {
         workflow_path: command.workflow_rel_path.clone(),
         shards: command.shards,
@@ -304,7 +284,8 @@ pub(super) async fn execute(command: ExportCiCommand) -> RunResult {
     let expected_yaml = export_ci_yaml(&doc, command.provider, &export_opts)?;
 
     if command.check {
-        verify_ci_file_sync(&command.output_path, &expected_yaml, command.provider).await?;
+        let regen = format!("kat0-pipeline export-ci {}", command.provider.cli_flag());
+        export_common::verify_ci_file_sync(&command.output_path, &expected_yaml, &regen).await?;
         println!(
             "CI wrapper is up to date: {}",
             command.output_path.display()
@@ -312,150 +293,14 @@ pub(super) async fn execute(command: ExportCiCommand) -> RunResult {
         return Ok(());
     }
 
-    write_ci_file_atomic(&command.output_path, &expected_yaml, command.force).await?;
+    export_common::write_ci_file_atomic(
+        &command.output_path,
+        &expected_yaml,
+        GENERATED_CI_HEADER,
+        command.force,
+    )
+    .await?;
     println!("Exported CI wrapper: {}", command.output_path.display());
-    Ok(())
-}
-
-async fn load_workflow_doc(
-    path: &Path,
-) -> Result<WorkflowDoc, Box<dyn std::error::Error + Send + Sync>> {
-    let ext = path.extension().and_then(|ext| ext.to_str());
-    let format = WorkflowDoc::format_from_extension(ext)?;
-    let meta = tokio::fs::symlink_metadata(path)
-        .await
-        .map_err(|err| format!("Failed to access workflow {}: {err}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "Refusing to read workflow through symlink: {}",
-            path.display()
-        )
-        .into());
-    }
-    if meta.len() > MAX_WORKFLOW_BYTES as u64 {
-        return Err(format!(
-            "Workflow {} exceeds maximum size of {MAX_WORKFLOW_BYTES} bytes",
-            path.display()
-        )
-        .into());
-    }
-    let text = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|err| format!("Failed to read workflow {}: {err}", path.display()))?;
-    let doc = WorkflowDoc::parse(format, &text)?;
-    // Validate concrete workflows immediately; reusable-workflow roots still have `schema_version`
-    // and non-empty `jobs` validated by `export_ci_yaml`.
-    if !doc.jobs.values().any(|job| job.uses.is_some()) {
-        doc.compile()?;
-    }
-    Ok(doc)
-}
-
-async fn verify_ci_file_sync(path: &Path, expected: &str, provider: CiProvider) -> RunResult {
-    let meta = tokio::fs::symlink_metadata(path).await.map_err(|err| {
-        format!(
-            "CI wrapper {} is missing or unreadable ({err}). Generate it with: kat0-pipeline export-ci {}",
-            path.display(),
-            provider.cli_flag()
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("Refusing to check symlinked CI file: {}", path.display()).into());
-    }
-    if meta.len() > MAX_CI_YAML_BYTES {
-        return Err(format!(
-            "Existing CI file {} exceeds maximum size of {MAX_CI_YAML_BYTES} bytes",
-            path.display()
-        )
-        .into());
-    }
-    let actual = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|err| format!("Failed to read {}: {err}", path.display()))?;
-    if actual != expected {
-        return Err(format!(
-            "CI wrapper {} is out of sync with workflow. Regenerate with: kat0-pipeline export-ci {}",
-            path.display(),
-            provider.cli_flag()
-        )
-        .into());
-    }
-    Ok(())
-}
-
-async fn write_ci_file_atomic(path: &Path, content: &str, force: bool) -> RunResult {
-    let path = path.to_owned();
-    let bytes = content.as_bytes().to_vec();
-    tokio::task::spawn_blocking(move || -> io::Result<()> {
-        if path.file_name().is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Invalid CI output path: {}", path.display()),
-            ));
-        }
-
-        let mut existed = false;
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("Refusing to write through symlink: {}", path.display()),
-                ));
-            }
-            Ok(meta) if meta.is_dir() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("CI output path is a directory: {}", path.display()),
-                ));
-            }
-            Ok(meta) => {
-                existed = true;
-                if !force {
-                    if meta.len() > MAX_CI_YAML_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!(
-                                "Refusing to overwrite hand-written file {} (pass --force to replace)",
-                                path.display()
-                            ),
-                        ));
-                    }
-                    let existing = std::fs::read_to_string(&path)?;
-                    if !existing.starts_with(GENERATED_CI_HEADER) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!(
-                                "Refusing to overwrite non-generated file {} (pass --force to replace)",
-                                path.display()
-                            ),
-                        ));
-                    }
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-
-        let parent = path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent)?;
-
-        let mut staged = tempfile::Builder::new()
-            .prefix(".kat0-ci-")
-            .tempfile_in(parent)?;
-        staged.write_all(&bytes)?;
-        staged.as_file().sync_all()?;
-
-        if existed {
-            staged.persist(&path).map_err(|err| err.error)?;
-        } else {
-            staged.persist_noclobber(&path).map_err(|err| err.error)?;
-        }
-        Ok(())
-    })
-    .await??;
     Ok(())
 }
 

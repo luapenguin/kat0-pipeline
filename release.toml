@@ -20,6 +20,8 @@ cancel_in_progress = false
 [ci.release]
 provider_environment = "release"
 kat0_from = "source"
+publish_github = true
+publish_crates = false
 crates_auth = "oidc"
 publish_on_tag_prefix = "v"
 

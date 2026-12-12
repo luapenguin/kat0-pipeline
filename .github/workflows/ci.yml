@@ -108,6 +108,9 @@ jobs:
       - name: Verify embedded panel manifest
         run: cargo run --locked -p xtask -- verify-panel --manifest-only
 
+      - name: Verify release.yml sync (export-release --github --check)
+        run: cargo run --locked -p kat0-pipeline -- export-release --github --check
+
   security-audit:
     name: Supply-chain and license audit (cargo-deny)
     runs-on: ubuntu-latest

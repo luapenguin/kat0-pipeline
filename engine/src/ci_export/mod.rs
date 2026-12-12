@@ -11,7 +11,9 @@ use std::{collections::BTreeSet, fmt::Write as _};
 use kat0_pipeline_protocol::limits::MAX_SHARDS;
 use serde::{Deserialize, Serialize};
 
+pub mod actions_pins;
 mod config;
+mod release;
 pub mod release_layout;
 
 pub use config::{
@@ -20,6 +22,7 @@ pub use config::{
     ReleaseArchiveFormat, ReleaseCiConfig, ReleaseCratesAuth, ReleaseKat0Source, ReleaseTargetSpec,
     ReleaseWorkflowsConfig, WorkflowCiConfig, validate_debian_package_name, validate_target_triple,
 };
+pub use release::{GENERATED_RELEASE_CI_HEADER, ReleaseExportOptions, export_release_yaml};
 
 use crate::{
     EngineError, SandboxSpec, ShardStrategy, WorkflowDoc, validate_safe_rel_path,
@@ -44,11 +47,19 @@ pub enum CiProvider {
 }
 
 impl CiProvider {
-    /// Default repository-relative output path for this CI provider.
+    /// Default repository-relative output path for this CI provider (`export-ci`).
     pub fn default_output_path(self) -> &'static str {
         match self {
             Self::Github => ".github/workflows/kat0-pipeline.yml",
             Self::Gitlab => ".gitlab-ci.yml",
+        }
+    }
+
+    /// Default repository-relative release workflow output path for this CI provider (`export-release`).
+    pub fn default_release_output_path(self) -> &'static str {
+        match self {
+            Self::Github => ".github/workflows/release.yml",
+            Self::Gitlab => ".gitlab/release.yml",
         }
     }
 
@@ -492,6 +503,25 @@ fn render_github_actions(
     let pinned_sha = options.binary_sha256.is_some();
 
     let github_cfg = workflow.ci.as_ref().and_then(|ci| ci.github.as_ref());
+    let pin_overrides = github_cfg.map(|cfg| &cfg.action_pins);
+    let checkout_uses = actions_pins::resolve_action_uses(
+        actions_pins::ACTION_CHECKOUT,
+        actions_pins::ACTION_CHECKOUT_SHA,
+        actions_pins::ACTION_CHECKOUT_VERSION,
+        pin_overrides,
+    );
+    let upload_uses = actions_pins::resolve_action_uses(
+        actions_pins::ACTION_UPLOAD_ARTIFACT,
+        actions_pins::ACTION_UPLOAD_ARTIFACT_SHA,
+        actions_pins::ACTION_UPLOAD_ARTIFACT_VERSION,
+        pin_overrides,
+    );
+    let download_uses = actions_pins::resolve_action_uses(
+        actions_pins::ACTION_DOWNLOAD_ARTIFACT,
+        actions_pins::ACTION_DOWNLOAD_ARTIFACT_SHA,
+        actions_pins::ACTION_DOWNLOAD_ARTIFACT_VERSION,
+        pin_overrides,
+    );
 
     let _ = writeln!(yaml, "{GENERATED_CI_HEADER}");
     let _ = writeln!(
@@ -548,7 +578,7 @@ fn render_github_actions(
             yaml.push_str("    name: Run kat0-pipeline\n");
             let _ = writeln!(yaml, "    runs-on: {runner}");
         }
-        yaml.push_str("    steps:\n      - uses: actions/checkout@v5\n\n");
+        let _ = write!(yaml, "    steps:\n      - uses: {checkout_uses}\n\n");
         yaml.push_str(&install_steps);
         yaml.push_str(&check_steps);
         yaml.push_str(&exec_steps);
@@ -559,7 +589,7 @@ fn render_github_actions(
         };
         let _ = write!(
             yaml,
-            "\n      - name: Upload offline HTML report and JUnit XML\n        if: always()\n        uses: actions/upload-artifact@v4\n        with:\n          name: {artifact_name}\n          path: |\n            kat0-report/index.html\n            kat0-report/snapshot.json\n            kat0-report/junit.xml\n          if-no-files-found: warn\n"
+            "\n      - name: Upload offline HTML report and JUnit XML\n        if: always()\n        uses: {upload_uses}\n        with:\n          name: {artifact_name}\n          path: |\n            kat0-report/index.html\n            kat0-report/snapshot.json\n            kat0-report/junit.xml\n          if-no-files-found: warn\n"
         );
     } else {
         let shard_list = (1..=options.shards)
@@ -608,7 +638,7 @@ fn render_github_actions(
             yaml.push_str(&shard_list);
             yaml.push_str("]\n");
         }
-        yaml.push_str("    steps:\n      - uses: actions/checkout@v5\n\n");
+        let _ = write!(yaml, "    steps:\n      - uses: {checkout_uses}\n\n");
         yaml.push_str(&install_steps);
         yaml.push_str(&check_steps);
         yaml.push_str(&exec_steps);
@@ -627,7 +657,7 @@ fn render_github_actions(
         };
         let _ = write!(
             yaml,
-            "\n      - name: Upload shard snapshot\n        if: always()\n        uses: actions/upload-artifact@v4\n        with:\n          name: {shard_artifact}\n          path: kat0-shard-${{{{ matrix.shard }}}}/snapshot.json\n          if-no-files-found: error\n\n  merge:\n"
+            "\n      - name: Upload shard snapshot\n        if: always()\n        uses: {upload_uses}\n        with:\n          name: {shard_artifact}\n          path: kat0-shard-${{{{ matrix.shard }}}}/snapshot.json\n          if-no-files-found: error\n\n  merge:\n"
         );
         if multi_os {
             let runners = options
@@ -647,7 +677,7 @@ fn render_github_actions(
         let merge_install = github_linux_install_step(merge_pinned_sha, false);
         let _ = write!(
             yaml,
-            "    steps:\n      - uses: actions/download-artifact@v4\n        with:\n          pattern: {download_pattern}\n          path: kat0-shards\n\n{merge_install}\n      - name: Merge shard snapshots\n        shell: bash\n        run: |\n          set -euo pipefail\n          kat0-pipeline merge \\\n            --output-dir kat0-report \\\n            --junit kat0-report/junit.xml \\\n            kat0-shards/kat0-shard-*/snapshot.json\n\n      - name: Upload merged HTML report and JUnit XML\n        if: always()\n        uses: actions/upload-artifact@v4\n        with:\n          name: {merged_artifact}\n          path: |\n            kat0-report/index.html\n            kat0-report/snapshot.json\n            kat0-report/junit.xml\n          if-no-files-found: warn\n"
+            "    steps:\n      - uses: {download_uses}\n        with:\n          pattern: {download_pattern}\n          path: kat0-shards\n\n{merge_install}\n      - name: Merge shard snapshots\n        shell: bash\n        run: |\n          set -euo pipefail\n          kat0-pipeline merge \\\n            --output-dir kat0-report \\\n            --junit kat0-report/junit.xml \\\n            kat0-shards/kat0-shard-*/snapshot.json\n\n      - name: Upload merged HTML report and JUnit XML\n        if: always()\n        uses: {upload_uses}\n        with:\n          name: {merged_artifact}\n          path: |\n            kat0-report/index.html\n            kat0-report/snapshot.json\n            kat0-report/junit.xml\n          if-no-files-found: warn\n"
         );
     }
 

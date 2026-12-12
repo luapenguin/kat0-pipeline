@@ -3,9 +3,9 @@
 #![no_main]
 
 use kat0_pipeline_engine::{
-    CiExportOptions, CiProvider, CiTargetOs, IngestFormat, IngestOptions, WorkflowDoc,
-    compute_impact_selection, export_ci_yaml, glob_matches, ingest_report,
-    workflow_has_pinned_digests,
+    CiExportOptions, CiProvider, CiTargetOs, IngestFormat, IngestOptions, ReleaseExportOptions,
+    WorkflowDoc, compute_impact_selection, export_ci_yaml, export_release_yaml, glob_matches,
+    ingest_report, workflow_has_pinned_digests,
 };
 use kat0_pipeline_protocol::v3::RunState;
 use libfuzzer_sys::fuzz_target;
@@ -60,6 +60,18 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(gh_a, gh_b);
             }
             let _ = export_ci_yaml(&doc, CiProvider::Gitlab, &multi_opts);
+
+            let rel_opts = ReleaseExportOptions::new("release.toml", "0.21.0");
+            if let Ok(rel_gh_a) = export_release_yaml(&doc, CiProvider::Github, &rel_opts)
+                && let Ok(rel_gh_b) = export_release_yaml(&doc, CiProvider::Github, &rel_opts)
+            {
+                assert_eq!(rel_gh_a, rel_gh_b);
+            }
+            if let Ok(rel_gl_a) = export_release_yaml(&doc, CiProvider::Gitlab, &rel_opts)
+                && let Ok(rel_gl_b) = export_release_yaml(&doc, CiProvider::Gitlab, &rel_opts)
+            {
+                assert_eq!(rel_gl_a, rel_gl_b);
+            }
 
             if let Ok(compiled) = doc.compile() {
                 let changed: Vec<String> = text
