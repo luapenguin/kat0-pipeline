@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.20.1] - 2026-12-12
+
+### Changed
+
+- Upgraded `.github/workflows/release.yml` to run all six `workflows/release-*.toml` via `kat0-pipeline exec --workspace-root .`. The workflow pins Actions to full commit SHAs, grants permissions only to jobs that need them, builds `xtask` before providing publication credentials, authenticates to crates.io via OIDC, and merges the five target build snapshots into one report.
+
 ## [0.20.0] - 2026-12-12
 
 ### Added
@@ -15,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added atomic, idempotent GitHub release publication commands (`xtask release publish-draft` with `--draft --verify-tag`, `gh api` draft-discovery fallback, and remote SHA-256 verification via asset `digest` or `gh release download` fallback; `xtask release promote` requiring all 6 workspace crates to be `Published` and non-yanked before `gh release edit --draft=false`).
   - Added idempotent crates.io workspace publisher (`xtask release publish-crates`) always passing `--locked --no-verify`, skipping `Published`/`Yanked` crates via `--exclude`, providing a bounded sequential fallback (`<= 240s`/crate) for partial resumes, and reporting clear OIDC re-authentication guidance on 401/403 while redacting tokens from diagnostics.
   - Added CI publication sub-workflows (`workflows/release-publish-draft.toml`, `workflows/release-publish-crates.toml`, `workflows/release-promote.toml`) invoking only precompiled `target/debug/xtask` (zero `cargo` under secrets), extended Contract Tests 1–7, and added end-to-end secret non-leakage tests covering NDJSON, `snapshot.json`, JUnit XML, HTML, and stderr.
-  - Upgraded `.github/workflows/release.yml` for Stage 3 dogfooding: orchestrates all 6 `workflows/release-*.toml` via `kat0-pipeline exec --workspace-root .`, enforces global `permissions: {}` and full 40-hex SHA-pinned Actions, precompiles `xtask` without tokens before `publish-draft`/`publish-crates`/`promote`, uses crates.io OIDC (`rust-lang/crates-io-auth-action`), merges the 5-target `build-*/snapshot.json` reports via `kat0-pipeline merge`, removes `Swatinem/rust-cache` and PowerShell `Compress-Archive`, and enforces its security invariants in `server/tests/release_workflows.rs`.
+
 
 ## [0.19.0] - 2026-12-12
 
