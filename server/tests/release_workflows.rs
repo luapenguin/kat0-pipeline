@@ -3,14 +3,16 @@
 //! Contract tests for release workflows and `--workspace-root` execution parity.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
 
-use kat0_pipeline_engine::{EngineError, WorkflowDoc, WorkflowSource, resolve_workflow};
+use kat0_pipeline_engine::{
+    EngineError, StepCommand, WorkflowDoc, WorkflowSource, resolve_workflow,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -280,14 +282,16 @@ fn repo_root() -> TestResult<PathBuf> {
         .ok_or_else(|| "CARGO_MANIFEST_DIR has no parent workspace root".into())
 }
 
-/// Contract Tests 1–4 (PR 1B):
-/// 1. `release.toml` and `workflows/release-{verify,build,gate}.toml` parse and validate cleanly
-///    against `WorkflowDoc` and `[ci.release]`.
+/// Contract Tests 1–5 (PR 1B + Stage 2):
+/// 1. `release.toml` and all 6 `workflows/release-*.toml` parse and validate cleanly against
+///    `WorkflowDoc` and `[ci.release]`.
 /// 2. Expanding `uses` on `release.toml` compiles a valid `DagPlan` preserving `verify -> build -> gate`.
 /// 3. Zero expanded jobs in `release.toml` declare any `secrets` (structural local-publish guard).
-/// 4. Every job in every pre-release sub-workflow declares an explicit `timeout_ms`.
+/// 4. Every job in all 6 sub-workflows declares an explicit `timeout_ms` (`publish-crates <= 1_200_000`).
+/// 5. The 3 publication sub-workflows NEVER invoke `cargo` (only precompiled `target/debug/xtask`)
+///    and declare their exact expected secrets (`GH_TOKEN` / `CARGO_REGISTRY_TOKEN`).
 #[test]
-fn contract_1_to_4_release_toml_and_prerelease_subworkflows() -> TestResult {
+fn contract_1_to_5_release_toml_and_all_six_subworkflows() -> TestResult {
     let root = repo_root()?;
     let release_toml_path = root.join("release.toml");
     let release_raw = fs::read_to_string(&release_toml_path)?;
@@ -304,14 +308,17 @@ fn contract_1_to_4_release_toml_and_prerelease_subworkflows() -> TestResult {
         .ok_or("release.toml must declare [ci.release]")?;
     assert_eq!(release_cfg.targets.len(), 5);
 
-    let sub_workflows = [
+    let all_sub_workflows = [
         release_cfg.workflows.verify.as_str(),
         release_cfg.workflows.build.as_str(),
         release_cfg.workflows.gate.as_str(),
+        release_cfg.workflows.publish_draft.as_str(),
+        release_cfg.workflows.publish_crates.as_str(),
+        release_cfg.workflows.promote.as_str(),
     ];
 
-    // Contract 1 & 4: each sub-workflow parses, compiles standalone, and sets `timeout_ms` on every job.
-    for rel_path in sub_workflows {
+    // Contract 1 & 4: all 6 sub-workflows parse, compile standalone, and set `timeout_ms` on every job.
+    for rel_path in all_sub_workflows {
         let raw = fs::read_to_string(root.join(rel_path))?;
         let sub_doc = WorkflowDoc::parse_toml(&raw)?;
         assert!(
@@ -319,14 +326,19 @@ fn contract_1_to_4_release_toml_and_prerelease_subworkflows() -> TestResult {
             "Sub-workflow {rel_path} must define at least one job"
         );
         for (job_id, job) in &sub_doc.jobs {
-            assert!(
-                job.timeout_ms.is_some(),
-                "Sub-workflow {rel_path} job {job_id:?} must declare explicit timeout_ms"
-            );
+            let timeout_ms = job.timeout_ms.ok_or_else(|| {
+                format!("Sub-workflow {rel_path} job {job_id:?} must declare explicit timeout_ms")
+            })?;
+            if rel_path == release_cfg.workflows.publish_crates.as_str() {
+                assert!(
+                    timeout_ms <= 1_200_000,
+                    "publish-crates job {job_id:?} timeout_ms ({timeout_ms}) must stay <= 1_200_000ms (OIDC lifetime guard)"
+                );
+            }
         }
         sub_doc.compile()?;
 
-        // Verify `kat0-pipeline check --workspace-root . <sub-workflow>` succeeds too.
+        // Verify `kat0-pipeline check --workspace-root . <sub-workflow>` succeeds for all 6.
         let check = Command::new(kat0_bin())
             .current_dir(&root)
             .args(["check", "--workspace-root", ".", rel_path])
@@ -336,6 +348,69 @@ fn contract_1_to_4_release_toml_and_prerelease_subworkflows() -> TestResult {
             "`kat0-pipeline check --workspace-root . {rel_path}` failed:\n{}",
             String::from_utf8_lossy(&check.stderr)
         );
+    }
+
+    // Contract 5: the 3 publication sub-workflows NEVER invoke `cargo`, invoke ONLY precompiled
+    // `target/debug/xtask`, and declare the required secrets.
+    let publish_expectations = [
+        (
+            release_cfg.workflows.publish_draft.as_str(),
+            "publish-draft",
+            "GH_TOKEN",
+        ),
+        (
+            release_cfg.workflows.publish_crates.as_str(),
+            "publish-crates",
+            "CARGO_REGISTRY_TOKEN",
+        ),
+        (
+            release_cfg.workflows.promote.as_str(),
+            "promote",
+            "GH_TOKEN",
+        ),
+    ];
+    for (rel_path, expected_action, expected_secret) in publish_expectations {
+        let raw = fs::read_to_string(root.join(rel_path))?;
+        let compiled = WorkflowDoc::parse_toml(&raw)?.compile()?;
+        for (job_id, job) in &compiled.jobs {
+            assert_eq!(
+                job.allowed_secrets,
+                BTreeSet::from([expected_secret.to_owned()]),
+                "Publish sub-workflow {rel_path} job {job_id:?} must declare secret {expected_secret:?}"
+            );
+            assert!(
+                !job.steps.is_empty(),
+                "Publish sub-workflow {rel_path} job {job_id:?} must define steps"
+            );
+            for step in &job.steps {
+                match &step.command {
+                    StepCommand::Argv { program, args } => {
+                        assert_ne!(
+                            program, "cargo",
+                            "Publish sub-workflow {rel_path} step {:?} must never invoke cargo",
+                            step.id
+                        );
+                        assert_eq!(
+                            program, "target/debug/xtask",
+                            "Publish sub-workflow {rel_path} step {:?} must invoke precompiled target/debug/xtask",
+                            step.id
+                        );
+                        assert_eq!(
+                            args,
+                            &["release", expected_action],
+                            "Unexpected xtask args in {rel_path}"
+                        );
+                    }
+                    other => {
+                        return Err(format!(
+                            "Publish sub-workflow {rel_path} step {:?} must use Argv (no shell/adapter): {other:?}",
+                            step.id
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
     }
 
     // Contract 2 & 3: resolve `uses` on `release.toml`, verify topological order `verify -> build -> gate`,
@@ -402,6 +477,116 @@ fn contract_1_to_4_release_toml_and_prerelease_subworkflows() -> TestResult {
         root_check.status.success(),
         "`kat0-pipeline check release.toml` failed:\n{}",
         String::from_utf8_lossy(&root_check.stderr)
+    );
+    Ok(())
+}
+
+/// Security & Privacy Contract (Stage 2):
+/// Neither `GH_TOKEN` nor `CARGO_REGISTRY_TOKEN` may ever leak into NDJSON (`--json`), stderr,
+/// `snapshot.json`, `index.html`, or JUnit XML even when a failing publish step prints both values
+/// to stdout and stderr.
+#[test]
+fn publish_secrets_never_leak_in_ndjson_snapshot_junit_html_or_stderr() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let out_dir = root.join("out");
+    let junit_path = root.join("junit.xml");
+
+    let gh_secret = "ghs_Stage2SecretToken_Alpha9988776655";
+    let crates_secret = "cio_Stage2OidcToken_Beta4433221100";
+
+    #[cfg(not(windows))]
+    let leak_script = {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = root.join("leak.sh");
+        fs::write(
+            &path,
+            "#!/bin/sh\nprintf 'stdout gh=%s crates=%s\\n' \"$GH_TOKEN\" \"$CARGO_REGISTRY_TOKEN\"\nprintf 'stderr gh=%s crates=%s\\n' \"$GH_TOKEN\" \"$CARGO_REGISTRY_TOKEN\" >&2\nexit 1\n",
+        )?;
+        let mut perms = fs::metadata(&path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms)?;
+        "./leak.sh"
+    };
+    #[cfg(windows)]
+    let leak_script = {
+        let path = root.join("leak.cmd");
+        fs::write(
+            &path,
+            "@echo off\r\necho stdout gh=%GH_TOKEN% crates=%CARGO_REGISTRY_TOKEN%\r\necho stderr gh=%GH_TOKEN% crates=%CARGO_REGISTRY_TOKEN% 1>&2\r\nexit /b 1\r\n",
+        )?;
+        r".\leak.cmd"
+    };
+
+    let workflow_path = root.join("secret-leak-check.toml");
+    fs::write(
+        &workflow_path,
+        format!(
+            r#"
+schema_version = 1
+title = "Publish Secret Redaction Check"
+
+[jobs.publish]
+title = "Simulate failing publish step emitting secrets"
+stage = "Publish"
+timeout_ms = 60000
+secrets = ["GH_TOKEN", "CARGO_REGISTRY_TOKEN"]
+steps = [
+  {{ id = "emit", title = "Emit tokens and fail", command = [{leak_script:?}] }},
+]
+"#
+        ),
+    )?;
+
+    let run = Command::new(kat0_bin())
+        .current_dir(root)
+        .env("GH_TOKEN", gh_secret)
+        .env("CARGO_REGISTRY_TOKEN", crates_secret)
+        .args([
+            "exec",
+            "--json",
+            "--no-open",
+            "--output-dir",
+            path_utf8(&out_dir)?,
+            "--junit",
+            path_utf8(&junit_path)?,
+            "secret-leak-check.toml",
+        ])
+        .output()?;
+
+    assert!(
+        !run.status.success(),
+        "Expected failing publish step to return non-zero exit code"
+    );
+
+    let ndjson = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let snapshot = fs::read_to_string(out_dir.join("snapshot.json"))?;
+    let html = fs::read_to_string(out_dir.join("index.html"))?;
+    let junit = fs::read_to_string(&junit_path)?;
+
+    for (channel, content) in [
+        ("NDJSON stdout", ndjson.as_ref()),
+        ("stderr", stderr.as_ref()),
+        ("snapshot.json", snapshot.as_str()),
+        ("index.html", html.as_str()),
+        ("junit.xml", junit.as_str()),
+    ] {
+        assert!(
+            !content.contains(gh_secret),
+            "GH_TOKEN leaked into {channel}!"
+        );
+        assert!(
+            !content.contains(crates_secret),
+            "CARGO_REGISTRY_TOKEN leaked into {channel}!"
+        );
+    }
+
+    // Confirm scrubbed output actually ran and produced redacted diagnostics.
+    assert!(
+        stderr.contains("[REDACTED]") || snapshot.contains("[REDACTED]"),
+        "Expected scrubbed diagnostics containing [REDACTED]; stderr={stderr:?}"
     );
     Ok(())
 }

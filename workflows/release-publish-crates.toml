@@ -1,0 +1,18 @@
+schema_version = 1
+title = "Release Publish (crates.io)"
+workers = 1
+fail_fast = true
+
+# `CARGO_REGISTRY_TOKEN` is always declared in `secrets` (OIDC or fallback token) so
+# `kat0-pipeline exec` registers it in `SecretRedactor` and enables `scrub_stdio`.
+# `target/debug/xtask` is precompiled in a prior token-free step and invokes
+# `cargo publish --locked --no-verify --workspace --exclude ...` (zero build.rs under token).
+[jobs.publish-crates]
+title = "Publish 6 workspace crates to crates.io in dependency order (idempotent)"
+stage = "Publish"
+is_test = false
+timeout_ms = 1200000
+secrets = ["CARGO_REGISTRY_TOKEN"]
+steps = [
+  { id = "publish-crates", title = "Publish unindexed crates with --no-verify", command = ["target/debug/xtask", "release", "publish-crates"] },
+]

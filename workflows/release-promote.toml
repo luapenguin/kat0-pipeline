@@ -1,0 +1,14 @@
+schema_version = 1
+title = "Release Promote (GitHub)"
+workers = 1
+fail_fast = true
+
+[jobs.promote]
+title = "Verify 6 crates indexed (non-yanked) and draft hashes, then promote release to public"
+stage = "Publish"
+is_test = false
+timeout_ms = 600000
+secrets = ["GH_TOKEN"]
+steps = [
+  { id = "promote", title = "Verify crates.io index and promote verified draft release", command = ["target/debug/xtask", "release", "promote"] },
+]

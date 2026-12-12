@@ -11,6 +11,9 @@ mod command;
 mod model;
 mod notes;
 mod package;
+mod publish_crates;
+mod publish_github;
+mod sparse_index;
 mod version;
 
 use model::{ReleasePaths, ReleaseResult};
@@ -23,7 +26,10 @@ Usage:
     cargo run --locked -p xtask -- release notes
     cargo run --locked -p xtask -- release build
     cargo run --locked -p xtask -- release package
-    cargo run --locked -p xtask -- release checksums";
+    cargo run --locked -p xtask -- release checksums
+    cargo run --locked -p xtask -- release publish-draft
+    cargo run --locked -p xtask -- release publish-crates
+    cargo run --locked -p xtask -- release promote";
 
 /// Parsed subcommand for `xtask release`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +41,9 @@ pub enum ReleaseAction {
     Build,
     Package,
     Checksums,
+    PublishDraft,
+    PublishCrates,
+    Promote,
 }
 
 /// Parses arguments passed after `release`.
@@ -47,6 +56,9 @@ pub fn parse_args(args: &[&str]) -> ReleaseResult<ReleaseAction> {
         ["build"] => Ok(ReleaseAction::Build),
         ["package"] => Ok(ReleaseAction::Package),
         ["checksums"] => Ok(ReleaseAction::Checksums),
+        ["publish-draft"] => Ok(ReleaseAction::PublishDraft),
+        ["publish-crates"] => Ok(ReleaseAction::PublishCrates),
+        ["promote"] => Ok(ReleaseAction::Promote),
         _ => Err(RELEASE_USAGE.into()),
     }
 }
@@ -62,6 +74,9 @@ pub fn execute(action: ReleaseAction) -> ReleaseResult {
         ReleaseAction::Build => build::run(&paths),
         ReleaseAction::Package => package::run(&paths),
         ReleaseAction::Checksums => checksums::run(&paths),
+        ReleaseAction::PublishDraft => publish_github::run_publish_draft(&paths),
+        ReleaseAction::PublishCrates => publish_crates::run(&paths),
+        ReleaseAction::Promote => publish_github::run_promote(&paths),
     }
 }
 
@@ -91,6 +106,15 @@ mod tests {
             parse_args(&["checksums"]).unwrap(),
             ReleaseAction::Checksums
         );
+        assert_eq!(
+            parse_args(&["publish-draft"]).unwrap(),
+            ReleaseAction::PublishDraft
+        );
+        assert_eq!(
+            parse_args(&["publish-crates"]).unwrap(),
+            ReleaseAction::PublishCrates
+        );
+        assert_eq!(parse_args(&["promote"]).unwrap(), ReleaseAction::Promote);
         assert!(parse_args(&[]).is_err());
         assert!(parse_args(&["unknown"]).is_err());
         assert!(parse_args(&["clean", "--extra"]).is_err());
