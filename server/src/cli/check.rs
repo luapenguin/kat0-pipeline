@@ -209,4 +209,41 @@ mod tests {
         assert!(parse(&os(&["a.toml", "b.toml"])).is_err());
         assert!(parse(&os(&["--bogus"])).is_err());
     }
+
+    #[tokio::test]
+    async fn check_rejects_invalid_ci_github_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = dir.path().join("kat0-pipeline.toml");
+        std::fs::write(
+            &wf,
+            r#"
+schema_version = 1
+title = "Invalid CI"
+
+[ci.github.triggers]
+push = false
+pull_request = false
+workflow_dispatch = false
+
+[jobs.verify]
+title = "Verify"
+steps = [{ id = "s1", title = "Step", command = ["echo", "ok"] }]
+"#,
+        )
+        .unwrap();
+
+        let err = execute(CheckCommand {
+            workflow_path: wf,
+            lockfile_path: None,
+            strict_digests: false,
+            strict_portable: false,
+            json_output: true,
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("at least one event"),
+            "unexpected: {err}"
+        );
+    }
 }

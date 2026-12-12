@@ -78,8 +78,11 @@ pub use artifact::{
     validate_sha256_hex,
 };
 pub use ci_export::{
-    CiExportOptions, CiProvider, CiTargetOs, DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER,
-    InitTemplate, export_ci_yaml, render_init_template, workflow_has_pinned_digests,
+    CiExportOptions, CiProvider, CiTargetOs, DEFAULT_GITHUB_CONCURRENCY_GROUP,
+    DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER, GITHUB_PULL_REQUEST_ACTIVITY_TYPES, GithubCiConfig,
+    GithubConcurrencyConfig, GithubPullRequestTrigger, GithubPushTrigger, GithubTriggersConfig,
+    InitTemplate, WorkflowCiConfig, export_ci_yaml, render_init_template,
+    workflow_has_pinned_digests,
 };
 pub use dag::{
     DagJobSpec, DagPlan, DagScheduler, DynamicExpansionOutcome, JobOutcome, ScheduleAction,

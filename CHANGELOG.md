@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- `kat0-pipeline-protocol`:
+  - Added CI trigger and concurrency bounds (`MAX_CI_TRIGGER_BRANCHES`, `MAX_CI_BRANCH_BYTES`, `MAX_CI_PR_TYPES`, `MAX_CI_CONCURRENCY_GROUP_BYTES`) in `limits.rs`.
+- `kat0-pipeline-engine` & `kat0-pipeline` CLI (`export-ci` / `check`):
+  - Added declarative GitHub Actions trigger and concurrency configuration under `[ci.github.triggers]` (`push`, `pull_request` with `branches`/`types`, and `workflow_dispatch`, supporting boolean, inline-table, and subtable forms) and `[ci.github.concurrency]` (`enabled`, optional `group` defaulting to `${{ github.workflow }}-${{ github.ref }}`, and `cancel_in_progress` / `cancel-in-progress`) in `WorkflowDoc` (`kat0-pipeline.toml` / `.json`).
+  - Added strict validation (rejecting configurations with zero enabled triggers, invalid `pull_request` activity types, duplicate/empty/control-character branch filters or concurrency groups, unknown fields, and quota overflows) enforced in both `WorkflowDoc::compile` (`check`) and `export_ci_yaml` (`export-ci --github` / `--check`).
+  - Preserved 100% backwards compatibility when `[ci.github.*]` is omitted, deterministic YAML generation, zero impact on DAG execution, and zero impact on GitLab CI export.
+
 ## [0.17.1] - 2026-12-11
 
 ### Security

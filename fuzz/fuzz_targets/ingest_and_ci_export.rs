@@ -35,8 +35,13 @@ fuzz_target!(|data: &[u8]| {
         if let Some((pat, candidate)) = text.split_once('\n') {
             let _ = glob_matches(pat, candidate);
         }
-        if let Ok(doc) = WorkflowDoc::parse_toml(text) {
+        if let Ok(doc) = WorkflowDoc::parse_toml(text)
+            .or_else(|_| WorkflowDoc::parse_json(text))
+        {
             let _ = workflow_has_pinned_digests(&doc);
+            if let Some(ci) = &doc.ci {
+                let _ = ci.validate();
+            }
             let export_opts = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
             if let Ok(gh_a) = export_ci_yaml(&doc, CiProvider::Github, &export_opts)
                 && let Ok(gh_b) = export_ci_yaml(&doc, CiProvider::Github, &export_opts)

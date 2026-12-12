@@ -69,6 +69,25 @@ kat0-pipeline output set matrix '{"include":[{"pkg":"protocol"},{"pkg":"engine"}
 kat0-pipeline ingest --format junit --report-dir target/report report.xml
 ```
 
+#### Declarative GitHub Actions triggers & concurrency (`export-ci --github`)
+
+By default, `export-ci --github` keeps its legacy triggers (`push` on `[main, development]`, `pull_request`, and `workflow_dispatch`) with no `concurrency:` block. Any project can customize GitHub Actions events and deduplicate overlapping `push` / `pull_request` / merge runs declaratively in `kat0-pipeline.toml` (without altering DAG execution or GitLab CI output):
+
+```toml
+[ci.github.triggers]
+push = false
+pull_request = { branches = ["main", "release/*"], types = ["opened", "synchronize", "reopened"] }
+workflow_dispatch = true
+
+[ci.github.concurrency]
+enabled = true
+cancel_in_progress = true
+# Optional custom group (defaults to "${{ github.workflow }}-${{ github.ref }}"):
+# group = "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+```
+
+When `[ci.github.triggers]` is present, only explicitly enabled events (`push`, `pull_request`, `workflow_dispatch`) are emitted and at least one event must be enabled. Both boolean shorthands (`push = false`), inline tables (`pull_request = { branches = ["main"] }`), and subtables (`[ci.github.triggers.push]`) are supported. `[ci.github.concurrency]` defaults `enabled = true` and `group = "${{ github.workflow }}-${{ github.ref }}"`, and can be toggled off with `enabled = false`. All settings are validated by `kat0-pipeline check` and drift-checked by `kat0-pipeline export-ci --github --check`.
+
 ### Orchestrate a live run (`run`)
 
 ```sh

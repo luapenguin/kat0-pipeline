@@ -14,6 +14,7 @@ use crate::{
     EngineError,
     adapter::{ExternalAdapterConfig, builtin_adapter_manifest},
     artifact::JobArtifactsSpec,
+    ci_export::WorkflowCiConfig,
     dag::{DagJobSpec, DagPlan},
     expr::Condition,
     matrix::{DynamicMatrixPayload, MatrixSpec, interpolate_matrix, parse_from_output_ref},
@@ -240,6 +241,10 @@ pub struct WorkflowDoc {
     /// Optional default ephemeral sandbox profile applied to jobs unless overridden per job.
     #[serde(default)]
     pub sandbox: Option<SandboxSpec>,
+    /// Optional provider-specific CI export settings (`[ci]`, e.g. `[ci.github.triggers]` and
+    /// `[ci.github.concurrency]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<WorkflowCiConfig>,
     /// Jobs keyed by unique ASCII job ID.
     pub jobs: BTreeMap<String, WorkflowJob>,
 }
@@ -542,6 +547,9 @@ impl WorkflowDoc {
         };
         if self.jobs.is_empty() {
             return Err(EngineError::new("Workflow must define at least one job"));
+        }
+        if let Some(ci) = &self.ci {
+            ci.validate()?;
         }
         for (driver_name, driver_cfg) in &self.sandbox_drivers {
             driver_cfg.validate(driver_name)?;

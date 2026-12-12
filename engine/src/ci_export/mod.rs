@@ -10,6 +10,14 @@ use std::{collections::BTreeSet, fmt::Write as _};
 
 use kat0_pipeline_protocol::limits::MAX_SHARDS;
 
+mod config;
+
+pub use config::{
+    DEFAULT_GITHUB_CONCURRENCY_GROUP, GITHUB_PULL_REQUEST_ACTIVITY_TYPES, GithubCiConfig,
+    GithubConcurrencyConfig, GithubPullRequestTrigger, GithubPushTrigger, GithubTriggersConfig,
+    WorkflowCiConfig,
+};
+
 use crate::{
     EngineError, SandboxSpec, ShardStrategy, WorkflowDoc, validate_safe_rel_path,
     validate_sha256_hex,
@@ -450,7 +458,12 @@ pub fn export_ci_yaml(
     }
     let strict_digests = options.strict_digests || workflow_has_pinned_digests(workflow);
     match provider {
-        CiProvider::Github => Ok(render_github_actions(workflow, options, strict_digests)),
+        CiProvider::Github => {
+            if let Some(ci) = &workflow.ci {
+                ci.validate()?;
+            }
+            Ok(render_github_actions(workflow, options, strict_digests))
+        }
         CiProvider::Gitlab => Ok(render_gitlab_ci(workflow, options, strict_digests)),
     }
 }
@@ -474,6 +487,8 @@ fn render_github_actions(
     let has_windows = options.target_os.contains(&CiTargetOs::Windows);
     let pinned_sha = options.binary_sha256.is_some();
 
+    let github_cfg = workflow.ci.as_ref().and_then(|ci| ci.github.as_ref());
+
     let _ = writeln!(yaml, "{GENERATED_CI_HEADER}");
     let _ = writeln!(
         yaml,
@@ -481,9 +496,12 @@ fn render_github_actions(
         verify_sync_hint(CiProvider::Github, options)
     );
     let _ = writeln!(yaml, "name: {safe_title}");
-    yaml.push_str(
-        "\non:\n  push:\n    branches: [main, development]\n  pull_request:\n  workflow_dispatch:\n\npermissions:\n  contents: read\n\nenv:\n  KAT0_VERSION: \"",
+    config::render_github_triggers(github_cfg.and_then(|cfg| cfg.triggers.as_ref()), &mut yaml);
+    config::render_github_concurrency(
+        github_cfg.and_then(|cfg| cfg.concurrency.as_ref()),
+        &mut yaml,
     );
+    yaml.push_str("\npermissions:\n  contents: read\n\nenv:\n  KAT0_VERSION: \"");
     yaml.push_str(version);
     yaml.push_str("\"\n  KAT0_REPO: \"");
     yaml.push_str(repo);
@@ -1047,206 +1065,4 @@ fn sanitize_comment(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn all_init_templates_parse_and_compile_cleanly() {
-        for template in InitTemplate::ALL {
-            let rendered = render_init_template(template);
-            let doc = WorkflowDoc::parse_toml(&rendered)
-                .unwrap_or_else(|err| panic!("template {} failed parse: {err}", template.as_str()));
-            let compiled = doc.compile().unwrap_or_else(|err| {
-                panic!("template {} failed compile: {err}", template.as_str())
-            });
-            assert!(!compiled.jobs.is_empty());
-            assert_eq!(InitTemplate::parse(template.as_str()).unwrap(), template);
-        }
-        assert!(InitTemplate::parse("nonexistent").is_err());
-    }
-
-    #[test]
-    fn exports_deterministic_github_and_gitlab_wrappers_single_and_sharded() {
-        let doc = WorkflowDoc::parse_toml(&render_init_template(InitTemplate::Rust)).unwrap();
-
-        let single = CiExportOptions::new("kat0-pipeline.toml", "0.9.0");
-        let gh_a = export_ci_yaml(&doc, CiProvider::Github, &single).unwrap();
-        let gh_b = export_ci_yaml(&doc, CiProvider::Github, &single).unwrap();
-        assert_eq!(gh_a, gh_b);
-        assert!(gh_a.starts_with(GENERATED_CI_HEADER));
-        assert!(gh_a.contains("SHA256SUMS.txt"));
-        assert!(gh_a.contains("kat0-report/index.html"));
-        assert!(gh_a.contains("kat0-report/junit.xml"));
-
-        let mut sharded = CiExportOptions::new("kat0-pipeline.toml", "0.9.0");
-        sharded.shards = 3;
-        sharded.shard_strategy = ShardStrategy::DurationWeighted;
-        sharded.binary_sha256 = Some("a".repeat(64));
-
-        let gh_sharded = export_ci_yaml(&doc, CiProvider::Github, &sharded).unwrap();
-        assert!(gh_sharded.contains("shard: [1, 2, 3]"));
-        assert!(gh_sharded.contains("--shard-strategy \"duration\""));
-        assert!(gh_sharded.contains("kat0-pipeline merge"));
-        assert!(gh_sharded.contains(&"a".repeat(64)));
-
-        let gl_sharded = export_ci_yaml(&doc, CiProvider::Gitlab, &sharded).unwrap();
-        assert!(gl_sharded.starts_with(GENERATED_CI_HEADER));
-        assert!(gl_sharded.contains("parallel: 3"));
-        assert!(gl_sharded.contains("kat0_merge:"));
-        assert!(gl_sharded.contains("junit: kat0-report/junit.xml"));
-    }
-
-    #[test]
-    fn rejects_hostile_paths_versions_digests_and_shards() {
-        let doc = WorkflowDoc::parse_toml(&render_init_template(InitTemplate::Rust)).unwrap();
-
-        let mut bad_path = CiExportOptions::new("../evil.toml", "0.9.0");
-        assert!(export_ci_yaml(&doc, CiProvider::Github, &bad_path).is_err());
-
-        bad_path.workflow_path = "a.toml; rm -rf /".into();
-        assert!(export_ci_yaml(&doc, CiProvider::Github, &bad_path).is_err());
-
-        let mut bad_shards = CiExportOptions::new("kat0-pipeline.toml", "0.9.0");
-        bad_shards.shards = 0;
-        assert!(export_ci_yaml(&doc, CiProvider::Github, &bad_shards).is_err());
-        bad_shards.shards = MAX_SHARDS + 1;
-        assert!(export_ci_yaml(&doc, CiProvider::Github, &bad_shards).is_err());
-
-        let mut bad_ver = CiExportOptions::new("kat0-pipeline.toml", "0.9.0\nEvil");
-        assert!(export_ci_yaml(&doc, CiProvider::Gitlab, &bad_ver).is_err());
-        bad_ver.kat0_version = "0.9.0".into();
-        bad_ver.binary_sha256 = Some("not-hex".into());
-        assert!(export_ci_yaml(&doc, CiProvider::Gitlab, &bad_ver).is_err());
-
-        let mut empty_os = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
-        empty_os.target_os.clear();
-        assert!(export_ci_yaml(&doc, CiProvider::Github, &empty_os).is_err());
-
-        let mut dup_os = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
-        dup_os.target_os = vec![CiTargetOs::Linux, CiTargetOs::Linux];
-        assert!(export_ci_yaml(&doc, CiProvider::Github, &dup_os).is_err());
-
-        let mut multi_sha = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
-        multi_sha.target_os = vec![CiTargetOs::Linux, CiTargetOs::Windows];
-        multi_sha.binary_sha256 = Some("a".repeat(64));
-        let err = export_ci_yaml(&doc, CiProvider::Github, &multi_sha).unwrap_err();
-        assert!(err.to_string().contains("SHA256SUMS.txt"));
-    }
-
-    #[test]
-    fn exports_multi_os_github_and_gitlab_wrappers_with_native_sha256_and_portability_check() {
-        for os in CiTargetOs::ALL {
-            assert_eq!(CiTargetOs::parse(os.as_str()).unwrap(), os);
-        }
-        assert_eq!(CiTargetOs::parse("darwin").unwrap(), CiTargetOs::Macos);
-        assert!(CiTargetOs::parse("freebsd").is_err());
-
-        let doc = WorkflowDoc::parse_toml(&render_init_template(InitTemplate::Rust)).unwrap();
-
-        let mut opts = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
-        opts.target_os = vec![CiTargetOs::Linux, CiTargetOs::Windows, CiTargetOs::Macos];
-        opts.check_portable = true;
-
-        let gh = export_ci_yaml(&doc, CiProvider::Github, &opts).unwrap();
-        assert!(gh.contains("os: [ubuntu-latest, windows-latest, macos-latest]"));
-        assert!(gh.contains("runs-on: ${{ matrix.os }}"));
-        assert!(gh.contains("if: runner.os == 'Linux'"));
-        assert!(gh.contains("if: runner.os == 'macOS'"));
-        assert!(gh.contains("if: runner.os == 'Windows'"));
-        assert!(gh.contains("sha256sum -c -"));
-        assert!(gh.contains("shasum -a 256 -c -"));
-        assert!(gh.contains("Get-FileHash -Path $archivePath -Algorithm SHA256"));
-        assert!(gh.contains("x86_64-pc-windows-msvc"));
-        assert!(gh.contains("aarch64-apple-darwin"));
-        assert!(gh.contains("kat0-pipeline check --strict-portable \"${KAT0_WORKFLOW}\""));
-        assert!(gh.contains("kat0-pipeline check --strict-portable $env:KAT0_WORKFLOW"));
-        assert!(gh.contains("name: kat0-pipeline-report-${{ matrix.os }}"));
-
-        // Sharded multi-OS GitHub wrapper isolates shard artifacts per OS.
-        opts.shards = 2;
-        let gh_sharded = export_ci_yaml(&doc, CiProvider::Github, &opts).unwrap();
-        assert!(gh_sharded.contains("name: kat0-shard-${{ matrix.os }}-${{ matrix.shard }}"));
-        assert!(gh_sharded.contains("pattern: kat0-shard-${{ matrix.os }}-*"));
-
-        // Multi-OS GitLab wrapper generates per-OS templates and jobs.
-        let gl = export_ci_yaml(&doc, CiProvider::Gitlab, &opts).unwrap();
-        assert!(gl.contains(".kat0_install_linux:"));
-        assert!(gl.contains(".kat0_install_macos:"));
-        assert!(gl.contains(".kat0_install_windows:"));
-        assert!(gl.contains("kat0_shard_linux:"));
-        assert!(gl.contains("kat0_shard_macos:"));
-        assert!(gl.contains("kat0_shard_windows:"));
-        assert!(gl.contains("kat0_merge_windows:"));
-        assert!(gl.contains("Get-FileHash -Path $archivePath -Algorithm SHA256"));
-        assert!(gl.contains("shasum -a 256 -c -"));
-
-        // Single-OS Windows with pinned SHA-256 is accepted.
-        let mut win_only = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
-        win_only.target_os = vec![CiTargetOs::Windows];
-        win_only.binary_sha256 = Some("b".repeat(64));
-        let gh_win = export_ci_yaml(&doc, CiProvider::Github, &win_only).unwrap();
-        assert!(gh_win.contains("runs-on: windows-latest"));
-        assert!(gh_win.contains("$env:KAT0_SHA256"));
-        assert!(!gh_win.contains("if: runner.os =="));
-    }
-
-    #[test]
-    fn auto_propagates_strict_digests_for_pinned_sandbox_and_service_workflows() {
-        let digest = format!("sha256:{}", "c".repeat(64));
-        let sandbox_toml = format!(
-            r#"
-schema_version = 1
-title = "Pinned Sandbox"
-
-[sandbox]
-backend = "podman"
-image = "docker.io/library/alpine:3.21"
-image_digest = "{digest}"
-
-[jobs.verify]
-title = "Verify"
-steps = [{{ id = "s1", title = "Step", command = ["echo", "ok"] }}]
-"#
-        );
-        let sandbox_doc = WorkflowDoc::parse_toml(&sandbox_toml).unwrap();
-        assert!(workflow_has_pinned_digests(&sandbox_doc));
-
-        let opts = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
-        let gh = export_ci_yaml(&sandbox_doc, CiProvider::Github, &opts).unwrap();
-        assert!(gh.contains("--strict-digests"));
-        let gl = export_ci_yaml(&sandbox_doc, CiProvider::Gitlab, &opts).unwrap();
-        assert!(gl.contains("--strict-digests"));
-
-        // Pinned service container digest also triggers --strict-digests automatically.
-        let svc_toml = format!(
-            r#"
-schema_version = 1
-title = "Pinned Service"
-
-[jobs.db_test]
-title = "DB Test"
-steps = [{{ id = "s1", title = "Step", command = ["echo", "ok"] }}]
-
-[jobs.db_test.services.redis]
-image = "docker.io/library/redis:7-alpine"
-image_digest = "{digest}"
-ports = [6379]
-"#
-        );
-        let svc_doc = WorkflowDoc::parse_toml(&svc_toml).unwrap();
-        assert!(workflow_has_pinned_digests(&svc_doc));
-        let gh_svc = export_ci_yaml(&svc_doc, CiProvider::Github, &opts).unwrap();
-        assert!(gh_svc.contains("--strict-digests"));
-
-        // Unpinned workflow does not emit --strict-digests unless explicitly requested.
-        let plain_doc = WorkflowDoc::parse_toml(&render_init_template(InitTemplate::Rust)).unwrap();
-        assert!(!workflow_has_pinned_digests(&plain_doc));
-        let gh_plain = export_ci_yaml(&plain_doc, CiProvider::Github, &opts).unwrap();
-        assert!(!gh_plain.contains("--strict-digests"));
-
-        let mut forced = opts;
-        forced.strict_digests = true;
-        let gh_forced = export_ci_yaml(&plain_doc, CiProvider::Github, &forced).unwrap();
-        assert!(gh_forced.contains("--strict-digests"));
-    }
-}
+mod tests;

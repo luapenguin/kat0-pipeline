@@ -22,7 +22,8 @@ USAGE:
     kat0-pipeline export-ci (--github | --gitlab) [OPTIONS]
 
 Generates or verifies a minimal, SHA-256-verified GitHub Actions or GitLab CI wrapper
-synchronized with a declarative kat0-pipeline.toml workflow.
+synchronized with a declarative kat0-pipeline.toml workflow. Optional [ci.github.triggers]
+and [ci.github.concurrency] sections customize GitHub Actions events and concurrency.
 
 OPTIONS:
     --github                    Generate/check .github/workflows/kat0-pipeline.yml
@@ -688,5 +689,115 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_ci_honors_custom_github_triggers_and_concurrency_with_check_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let workflow_path = dir.path().join("kat0-pipeline.toml");
+        let gh_out = dir.path().join(".github/workflows/kat0-pipeline.yml");
+        let gl_out = dir.path().join(".gitlab-ci.yml");
+
+        let workflow_v1 = r#"
+schema_version = 1
+title = "Custom CI Triggers"
+
+[ci.github.triggers]
+push = false
+pull_request = { branches = ["trunk", "release/*"], types = ["opened", "synchronize", "reopened"] }
+workflow_dispatch = true
+
+[ci.github.concurrency]
+enabled = true
+cancel_in_progress = true
+
+[jobs.verify]
+title = "Verify"
+steps = [{ id = "s1", title = "Step", command = ["echo", "ok"] }]
+"#;
+        std::fs::write(&workflow_path, workflow_v1).unwrap();
+
+        let make_cmd = |provider: CiProvider, output_path: PathBuf, check: bool| ExportCiCommand {
+            provider,
+            workflow_path: workflow_path.clone(),
+            workflow_rel_path: "kat0-pipeline.toml".into(),
+            output_path,
+            target_os: vec![CiTargetOs::Linux],
+            shards: 1,
+            shard_strategy: ShardStrategy::ConsistentHash,
+            strict_digests: false,
+            check_portable: false,
+            kat0_version: "0.17.1".into(),
+            binary_sha256: None,
+            release_repo: DEFAULT_RELEASE_REPO.into(),
+            check,
+            force: false,
+        };
+
+        // Export GitHub Actions wrapper with custom triggers + default-group concurrency.
+        execute(make_cmd(CiProvider::Github, gh_out.clone(), false))
+            .await
+            .unwrap();
+
+        let exported_gh = std::fs::read_to_string(&gh_out).unwrap();
+        assert!(!exported_gh.contains("  push:\n"));
+        assert!(exported_gh.contains("branches: [trunk, \"release/*\"]"));
+        assert!(exported_gh.contains("types: [opened, synchronize, reopened]"));
+        assert!(exported_gh.contains("  workflow_dispatch:\n"));
+        assert!(exported_gh.contains(
+            "concurrency:\n  group: \"${{ github.workflow }}-${{ github.ref }}\"\n  cancel-in-progress: true\n"
+        ));
+
+        // --check passes when in sync.
+        execute(make_cmd(CiProvider::Github, gh_out.clone(), true))
+            .await
+            .unwrap();
+
+        // GitLab export also succeeds and ignores GitHub-specific triggers/concurrency.
+        execute(make_cmd(CiProvider::Gitlab, gl_out.clone(), false))
+            .await
+            .unwrap();
+        let exported_gl = std::fs::read_to_string(&gl_out).unwrap();
+        assert!(!exported_gl.contains("cancel-in-progress"));
+        assert!(!exported_gl.contains("workflow_dispatch"));
+
+        // Toggling `concurrency.enabled` in kat0-pipeline.toml triggers --check drift failure.
+        let workflow_v2 = workflow_v1.replace("enabled = true", "enabled = false");
+        std::fs::write(&workflow_path, workflow_v2).unwrap();
+        let drift_err = execute(make_cmd(CiProvider::Github, gh_out.clone(), true))
+            .await
+            .unwrap_err();
+        assert!(
+            drift_err.to_string().contains("out of sync"),
+            "unexpected: {drift_err}"
+        );
+
+        // GitLab --check remains completely unaffected by GitHub config changes.
+        execute(make_cmd(CiProvider::Gitlab, gl_out, true))
+            .await
+            .unwrap();
+
+        // Invalid [ci.github.triggers] (zero events enabled) fails cleanly before writing.
+        let invalid_workflow = r#"
+schema_version = 1
+title = "Invalid CI Triggers"
+
+[ci.github.triggers]
+push = false
+pull_request = false
+workflow_dispatch = false
+
+[jobs.verify]
+title = "Verify"
+steps = [{ id = "s1", title = "Step", command = ["echo", "ok"] }]
+"#;
+        std::fs::write(&workflow_path, invalid_workflow).unwrap();
+        let invalid_err = execute(make_cmd(CiProvider::Github, gh_out, false))
+            .await
+            .unwrap_err();
+        assert!(
+            invalid_err.to_string().contains("at least one event"),
+            "unexpected: {invalid_err}"
+        );
     }
 }

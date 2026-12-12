@@ -537,6 +537,7 @@ fn resolve_recursive(
         adapters: merged_adapters,
         sandbox_drivers: merged_sandbox_drivers,
         sandbox: doc.sandbox.clone(),
+        ci: doc.ci.clone(),
         jobs: expanded_jobs,
     })
 }
