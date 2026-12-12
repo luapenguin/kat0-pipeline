@@ -1,0 +1,616 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use kat0_pipeline_protocol::limits::{
+    MAX_CI_BRANCH_BYTES, MAX_CI_CONCURRENCY_GROUP_BYTES, MAX_CI_PR_TYPES, MAX_CI_TRIGGER_BRANCHES,
+};
+
+use super::*;
+
+fn minimal_workflow_toml(extra_sections: &str) -> String {
+    format!(
+        r#"
+schema_version = 1
+title = "Demo Pipeline"
+
+{extra_sections}
+
+[jobs.verify]
+title = "Verify"
+steps = [{{ id = "s1", title = "Step", command = ["echo", "ok"] }}]
+"#
+    )
+}
+
+#[test]
+fn all_init_templates_parse_and_compile_cleanly() {
+    for template in InitTemplate::ALL {
+        let rendered = render_init_template(template);
+        let doc = WorkflowDoc::parse_toml(&rendered)
+            .unwrap_or_else(|err| panic!("template {} failed parse: {err}", template.as_str()));
+        let compiled = doc
+            .compile()
+            .unwrap_or_else(|err| panic!("template {} failed compile: {err}", template.as_str()));
+        assert!(!compiled.jobs.is_empty());
+        assert_eq!(InitTemplate::parse(template.as_str()).unwrap(), template);
+    }
+    assert!(InitTemplate::parse("nonexistent").is_err());
+}
+
+#[test]
+fn exports_deterministic_github_and_gitlab_wrappers_single_and_sharded() {
+    let doc = WorkflowDoc::parse_toml(&render_init_template(InitTemplate::Rust)).unwrap();
+
+    let single = CiExportOptions::new("kat0-pipeline.toml", "0.9.0");
+    let gh_a = export_ci_yaml(&doc, CiProvider::Github, &single).unwrap();
+    let gh_b = export_ci_yaml(&doc, CiProvider::Github, &single).unwrap();
+    assert_eq!(gh_a, gh_b);
+    assert!(gh_a.starts_with(GENERATED_CI_HEADER));
+    assert!(gh_a.contains("SHA256SUMS.txt"));
+    assert!(gh_a.contains("kat0-report/index.html"));
+    assert!(gh_a.contains("kat0-report/junit.xml"));
+
+    let mut sharded = CiExportOptions::new("kat0-pipeline.toml", "0.9.0");
+    sharded.shards = 3;
+    sharded.shard_strategy = ShardStrategy::DurationWeighted;
+    sharded.binary_sha256 = Some("a".repeat(64));
+
+    let gh_sharded = export_ci_yaml(&doc, CiProvider::Github, &sharded).unwrap();
+    assert!(gh_sharded.contains("shard: [1, 2, 3]"));
+    assert!(gh_sharded.contains("--shard-strategy \"duration\""));
+    assert!(gh_sharded.contains("kat0-pipeline merge"));
+    assert!(gh_sharded.contains(&"a".repeat(64)));
+
+    let gl_sharded = export_ci_yaml(&doc, CiProvider::Gitlab, &sharded).unwrap();
+    assert!(gl_sharded.starts_with(GENERATED_CI_HEADER));
+    assert!(gl_sharded.contains("parallel: 3"));
+    assert!(gl_sharded.contains("kat0_merge:"));
+    assert!(gl_sharded.contains("junit: kat0-report/junit.xml"));
+}
+
+#[test]
+fn rejects_hostile_paths_versions_digests_and_shards() {
+    let doc = WorkflowDoc::parse_toml(&render_init_template(InitTemplate::Rust)).unwrap();
+
+    let mut bad_path = CiExportOptions::new("../evil.toml", "0.9.0");
+    assert!(export_ci_yaml(&doc, CiProvider::Github, &bad_path).is_err());
+
+    bad_path.workflow_path = "a.toml; rm -rf /".into();
+    assert!(export_ci_yaml(&doc, CiProvider::Github, &bad_path).is_err());
+
+    let mut bad_shards = CiExportOptions::new("kat0-pipeline.toml", "0.9.0");
+    bad_shards.shards = 0;
+    assert!(export_ci_yaml(&doc, CiProvider::Github, &bad_shards).is_err());
+    bad_shards.shards = MAX_SHARDS + 1;
+    assert!(export_ci_yaml(&doc, CiProvider::Github, &bad_shards).is_err());
+
+    let mut bad_ver = CiExportOptions::new("kat0-pipeline.toml", "0.9.0\nEvil");
+    assert!(export_ci_yaml(&doc, CiProvider::Gitlab, &bad_ver).is_err());
+    bad_ver.kat0_version = "0.9.0".into();
+    bad_ver.binary_sha256 = Some("not-hex".into());
+    assert!(export_ci_yaml(&doc, CiProvider::Gitlab, &bad_ver).is_err());
+
+    let mut empty_os = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+    empty_os.target_os.clear();
+    assert!(export_ci_yaml(&doc, CiProvider::Github, &empty_os).is_err());
+
+    let mut dup_os = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+    dup_os.target_os = vec![CiTargetOs::Linux, CiTargetOs::Linux];
+    assert!(export_ci_yaml(&doc, CiProvider::Github, &dup_os).is_err());
+
+    let mut multi_sha = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+    multi_sha.target_os = vec![CiTargetOs::Linux, CiTargetOs::Windows];
+    multi_sha.binary_sha256 = Some("a".repeat(64));
+    let err = export_ci_yaml(&doc, CiProvider::Github, &multi_sha).unwrap_err();
+    assert!(err.to_string().contains("SHA256SUMS.txt"));
+}
+
+#[test]
+fn exports_multi_os_github_and_gitlab_wrappers_with_native_sha256_and_portability_check() {
+    for os in CiTargetOs::ALL {
+        assert_eq!(CiTargetOs::parse(os.as_str()).unwrap(), os);
+    }
+    assert_eq!(CiTargetOs::parse("darwin").unwrap(), CiTargetOs::Macos);
+    assert!(CiTargetOs::parse("freebsd").is_err());
+
+    let doc = WorkflowDoc::parse_toml(&render_init_template(InitTemplate::Rust)).unwrap();
+
+    let mut opts = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+    opts.target_os = vec![CiTargetOs::Linux, CiTargetOs::Windows, CiTargetOs::Macos];
+    opts.check_portable = true;
+
+    let gh = export_ci_yaml(&doc, CiProvider::Github, &opts).unwrap();
+    assert!(gh.contains("os: [ubuntu-latest, windows-latest, macos-latest]"));
+    assert!(gh.contains("runs-on: ${{ matrix.os }}"));
+    assert!(gh.contains("if: runner.os == 'Linux'"));
+    assert!(gh.contains("if: runner.os == 'macOS'"));
+    assert!(gh.contains("if: runner.os == 'Windows'"));
+    assert!(gh.contains("sha256sum -c -"));
+    assert!(gh.contains("shasum -a 256 -c -"));
+    assert!(gh.contains("Get-FileHash -Path $archivePath -Algorithm SHA256"));
+    assert!(gh.contains("x86_64-pc-windows-msvc"));
+    assert!(gh.contains("aarch64-apple-darwin"));
+    assert!(gh.contains("kat0-pipeline check --strict-portable \"${KAT0_WORKFLOW}\""));
+    assert!(gh.contains("kat0-pipeline check --strict-portable $env:KAT0_WORKFLOW"));
+    assert!(gh.contains("name: kat0-pipeline-report-${{ matrix.os }}"));
+
+    // Sharded multi-OS GitHub wrapper isolates shard artifacts per OS.
+    opts.shards = 2;
+    let gh_sharded = export_ci_yaml(&doc, CiProvider::Github, &opts).unwrap();
+    assert!(gh_sharded.contains("name: kat0-shard-${{ matrix.os }}-${{ matrix.shard }}"));
+    assert!(gh_sharded.contains("pattern: kat0-shard-${{ matrix.os }}-*"));
+
+    // Multi-OS GitLab wrapper generates per-OS templates and jobs.
+    let gl = export_ci_yaml(&doc, CiProvider::Gitlab, &opts).unwrap();
+    assert!(gl.contains(".kat0_install_linux:"));
+    assert!(gl.contains(".kat0_install_macos:"));
+    assert!(gl.contains(".kat0_install_windows:"));
+    assert!(gl.contains("kat0_shard_linux:"));
+    assert!(gl.contains("kat0_shard_macos:"));
+    assert!(gl.contains("kat0_shard_windows:"));
+    assert!(gl.contains("kat0_merge_windows:"));
+    assert!(gl.contains("Get-FileHash -Path $archivePath -Algorithm SHA256"));
+    assert!(gl.contains("shasum -a 256 -c -"));
+
+    // Single-OS Windows with pinned SHA-256 is accepted.
+    let mut win_only = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+    win_only.target_os = vec![CiTargetOs::Windows];
+    win_only.binary_sha256 = Some("b".repeat(64));
+    let gh_win = export_ci_yaml(&doc, CiProvider::Github, &win_only).unwrap();
+    assert!(gh_win.contains("runs-on: windows-latest"));
+    assert!(gh_win.contains("$env:KAT0_SHA256"));
+    assert!(!gh_win.contains("if: runner.os =="));
+}
+
+#[test]
+fn auto_propagates_strict_digests_for_pinned_sandbox_and_service_workflows() {
+    let digest = format!("sha256:{}", "c".repeat(64));
+    let sandbox_toml = format!(
+        r#"
+schema_version = 1
+title = "Pinned Sandbox"
+
+[sandbox]
+backend = "podman"
+image = "docker.io/library/alpine:3.21"
+image_digest = "{digest}"
+
+[jobs.verify]
+title = "Verify"
+steps = [{{ id = "s1", title = "Step", command = ["echo", "ok"] }}]
+"#
+    );
+    let sandbox_doc = WorkflowDoc::parse_toml(&sandbox_toml).unwrap();
+    assert!(workflow_has_pinned_digests(&sandbox_doc));
+
+    let opts = CiExportOptions::new("kat0-pipeline.toml", "0.16.0");
+    let gh = export_ci_yaml(&sandbox_doc, CiProvider::Github, &opts).unwrap();
+    assert!(gh.contains("--strict-digests"));
+    let gl = export_ci_yaml(&sandbox_doc, CiProvider::Gitlab, &opts).unwrap();
+    assert!(gl.contains("--strict-digests"));
+
+    // Pinned service container digest also triggers --strict-digests automatically.
+    let svc_toml = format!(
+        r#"
+schema_version = 1
+title = "Pinned Service"
+
+[jobs.db_test]
+title = "DB Test"
+steps = [{{ id = "s1", title = "Step", command = ["echo", "ok"] }}]
+
+[jobs.db_test.services.redis]
+image = "docker.io/library/redis:7-alpine"
+image_digest = "{digest}"
+ports = [6379]
+"#
+    );
+    let svc_doc = WorkflowDoc::parse_toml(&svc_toml).unwrap();
+    assert!(workflow_has_pinned_digests(&svc_doc));
+    let gh_svc = export_ci_yaml(&svc_doc, CiProvider::Github, &opts).unwrap();
+    assert!(gh_svc.contains("--strict-digests"));
+
+    // Unpinned workflow does not emit --strict-digests unless explicitly requested.
+    let plain_doc = WorkflowDoc::parse_toml(&render_init_template(InitTemplate::Rust)).unwrap();
+    assert!(!workflow_has_pinned_digests(&plain_doc));
+    let gh_plain = export_ci_yaml(&plain_doc, CiProvider::Github, &opts).unwrap();
+    assert!(!gh_plain.contains("--strict-digests"));
+
+    let mut forced = opts;
+    forced.strict_digests = true;
+    let gh_forced = export_ci_yaml(&plain_doc, CiProvider::Github, &forced).unwrap();
+    assert!(gh_forced.contains("--strict-digests"));
+}
+
+#[test]
+fn preserves_exact_legacy_github_header_when_ci_section_omitted_or_empty() {
+    let opts = CiExportOptions::new("kat0-pipeline.toml", "0.17.1");
+    let expected_header = "\
+name: \"Demo Pipeline\"
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+";
+
+    let base_doc = WorkflowDoc::parse_toml(&minimal_workflow_toml("")).unwrap();
+    let base_yaml = export_ci_yaml(&base_doc, CiProvider::Github, &opts).unwrap();
+    assert!(base_yaml.contains(expected_header), "yaml:\n{base_yaml}");
+    assert!(!base_yaml.contains("\nconcurrency:\n"));
+
+    // Empty `[ci.github]` also preserves legacy triggers and omits concurrency.
+    let empty_gh_doc = WorkflowDoc::parse_toml(&minimal_workflow_toml("[ci.github]")).unwrap();
+    let empty_gh_yaml = export_ci_yaml(&empty_gh_doc, CiProvider::Github, &opts).unwrap();
+    assert_eq!(base_yaml, empty_gh_yaml);
+}
+
+#[test]
+fn renders_custom_github_triggers_individually_and_with_branches_and_pr_types() {
+    let opts = CiExportOptions::new("kat0-pipeline.toml", "0.17.1");
+
+    // 1. PR-gated + manual dispatch with push disabled, custom branches/types, and concurrency.
+    let pr_only_toml = minimal_workflow_toml(
+        r#"
+[ci.github.triggers]
+push = false
+workflow_dispatch = true
+
+[ci.github.triggers.pull_request]
+branches = ["trunk", "release/*"]
+types = ["opened", "synchronize", "reopened", "ready_for_review"]
+
+[ci.github.concurrency]
+group = "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+cancel_in_progress = true
+"#,
+    );
+    let doc = WorkflowDoc::parse_toml(&pr_only_toml).unwrap();
+    let yaml_a = export_ci_yaml(&doc, CiProvider::Github, &opts).unwrap();
+    let yaml_b = export_ci_yaml(&doc, CiProvider::Github, &opts).unwrap();
+    assert_eq!(yaml_a, yaml_b, "YAML export must be deterministic");
+
+    let expected_block = "\
+name: \"Demo Pipeline\"
+
+on:
+  pull_request:
+    branches: [trunk, \"release/*\"]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: \"${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+";
+    assert!(yaml_a.contains(expected_block), "yaml:\n{yaml_a}");
+    assert!(!yaml_a.contains("  push:\n"));
+
+    // 2. Push-only without branch filter matches all branches (no hardcoded branch names).
+    let push_all = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.github.triggers]
+push = true
+"#,
+    ))
+    .unwrap();
+    let yaml_push_all = export_ci_yaml(&push_all, CiProvider::Github, &opts).unwrap();
+    assert!(
+        yaml_push_all.contains("\non:\n  push:\n\npermissions:\n"),
+        "yaml:\n{yaml_push_all}"
+    );
+
+    // 3. Push with custom branches (including special YAML tokens safely quoted).
+    let push_custom = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.github.triggers.push]
+enabled = true
+branches = ["stable", "v[0-9]*", "!docs/**", "true", "1.0"]
+"#,
+    ))
+    .unwrap();
+    let yaml_push_custom = export_ci_yaml(&push_custom, CiProvider::Github, &opts).unwrap();
+    assert!(
+        yaml_push_custom.contains(
+            "\non:\n  push:\n    branches: [stable, \"v[0-9]*\", \"!docs/**\", \"true\", \"1.0\"]\n\npermissions:\n"
+        ),
+        "yaml:\n{yaml_push_custom}"
+    );
+
+    // 4. workflow_dispatch only (table syntax) + disabled push table retaining branches.
+    let dispatch_only = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.github.triggers.push]
+enabled = false
+branches = ["main"]
+
+[ci.github.triggers.pull_request]
+enabled = false
+branches = ["main"]
+types = ["opened"]
+
+[ci.github.triggers.workflow_dispatch]
+enabled = true
+"#,
+    ))
+    .unwrap();
+    let yaml_dispatch = export_ci_yaml(&dispatch_only, CiProvider::Github, &opts).unwrap();
+    assert!(
+        yaml_dispatch.contains("\non:\n  workflow_dispatch:\n\npermissions:\n"),
+        "yaml:\n{yaml_dispatch}"
+    );
+
+    // 5. Concurrency alone with default group (omitting `group`) and explicit `enabled = true`.
+    let conc_default_group = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.github.concurrency]
+enabled = true
+cancel_in_progress = true
+"#,
+    ))
+    .unwrap();
+    let yaml_conc_default = export_ci_yaml(&conc_default_group, CiProvider::Github, &opts).unwrap();
+    assert!(
+        yaml_conc_default.contains(
+            "\non:\n  push:\n    branches: [main, development]\n  pull_request:\n  workflow_dispatch:\n\nconcurrency:\n  group: \"${{ github.workflow }}-${{ github.ref }}\"\n  cancel-in-progress: true\n\npermissions:\n"
+        ),
+        "yaml:\n{yaml_conc_default}"
+    );
+
+    // 6. Concurrency with `enabled = false` omits the `concurrency:` block completely.
+    let conc_disabled = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.github.concurrency]
+enabled = false
+group = "ci-${{ github.ref }}"
+cancel_in_progress = true
+"#,
+    ))
+    .unwrap();
+    let yaml_conc_disabled = export_ci_yaml(&conc_disabled, CiProvider::Github, &opts).unwrap();
+    assert!(!yaml_conc_disabled.contains("\nconcurrency:\n"));
+
+    // 7. Inline-table trigger syntax + kebab-case `cancel-in-progress` alias.
+    let inline_tbl = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.github.triggers]
+push = false
+pull_request = { branches = ["main"], types = ["opened", "synchronize", "reopened"] }
+workflow_dispatch = true
+
+[ci.github.concurrency]
+cancel-in-progress = false
+"#,
+    ))
+    .unwrap();
+    let yaml_inline = export_ci_yaml(&inline_tbl, CiProvider::Github, &opts).unwrap();
+    assert!(
+        yaml_inline.contains(
+            "\non:\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened]\n  workflow_dispatch:\n\nconcurrency:\n  group: \"${{ github.workflow }}-${{ github.ref }}\"\n  cancel-in-progress: false\n\npermissions:\n"
+        ),
+        "yaml:\n{yaml_inline}"
+    );
+}
+
+#[test]
+fn supports_json_workflow_round_trip_for_ci_github_config() {
+    let toml_src = minimal_workflow_toml(
+        r#"
+[ci.github.triggers]
+workflow_dispatch = true
+
+[ci.github.triggers.push]
+branches = ["prod"]
+
+[ci.github.triggers.pull_request]
+branches = ["prod"]
+types = ["opened", "synchronize"]
+
+[ci.github.concurrency]
+group = "${{ github.workflow }}-${{ github.ref }}"
+cancel_in_progress = true
+"#,
+    );
+    let doc = WorkflowDoc::parse_toml(&toml_src).unwrap();
+    let json = serde_json::to_string(&doc).unwrap();
+    let parsed_json = WorkflowDoc::parse_json(&json).unwrap();
+    assert_eq!(doc, parsed_json);
+
+    let opts = CiExportOptions::new("kat0-pipeline.json", "0.17.1");
+    assert_eq!(
+        export_ci_yaml(&doc, CiProvider::Github, &opts).unwrap(),
+        export_ci_yaml(&parsed_json, CiProvider::Github, &opts).unwrap()
+    );
+}
+
+#[test]
+fn rejects_invalid_github_triggers_and_concurrency_configurations() {
+    let opts = CiExportOptions::new("kat0-pipeline.toml", "0.17.1");
+
+    let invalid_cases = [
+        // Empty triggers table -> zero events enabled.
+        "[ci.github.triggers]",
+        // Explicitly all disabled.
+        r#"
+[ci.github.triggers]
+push = false
+pull_request = false
+workflow_dispatch = false
+"#,
+        // Push disabled alone leaves zero triggers enabled.
+        r#"
+[ci.github.triggers]
+push = false
+"#,
+        // Empty branch name.
+        r#"
+[ci.github.triggers.push]
+branches = [""]
+"#,
+        // Surrounding whitespace in branch name.
+        r#"
+[ci.github.triggers.push]
+branches = [" main "]
+"#,
+        // Control character / newline injection in branch name.
+        r#"
+[ci.github.triggers.push]
+branches = ["main\n  evil: true"]
+"#,
+        // Duplicate branch filter.
+        r#"
+[ci.github.triggers.push]
+branches = ["main", "main"]
+"#,
+        // Invalid pull_request activity type.
+        r#"
+[ci.github.triggers.pull_request]
+types = ["opened", "not_a_real_event"]
+"#,
+        // Duplicate pull_request activity type.
+        r#"
+[ci.github.triggers.pull_request]
+types = ["opened", "opened"]
+"#,
+        // Invalid branch inside disabled trigger is still rejected.
+        r#"
+[ci.github.triggers]
+workflow_dispatch = true
+
+[ci.github.triggers.push]
+enabled = false
+branches = ["bad\nbranch"]
+"#,
+        // Empty concurrency group.
+        r#"
+[ci.github.concurrency]
+group = "   "
+cancel_in_progress = true
+"#,
+        // Newline injection in concurrency group.
+        r#"
+[ci.github.concurrency]
+group = "ci\npermissions: write-all"
+"#,
+        // Leading/trailing whitespace in concurrency group.
+        r#"
+[ci.github.concurrency]
+group = " ci-group "
+"#,
+        // Invalid group is still rejected even when concurrency is disabled.
+        r#"
+[ci.github.concurrency]
+enabled = false
+group = "bad\ngroup"
+"#,
+    ];
+
+    for (idx, snippet) in invalid_cases.iter().enumerate() {
+        let doc = WorkflowDoc::parse_toml(&minimal_workflow_toml(snippet))
+            .unwrap_or_else(|err| panic!("case {idx} should parse before validation: {err}"));
+        assert!(
+            export_ci_yaml(&doc, CiProvider::Github, &opts).is_err(),
+            "case {idx} should fail export_ci_yaml:\n{snippet}"
+        );
+        assert!(
+            doc.compile().is_err(),
+            "case {idx} should fail WorkflowDoc::compile:\n{snippet}"
+        );
+    }
+
+    // Unknown fields are rejected at deserialization time (`deny_unknown_fields`).
+    let unknown_field_cases = [
+        "[ci]\nunknown = true",
+        "[ci.github]\nunknown = true",
+        "[ci.github.triggers]\nschedule = true",
+        "[ci.github.triggers.push]\npaths = [\"src/**\"]",
+        "[ci.github.triggers.pull_request]\nunknown = 1",
+        "[ci.github.triggers.workflow_dispatch]\ninputs = \"bad\"",
+        "[ci.github.concurrency]\ngroup = \"g\"\nextra = true",
+    ];
+    for snippet in unknown_field_cases {
+        assert!(
+            WorkflowDoc::parse_toml(&minimal_workflow_toml(snippet)).is_err(),
+            "unknown field snippet should fail parse:\n{snippet}"
+        );
+    }
+
+    // Structural quota boundaries from protocol::limits.
+    let too_many_branches: Vec<String> = (0..=MAX_CI_TRIGGER_BRANCHES)
+        .map(|i| format!("\"b{i}\""))
+        .collect();
+    let over_branch_count = WorkflowDoc::parse_toml(&minimal_workflow_toml(&format!(
+        "[ci.github.triggers.push]\nbranches = [{}]",
+        too_many_branches.join(", ")
+    )))
+    .unwrap();
+    assert!(export_ci_yaml(&over_branch_count, CiProvider::Github, &opts).is_err());
+
+    let long_branch = "a".repeat(MAX_CI_BRANCH_BYTES + 1);
+    let over_branch_len = WorkflowDoc::parse_toml(&minimal_workflow_toml(&format!(
+        "[ci.github.triggers.push]\nbranches = [\"{long_branch}\"]"
+    )))
+    .unwrap();
+    assert!(export_ci_yaml(&over_branch_len, CiProvider::Github, &opts).is_err());
+
+    let too_many_types: Vec<&str> =
+        std::iter::repeat_n("\"opened\"", MAX_CI_PR_TYPES + 1).collect();
+    let over_types = WorkflowDoc::parse_toml(&minimal_workflow_toml(&format!(
+        "[ci.github.triggers.pull_request]\ntypes = [{}]",
+        too_many_types.join(", ")
+    )))
+    .unwrap();
+    assert!(export_ci_yaml(&over_types, CiProvider::Github, &opts).is_err());
+
+    let long_group = "g".repeat(MAX_CI_CONCURRENCY_GROUP_BYTES + 1);
+    let over_group_len = WorkflowDoc::parse_toml(&minimal_workflow_toml(&format!(
+        "[ci.github.concurrency]\ngroup = \"{long_group}\""
+    )))
+    .unwrap();
+    assert!(export_ci_yaml(&over_group_len, CiProvider::Github, &opts).is_err());
+}
+
+#[test]
+fn custom_github_ci_config_does_not_affect_gitlab_export_or_compiled_dag() {
+    let base_doc = WorkflowDoc::parse_toml(&minimal_workflow_toml("")).unwrap();
+    let custom_doc = WorkflowDoc::parse_toml(&minimal_workflow_toml(
+        r#"
+[ci.github.triggers]
+push = false
+workflow_dispatch = true
+
+[ci.github.triggers.pull_request]
+branches = ["main"]
+types = ["opened", "synchronize", "reopened"]
+
+[ci.github.concurrency]
+group = "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+cancel_in_progress = true
+"#,
+    ))
+    .unwrap();
+
+    let opts = CiExportOptions::new("kat0-pipeline.toml", "0.17.1");
+    let gl_base = export_ci_yaml(&base_doc, CiProvider::Gitlab, &opts).unwrap();
+    let gl_custom = export_ci_yaml(&custom_doc, CiProvider::Gitlab, &opts).unwrap();
+    assert_eq!(
+        gl_base, gl_custom,
+        "GitLab CI export must remain unaffected"
+    );
+
+    let compiled_base = base_doc.compile().unwrap();
+    let compiled_custom = custom_doc.compile().unwrap();
+    assert_eq!(
+        compiled_base.plan.definition(),
+        compiled_custom.plan.definition()
+    );
+    assert_eq!(compiled_base.jobs, compiled_custom.jobs);
+    assert_eq!(compiled_base.workers, compiled_custom.workers);
+    assert_eq!(compiled_base.fail_fast, compiled_custom.fail_fast);
+}

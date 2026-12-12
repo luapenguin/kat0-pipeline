@@ -157,3 +157,11 @@ pub const MAX_STEP_STDERR_EXCERPT_BYTES: usize = 4 * 1024;
 pub const MAX_SOURCE_FILE_BYTES: usize = 256;
 /// Maximum UTF-8 byte length for an ASCII hex [`crate::model::DiagnosticHint::last_passed_git_sha`].
 pub const MAX_GIT_SHA_BYTES: usize = 64;
+/// Maximum number of branch filters allowed on a single CI trigger event (`push` / `pull_request`).
+pub const MAX_CI_TRIGGER_BRANCHES: usize = 32;
+/// Maximum UTF-8 byte length of a single CI branch filter pattern.
+pub const MAX_CI_BRANCH_BYTES: usize = 128;
+/// Maximum number of `pull_request` activity types allowed in a CI trigger configuration.
+pub const MAX_CI_PR_TYPES: usize = 24;
+/// Maximum UTF-8 byte length of a CI `concurrency.group` expression.
+pub const MAX_CI_CONCURRENCY_GROUP_BYTES: usize = 256;

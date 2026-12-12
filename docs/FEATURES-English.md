@@ -91,7 +91,7 @@ Automatically audits native jobs (skipping hermetic sandboxed jobs) and flags ac
 
 ### 2.7 External Report Ingestion and CI Export
 - **Ingestion ([`engine/src/ingest.rs`](../engine/src/ingest.rs)):** converts up to `4 MiB` of reports from `cargo-nextest`/`libtest`, **JUnit XML** (zero-dependency XML 1.0 scanner with anti-XXE defense rejecting `<!DOCTYPE` and `<!ENTITY`), `pytest` JSON, and `vitest`/`jest` JSON into monotonic NDJSON v3 streams with `FailureKind` classification and source location metadata for diagnostics.
-- **CI export ([`engine/src/ci_export.rs`](../engine/src/ci_export.rs)):** generates thin workflows for **GitHub Actions** and **GitLab CI**, supporting multi-OS matrices (`linux`, `macos`, `windows`), SHA-256-verified binary downloads (`sha256sum`, `shasum -a 256`, `Get-FileHash`), automatic `--strict-digests` propagation, optional portability checks, sharding + artifact merging, and drift checks (`--check`).
+- **CI export ([`engine/src/ci_export/`](../engine/src/ci_export/mod.rs)):** generates thin workflows for **GitHub Actions** and **GitLab CI**, supporting declarative GitHub Actions triggers (`[ci.github.triggers]` for `push`, `pull_request` with `branches`/`types`, and `workflow_dispatch`) and workflow concurrency (`[ci.github.concurrency]` with `enabled`, optional `group` defaulting to `${{ github.workflow }}-${{ github.ref }}`, and `cancel_in_progress`), multi-OS matrices (`linux`, `macos`, `windows`), SHA-256-verified binary downloads (`sha256sum`, `shasum -a 256`, `Get-FileHash`), automatic `--strict-digests` propagation, optional portability checks, sharding + artifact merging, and drift checks (`--check`).
 - **`init` templates:** `rust`, `playwright-e2e`, `monorepo-shard-merge`, and `ephemeral-sandbox`.
 
 ---
