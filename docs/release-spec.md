@@ -68,10 +68,13 @@ target/kat0-release/
 
 ### Reglas del contrato
 
-1. **`xtask release clean`** (primer paso de `jobs.version`): elimina únicamente `dist/`, `release-notes.md` y `reports/tool-versions.json`; **nunca** toca `local-runs/` ni subdirectorios de reportes de `exec`. *(Un futuro `xtask release clean --runs` purgará `local-runs/` solo de forma explícita.)*
-2. **Integridad entre jobs:** `build` escribe cada archive y su `.sha256` (`<64-hex>  <basename>\n`, compatible con `sha256sum -c` y `shasum -a 256 -c`) con `sync_all()` + `persist_noclobber`. `gate` comprueba cada `.sha256` contra su archive antes de escribir `SHA256SUMS.txt` y falla ante archivos huérfanos o de otra versión en `dist/`.
-3. **Aislamiento de `--output-dir`:** en local se usa `--report-dir target/kat0-release/local-runs`; en CI cada job escribe en su propio subdirectorio vacío `target/kat0-release/reports/<fase>`.
-4. **Transporte puro en CI:** `upload-artifact` / `download-artifact` preservan exactamente estas rutas; los jobs de publicación solo leen `dist/` y `release-notes.md` desde artifacts del mismo run (sin cachés).
+1. **`xtask release clean [--runs]`** (primer paso de `jobs.version`): elimina únicamente `dist/`, `release-notes.md` y `reports/tool-versions.json`; **nunca** toca `local-runs/` ni subdirectorios de reportes de `exec` salvo que se invoque explícitamente `xtask release clean --runs`.
+2. **Pinning de sub-workflows (`xtask release lock [--check]`):** sincroniza y verifica `.kat0/workflows.lock` con los SHA-256 de todos los sub-workflows bajo `workflows/release-*.toml`, `workflows/github/*.toml` y `workflows/gitlab/*.toml`.
+3. **Backend GitLab CI (`xtask release publish-gitlab` + `workflows/gitlab/release-publish.toml`):** sube `dist/*` y `SHA256SUMS.txt` al GitLab Generic Package Registry (pasando el token por archivo `--config` `0600`, nunca en `argv`), verifica cada archivo subido por SHA-256 round-trip, respeta `[ci.release].publish_crates` consultando el sparse index y crea el GitLab Release con enlaces permanentes mediante `glab release create`.
+4. **Release Adapters externos (`[adapters.<name>]` + `xtask release adapter-rpc`):** manifiesto de dominio `release_publisher_adapter_manifest()` y `validate_release_adapter_capabilities()` (`ExecProcess`, `NetworkHttp`, `ReadWorkspace`) con verificación SHA-256 y RPC JSON-line acotado (`<= 64 KiB`); ver guía en [`docs/RELEASE-ADOPTION.md`](./RELEASE-ADOPTION.md).
+5. **Integridad entre jobs:** `build` escribe cada archive y su `.sha256` (`<64-hex>  <basename>\n`, compatible con `sha256sum -c` y `shasum -a 256 -c`) con `sync_all()` + `persist_noclobber`. `gate` comprueba cada `.sha256` contra su archive antes de escribir `SHA256SUMS.txt` y falla ante archivos huérfanos o de otra versión en `dist/`.
+6. **Aislamiento de `--output-dir`:** en local se usa `--report-dir target/kat0-release/local-runs`; en CI cada job escribe en su propio subdirectorio vacío `target/kat0-release/reports/<fase>`.
+7. **Transporte puro en CI:** `upload-artifact` / `download-artifact` preservan exactamente estas rutas; los jobs de publicación solo leen `dist/` y `release-notes.md` desde artifacts del mismo run (sin cachés).
 
 ---
 
@@ -82,10 +85,10 @@ Todo `struct` deserializable nuevo lleva `#[serde(deny_unknown_fields)]`:
 - **`GithubPushTrigger` (`engine/src/ci_export/config.rs`):** añadir `tags: Vec<String>`, validado y emitido inmediatamente en `render_github_triggers` para `export-ci` y `export-release`.
 - **`WorkflowCiConfig`:** añadir `release: Option<ReleaseCiConfig>` y `action_pins: Option<ActionPinsConfig>` bajo `[ci.github]`.
 - **Validaciones obligatorias:**
-  - `publish_github` / `publish_crates`: booleanos ortogonales (ambos `true` por defecto para 100 % retrocompatibilidad), permitiendo habilitar **solo GitHub Releases**, **solo crates.io**, **ambos a la vez** o solo pre-release (`false`/`false`).
+  - `publish_github` / `publish_gitlab` / `publish_crates`: booleanos ortogonales e independientes (todos `true` por defecto para 100 % retrocompatibilidad), permitiendo habilitar por proveedor **solo GitHub Releases**, **solo GitLab Releases**, **solo crates.io**, **ambos canales** o solo pre-release (`false`).
   - `cross_apt`: Debian Policy §5.6.1 (`^[a-z0-9][a-z0-9+.-]+$`, longitud `2..=64` bytes).
   - `kat0_digests`: 64 hex minúsculas (`validate_sha256_hex`).
-  - `workflows`: rutas POSIX relativas seguras (`validate_safe_rel_path`); `publish_draft` y `promote` son obligatorios solo cuando `publish_github = true`, y `publish_crates` solo cuando `publish_crates = true`.
+  - `workflows`: rutas POSIX relativas seguras (`validate_safe_rel_path`); `publish_draft` y `promote` (`workflows/github/...`) son obligatorios solo cuando `publish_github = true`, `publish_gitlab` (`workflows/gitlab/release-publish.toml`) solo cuando `publish_gitlab = true`, y `publish_crates` solo cuando `publish_crates = true`.
   - `targets`: no vacío, triples únicos y válidos, `archive` en `tar.gz | zip`, `os` en `linux | macos | windows`.
   - `action_pins`: SHA-1 completo de 40 hex minúsculas.
 
@@ -129,6 +132,7 @@ cancel_in_progress = false            # nunca cancelar un release en curso
 provider_environment = "release"
 kat0_from = "source"                  # "release" (default general) | "source" (dogfooding)
 publish_github = true                 # true (default) | false — habilita publish-draft + promote en GitHub
+publish_gitlab = false                # true (default) | false — habilita release_publish_gitlab en GitLab
 publish_crates = true                 # true (default) | false — habilita publish-crates en crates.io
 crates_auth = "oidc"                  # "oidc" (recomendado) | "token" (fallback; usado si publish_crates = true)
 publish_on_tag_prefix = "v"
@@ -145,9 +149,10 @@ publish_on_tag_prefix = "v"
 verify = "workflows/release-verify.toml"
 build = "workflows/release-build.toml"
 gate = "workflows/release-gate.toml"
-publish_draft = "workflows/release-publish-draft.toml"
+publish_draft = "workflows/github/release-publish-draft.toml"
+promote = "workflows/github/release-promote.toml"
 publish_crates = "workflows/release-publish-crates.toml"
-promote = "workflows/release-promote.toml"
+# publish_gitlab = "workflows/gitlab/release-publish.toml"   # cuando publish_gitlab = true
 
 [[ci.release.targets]]
 triple = "x86_64-unknown-linux-gnu"
@@ -465,12 +470,11 @@ jobs:
 
 ### 6.3 Reglas del generador
 
-- **Canales de publicación componibles (`publish_github` / `publish_crates`):**
-  - `publish_github = true, publish_crates = false` → emite `publish-draft → promote` (sin `publish-crates` ni `id-token: write`).
-  - `publish_github = false, publish_crates = true` → emite `publish-crates` tras `gate` (sin `publish-draft`/`promote` ni `contents: write`), usando `rust-lang/crates-io-auth-action@<sha>` en modo `oidc` o `secrets.CARGO_REGISTRY_TOKEN` en modo `token`.
-  - `publish_github = true, publish_crates = true` → emite la cadena completa `publish-draft → publish-crates → promote`.
-  - `publish_github = false, publish_crates = false` → emite solo `verify → build → gate`.
-- **Actions fijadas por SHA-1 completo (40 hex)** con comentario de versión (`# v5`) en `engine/src/ci_export/actions_pins.rs` (incluyendo `taiki-e/install-action` para `cargo-deny`, compartidas con `export-ci`) + overrides validados bajo `[ci.github.action_pins]`.
+- **Modularidad por proveedor (`engine/src/ci_export/{github,gitlab}/`):** cada proveedor mantiene aislados sus renderers de CI/release y pins (`github/actions_pins.rs`, `github/ci.rs`, `github/release.rs`, `gitlab/ci.rs`, `gitlab/release.rs`).
+- **Canales de publicación independientes (`publish_github` / `publish_gitlab` / `publish_crates`):**
+  - **GitHub (`--github`):** solo GitHub (`publish-draft → promote`), solo crates.io (`publish-crates`), ambos (`publish-draft → publish-crates → promote`), o solo pre-release (`verify → build → gate`).
+  - **GitLab (`--gitlab`):** solo GitLab (`release_publish_gitlab`), solo crates.io (`release_publish_crates`), ambos (`release_publish_crates → release_publish_gitlab`), o solo pre-release (`verify → build → gate`).
+- **Actions fijadas por SHA-1 completo (40 hex)** con comentario de versión (`# v5`) en `engine/src/ci_export/github/actions_pins.rs` (incluyendo `taiki-e/install-action` para `cargo-deny`, compartidas con `export-ci`) + overrides validados bajo `[ci.github.action_pins]`.
 - **`--workspace-root .`** en toda invocación a sub-workflows bajo `workflows/`.
 - **Tokens confinados al `env:` del step `exec`** tras compilar `xtask` en un paso previo sin secretos.
 - **Sin cachés compartidas con PRs** ni cachés en publicación; los re-runs consumen únicamente artifacts del mismo run.

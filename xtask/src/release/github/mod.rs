@@ -12,22 +12,23 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use kat0_pipeline_engine::{WorkflowDoc, ci_export::release_layout, validate_sha256_hex};
+use kat0_pipeline_engine::validate_sha256_hex;
 use serde::Deserialize;
 
 use crate::ci::PUBLISHABLE_CRATES;
 
 use super::{
     command::{CommandOutput, CommandRunner, SystemCommandRunner, format_command_failure},
+    crates::sparse_index::{self, CrateIndexStatus, DEFAULT_INDEX_RETRY_DELAYS},
     model::{
-        ReleasePaths, ReleaseResult, parse_checksum_line, read_workspace_version, sha256_file_hex,
+        ReleasePaths, ReleaseResult, load_verified_expected_assets, path_utf8,
+        read_workspace_version, resolve_require_crates_published, sha256_file_hex,
+        verify_regular_nonempty_file,
     },
-    sparse_index::{self, CrateIndexStatus, DEFAULT_INDEX_RETRY_DELAYS},
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -277,84 +278,6 @@ pub(super) fn promote_with(
     Ok(())
 }
 
-/// Reads `[ci.release].publish_crates` from `<workspace_root>/release.toml`.
-/// Defaults fail-closed to `true` when `release.toml` or `[ci.release]` is absent.
-fn resolve_require_crates_published(paths: &ReleasePaths) -> ReleaseResult<bool> {
-    let release_toml = paths.workspace_root().join("release.toml");
-    let meta = match fs::symlink_metadata(&release_toml) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(err) => {
-            return Err(format!("Failed to access {}: {err}", release_toml.display()).into());
-        }
-    };
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "Refusing symlink for release.toml: {}",
-            release_toml.display()
-        )
-        .into());
-    }
-    let raw = fs::read_to_string(&release_toml)
-        .map_err(|err| format!("Failed to read {}: {err}", release_toml.display()))?;
-    let doc = WorkflowDoc::parse_toml(&raw)
-        .map_err(|err| format!("Failed to parse {}: {err}", release_toml.display()))?;
-    if let Some(ci) = &doc.ci {
-        ci.validate()
-            .map_err(|err| format!("Invalid [ci] in {}: {err}", release_toml.display()))?;
-        if let Some(release_cfg) = &ci.release {
-            return Ok(release_cfg.publish_crates);
-        }
-    }
-    Ok(true)
-}
-
-/// Loads `dist/SHA256SUMS.txt`, validates every local file's SHA-256 digest on disk, and returns
-/// the full expected remote asset digest map (all listed archives plus `SHA256SUMS.txt` itself).
-fn load_verified_expected_assets(paths: &ReleasePaths) -> ReleaseResult<BTreeMap<String, String>> {
-    let sums_path = paths.sha256sums_path();
-    verify_regular_nonempty_file(&sums_path, "SHA256SUMS.txt")?;
-    let raw = fs::read_to_string(&sums_path)
-        .map_err(|err| format!("Failed to read {}: {err}", sums_path.display()))?;
-
-    let dist_dir = paths.dist_dir();
-    let mut expected = BTreeMap::new();
-    for line in raw.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let (expected_hex, filename) = parse_checksum_line(line)?;
-        if filename == release_layout::RELEASE_SHA256SUMS_FILE {
-            return Err("SHA256SUMS.txt must not list itself as an archive entry".into());
-        }
-        if expected.contains_key(&filename) {
-            return Err(format!("Duplicate asset {filename:?} in SHA256SUMS.txt").into());
-        }
-        let local_path = dist_dir.join(&filename);
-        verify_regular_nonempty_file(&local_path, &filename)?;
-        let actual_hex = sha256_file_hex(&local_path)?;
-        if actual_hex != expected_hex {
-            return Err(format!(
-                "Local SHA-256 mismatch for {filename}: SHA256SUMS.txt expects {expected_hex}, disk has {actual_hex}"
-            )
-            .into());
-        }
-        expected.insert(filename, expected_hex);
-    }
-
-    if expected.is_empty() {
-        return Err(format!(
-            "{} contains no release archive entries",
-            sums_path.display()
-        )
-        .into());
-    }
-
-    let sums_hex = sha256_file_hex(&sums_path)?;
-    expected.insert(release_layout::RELEASE_SHA256SUMS_FILE.to_owned(), sums_hex);
-    Ok(expected)
-}
-
 fn fetch_github_release(
     runner: &dyn CommandRunner,
     cwd: &Path,
@@ -505,31 +428,11 @@ fn parse_github_asset_digest(raw: Option<&str>, asset_name: &str) -> ReleaseResu
     Ok(Some(normalized))
 }
 
-fn verify_regular_nonempty_file(path: &Path, label: &str) -> ReleaseResult {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| format!("Required {label} missing at {}: {err}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("Refusing symlink for {label}: {}", path.display()).into());
-    }
-    if !meta.is_file() {
-        return Err(format!("Expected regular file for {label}: {}", path.display()).into());
-    }
-    if meta.len() == 0 {
-        return Err(format!("Required {label} is empty: {}", path.display()).into());
-    }
-    Ok(())
-}
-
-fn path_utf8(path: &Path) -> ReleaseResult<&str> {
-    path.to_str()
-        .ok_or_else(|| format!("Path is not valid UTF-8: {}", path.display()).into())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::{cell::RefCell, fs};
 
-    use kat0_pipeline_engine::sha256;
+    use kat0_pipeline_engine::{ci_export::release_layout, sha256};
 
     use super::*;
 
@@ -934,14 +837,15 @@ title = "GitHub-Only Release"
 
 [ci.release]
 publish_github = true
+publish_gitlab = false
 publish_crates = false
 
 [ci.release.workflows]
 verify = "workflows/release-verify.toml"
 build = "workflows/release-build.toml"
 gate = "workflows/release-gate.toml"
-publish_draft = "workflows/release-publish-draft.toml"
-promote = "workflows/release-promote.toml"
+publish_draft = "workflows/github/release-publish-draft.toml"
+promote = "workflows/github/release-promote.toml"
 
 [[ci.release.targets]]
 triple = "x86_64-unknown-linux-gnu"

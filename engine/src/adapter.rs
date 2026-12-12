@@ -547,6 +547,80 @@ pub fn builtin_http_manifest() -> AdapterManifest {
     }
 }
 
+/// Returns the canonical manifest for workspace-pinned external release publisher adapters
+/// (`[adapters.<name>]`).
+///
+/// Enforces the exact capability allowlist (`ExecProcess`, `NetworkHttp`, `ReadWorkspace`) and
+/// typed `action` / optional `provider` inputs for delegating publication to `gh`, `glab`, or
+/// `cargo`.
+pub fn release_publisher_adapter_manifest() -> AdapterManifest {
+    AdapterManifest {
+        schema_version: ADAPTER_MANIFEST_SCHEMA_VERSION,
+        name: "release-publisher".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        description:
+            "Workspace-pinned external release publication adapter delegating to gh, glab, or cargo"
+                .to_owned(),
+        capabilities: BTreeSet::from([
+            AdapterCapability::ExecProcess,
+            AdapterCapability::NetworkHttp,
+            AdapterCapability::ReadWorkspace,
+        ]),
+        inputs: vec![
+            AdapterInputSchema {
+                name: "action".to_owned(),
+                kind: AdapterInputType::Enum,
+                values: vec![
+                    "publish-draft".to_owned(),
+                    "promote".to_owned(),
+                    "publish-crates".to_owned(),
+                    "publish-gitlab".to_owned(),
+                ],
+                required: true,
+                default: None,
+                description: "Idempotent release publication action to execute".to_owned(),
+            },
+            AdapterInputSchema {
+                name: "provider".to_owned(),
+                kind: AdapterInputType::Enum,
+                values: vec![
+                    "github".to_owned(),
+                    "gitlab".to_owned(),
+                    "crates".to_owned(),
+                ],
+                required: false,
+                default: None,
+                description: "Optional explicit provider guard matching `action`".to_owned(),
+            },
+        ],
+        sha256: None,
+    }
+}
+
+/// Validates that an external release publisher adapter's granted capability set matches the
+/// allowed least-privilege set (`ExecProcess`, `NetworkHttp`, `ReadWorkspace`) with no missing
+/// required capabilities and no disallowed extra capabilities.
+pub fn validate_release_adapter_capabilities(
+    granted: &BTreeSet<AdapterCapability>,
+) -> Result<(), EngineError> {
+    let required = release_publisher_adapter_manifest().capabilities;
+    for cap in &required {
+        if !granted.contains(cap) {
+            return Err(EngineError::new(format!(
+                "Release publisher adapter is missing required capability {cap:?}"
+            )));
+        }
+    }
+    for cap in granted {
+        if !required.contains(cap) {
+            return Err(EngineError::new(format!(
+                "Release publisher adapter declares disallowed extra capability {cap:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Looks up a built-in adapter manifest by name (`exec`, `ndjson`, `http`).
 pub fn builtin_adapter_manifest(name: &str) -> Option<AdapterManifest> {
     match name {
@@ -663,5 +737,21 @@ mod tests {
         // Non-terminal response status must be rejected.
         let bad_resp = r#"{"schema_version":1,"status":"running"}"#;
         assert!(AdapterResponse::decode_line(bad_resp).is_err());
+
+        // Release publisher adapter contract: exact allowlist and typed action inputs.
+        let rel_manifest = release_publisher_adapter_manifest();
+        rel_manifest.validate().unwrap();
+        validate_release_adapter_capabilities(&rel_manifest.capabilities).unwrap();
+        let mut missing_cap = rel_manifest.capabilities.clone();
+        missing_cap.remove(&AdapterCapability::NetworkHttp);
+        assert!(validate_release_adapter_capabilities(&missing_cap).is_err());
+        let mut extra_cap = rel_manifest.capabilities.clone();
+        extra_cap.insert(AdapterCapability::BrowserAutomation);
+        assert!(validate_release_adapter_capabilities(&extra_cap).is_err());
+
+        let valid_inputs = BTreeMap::from([("action".into(), "publish-gitlab".into())]);
+        assert!(rel_manifest.resolve_inputs(&valid_inputs).is_ok());
+        let bad_inputs = BTreeMap::from([("action".into(), "arbitrary-shell".into())]);
+        assert!(rel_manifest.resolve_inputs(&bad_inputs).is_err());
     }
 }

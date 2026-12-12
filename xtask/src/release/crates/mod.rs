@@ -3,17 +3,19 @@
 //! Idempotent workspace crates.io publisher with `--locked --no-verify`, sparse index pre-check,
 //! OIDC expiry diagnostics, and a bounded per-crate fallback when resuming partial publishes.
 
+pub(super) mod sparse_index;
+
 use std::{path::Path, thread, time::Duration};
 
 use crate::ci::PUBLISHABLE_CRATES;
 
+use self::sparse_index::{CrateIndexStatus, DEFAULT_INDEX_RETRY_DELAYS};
 use super::{
     command::{
         CommandOutput, CommandRunner, SystemCommandRunner, format_command_failure,
         redact_sensitive_env,
     },
     model::{ReleasePaths, ReleaseResult, read_workspace_version},
-    sparse_index::{self, CrateIndexStatus, DEFAULT_INDEX_RETRY_DELAYS},
 };
 
 /// Maximum sparse-index wait budget per crate in the sequential fallback: 48 * 5s = 240s.

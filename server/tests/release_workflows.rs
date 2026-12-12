@@ -283,16 +283,16 @@ fn repo_root() -> TestResult<PathBuf> {
         .ok_or_else(|| "CARGO_MANIFEST_DIR has no parent workspace root".into())
 }
 
-/// Contract Tests 1–5 (PR 1B + Stage 2):
-/// 1. `release.toml` and all 6 `workflows/release-*.toml` parse and validate cleanly against
-///    `WorkflowDoc` and `[ci.release]`.
+/// Contract Tests 1–5 (PR 1B + Stage 2 + Stage 5):
+/// 1. `release.toml` and all 7 release sub-workflows (`workflows/release-*.toml`, `workflows/github/*`,
+///    `workflows/gitlab/*`) parse and validate cleanly against `WorkflowDoc` and `[ci.release]`.
 /// 2. Expanding `uses` on `release.toml` compiles a valid `DagPlan` preserving `verify -> build -> gate`.
 /// 3. Zero expanded jobs in `release.toml` declare any `secrets` (structural local-publish guard).
-/// 4. Every job in all 6 sub-workflows declares an explicit `timeout_ms` (`publish-crates <= 1_200_000`).
-/// 5. The 3 publication sub-workflows NEVER invoke `cargo` (only precompiled `target/debug/xtask`)
-///    and declare their exact expected secrets (`GH_TOKEN` / `CARGO_REGISTRY_TOKEN`).
+/// 4. Every job in all 7 sub-workflows declares an explicit `timeout_ms` (`publish-crates <= 1_200_000`).
+/// 5. All 4 publication sub-workflows NEVER invoke `cargo` (only precompiled `target/debug/xtask`)
+///    and declare their exact expected secrets (`GH_TOKEN` / `GITLAB_TOKEN` / `CARGO_REGISTRY_TOKEN`).
 #[test]
-fn contract_1_to_5_release_toml_and_all_six_subworkflows() -> TestResult {
+fn contract_1_to_5_release_toml_and_all_release_subworkflows() -> TestResult {
     let root = repo_root()?;
     let release_toml_path = root.join("release.toml");
     let release_raw = fs::read_to_string(&release_toml_path)?;
@@ -324,6 +324,11 @@ fn contract_1_to_5_release_toml_and_all_six_subworkflows() -> TestResult {
         .promote
         .as_deref()
         .ok_or("release.toml must declare [ci.release.workflows].promote")?;
+    let publish_gitlab_path = release_cfg
+        .workflows
+        .publish_gitlab
+        .as_deref()
+        .unwrap_or("workflows/gitlab/release-publish.toml");
 
     let all_sub_workflows = [
         release_cfg.workflows.verify.as_str(),
@@ -332,9 +337,10 @@ fn contract_1_to_5_release_toml_and_all_six_subworkflows() -> TestResult {
         publish_draft_path,
         publish_crates_path,
         promote_path,
+        publish_gitlab_path,
     ];
 
-    // Contract 1 & 4: all 6 sub-workflows parse, compile standalone, and set `timeout_ms` on every job.
+    // Contract 1 & 4: all 7 sub-workflows parse, compile standalone, and set `timeout_ms` on every job.
     for rel_path in all_sub_workflows {
         let raw = fs::read_to_string(root.join(rel_path))?;
         let sub_doc = WorkflowDoc::parse_toml(&raw)?;
@@ -355,7 +361,7 @@ fn contract_1_to_5_release_toml_and_all_six_subworkflows() -> TestResult {
         }
         sub_doc.compile()?;
 
-        // Verify `kat0-pipeline check --workspace-root . <sub-workflow>` succeeds for all 6.
+        // Verify `kat0-pipeline check --workspace-root . <sub-workflow>` succeeds for all 7.
         let check = Command::new(kat0_bin())
             .current_dir(&root)
             .args(["check", "--workspace-root", ".", rel_path])
@@ -367,7 +373,7 @@ fn contract_1_to_5_release_toml_and_all_six_subworkflows() -> TestResult {
         );
     }
 
-    // Contract 5: the 3 publication sub-workflows NEVER invoke `cargo`, invoke ONLY precompiled
+    // Contract 5: all 4 publication sub-workflows NEVER invoke `cargo`, invoke ONLY precompiled
     // `target/debug/xtask`, and declare the required secrets.
     let publish_expectations = [
         (publish_draft_path, "publish-draft", "GH_TOKEN"),
@@ -377,6 +383,7 @@ fn contract_1_to_5_release_toml_and_all_six_subworkflows() -> TestResult {
             "CARGO_REGISTRY_TOKEN",
         ),
         (promote_path, "promote", "GH_TOKEN"),
+        (publish_gitlab_path, "publish-gitlab", "GITLAB_TOKEN"),
     ];
     for (rel_path, expected_action, expected_secret) in publish_expectations {
         let raw = fs::read_to_string(root.join(rel_path))?;
@@ -685,8 +692,8 @@ fn github_release_yml_matches_export_release_and_enforces_security_guards() -> T
     assert!(yaml.contains("workflows/release-build.toml"));
     assert!(yaml.contains("workflows/release-gate.toml"));
     if release_cfg.publish_github {
-        assert!(yaml.contains("workflows/release-publish-draft.toml"));
-        assert!(yaml.contains("workflows/release-promote.toml"));
+        assert!(yaml.contains("workflows/github/release-publish-draft.toml"));
+        assert!(yaml.contains("workflows/github/release-promote.toml"));
         expected_publish_jobs += 2;
     }
     if release_cfg.publish_crates {
@@ -733,6 +740,170 @@ fn github_release_yml_matches_export_release_and_enforces_security_guards() -> T
     assert_eq!(
         dual_yaml.matches("cargo build --locked -p xtask").count(),
         3
+    );
+
+    // 3. Also verify GitLab CI backend export from the real release.toml (GitLab + crates.io).
+    let mut gitlab_doc = both_doc;
+    if let Some(rel) = gitlab_doc.ci.as_mut().and_then(|ci| ci.release.as_mut()) {
+        rel.publish_github = false;
+        rel.publish_gitlab = true;
+        rel.publish_crates = true;
+        rel.workflows.publish_gitlab = Some("workflows/gitlab/release-publish.toml".to_owned());
+    }
+    let gitlab_yaml = export_release_yaml(&gitlab_doc, CiProvider::Gitlab, &opts)?;
+    assert!(gitlab_yaml.starts_with(GENERATED_RELEASE_CI_HEADER));
+    assert!(gitlab_yaml.contains("workflows/gitlab/release-publish.toml"));
+    assert!(gitlab_yaml.contains("workflows/release-publish-crates.toml"));
+    assert!(gitlab_yaml.contains("\nrelease_publish_gitlab:\n"));
+    assert!(gitlab_yaml.contains("\nrelease_publish_crates:\n"));
+    assert!(gitlab_yaml.contains("cargo build --locked -p xtask"));
+    Ok(())
+}
+
+/// Stage 5 External Release Adapter E2E Contract:
+/// - Workspace-pinned external adapter (`[adapters.release]`) with exact SHA-256 and
+///   `capabilities = ["exec_process", "network_http", "read_workspace"]` receives a valid bounded
+///   JSON-line `AdapterRequest`, returns a valid `AdapterResponse`, and propagates `outputs` to
+///   downstream jobs.
+/// - Tampering with the adapter binary after pinning causes `kat0-pipeline exec` to fail closed
+///   before spawning the executable.
+#[test]
+fn external_release_adapter_verifies_sha256_capabilities_and_rpc_outputs() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let tools_dir = root.join("tools");
+    fs::create_dir_all(&tools_dir)?;
+
+    let marker_file = root.join("adapter-executed.marker");
+    let request_capture = root.join("adapter-request.json");
+    let marker_arg = path_utf8(&marker_file)?;
+    let capture_arg = path_utf8(&request_capture)?;
+
+    #[cfg(not(windows))]
+    let (adapter_rel, adapter_path, script_body) = {
+        let rel = "tools/release-adapter.sh";
+        let path = root.join(rel);
+        let body = format!(
+            "#!/bin/sh\nset -eu\nread -r req\nprintf '%s\\n' \"$req\" > '{capture_arg}'\nprintf 'ran\\n' > '{marker_arg}'\nprintf '{{\"schema_version\":1,\"status\":\"passed\",\"outputs\":{{\"action\":\"publish-gitlab\",\"provider\":\"gitlab\"}}}}\\n'\n"
+        );
+        (rel, path, body)
+    };
+    #[cfg(windows)]
+    let (adapter_rel, adapter_path, script_body) = {
+        let rel = "tools/release-adapter.cmd";
+        let path = root.join(rel);
+        let body = format!(
+            "@echo off\r\nset /p req=\r\necho %req%>\"{capture_arg}\"\r\necho ran>\"{marker_arg}\"\r\necho {{\"schema_version\":1,\"status\":\"passed\",\"outputs\":{{\"action\":\"publish-gitlab\",\"provider\":\"gitlab\"}}}}\r\n"
+        );
+        (rel, path, body)
+    };
+
+    fs::write(&adapter_path, &script_body)?;
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut perms = fs::metadata(&adapter_path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&adapter_path, perms)?;
+    }
+
+    let pinned_sha = kat0_pipeline_engine::sha256::hex_prefix(script_body.as_bytes(), 32);
+    let workflow_path = root.join("adapter-release.toml");
+    fs::write(
+        &workflow_path,
+        format!(
+            r#"
+schema_version = 1
+title = "External Release Adapter E2E"
+
+[adapters.release]
+path = "{adapter_rel}"
+sha256 = "{pinned_sha}"
+capabilities = ["exec_process", "network_http", "read_workspace"]
+
+[jobs.publish]
+title = "Publish via pinned release adapter"
+stage = "Publish"
+timeout_ms = 60000
+steps = [
+  {{ id = "publish-gitlab", title = "Invoke release adapter", adapter = "release", with = {{ action = "publish-gitlab", provider = "gitlab" }} }},
+]
+
+[jobs.verify_outputs]
+title = "Verify downstream output propagation"
+stage = "Verify"
+needs = ["publish"]
+if = "needs.publish.outputs.action == 'publish-gitlab' && needs.publish.outputs.provider == 'gitlab'"
+timeout_ms = 60000
+steps = [
+  {{ id = "confirm", title = "Confirm outputs", run = "echo adapter-ok" }},
+]
+"#
+        ),
+    )?;
+
+    // 1. Valid pinned SHA-256 executes cleanly and propagates outputs.
+    let ok_out = root.join("out-ok");
+    let ok_run = Command::new(kat0_bin())
+        .current_dir(root)
+        .args([
+            "exec",
+            "--no-html",
+            "--output-dir",
+            path_utf8(&ok_out)?,
+            "adapter-release.toml",
+        ])
+        .output()?;
+    assert!(
+        ok_run.status.success(),
+        "Pinned release adapter exec failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_run.stdout),
+        String::from_utf8_lossy(&ok_run.stderr)
+    );
+    assert!(
+        marker_file.is_file(),
+        "Expected pinned release adapter to execute"
+    );
+    let captured_req = fs::read_to_string(&request_capture)?;
+    let decoded = kat0_pipeline_engine::AdapterRequest::decode_line(captured_req.trim())?;
+    assert_eq!(decoded.adapter, "release");
+    assert_eq!(
+        decoded.inputs.get("action").map(String::as_str),
+        Some("publish-gitlab")
+    );
+    assert_eq!(
+        decoded.inputs.get("provider").map(String::as_str),
+        Some("gitlab")
+    );
+    kat0_pipeline_engine::validate_release_adapter_capabilities(&decoded.capabilities)?;
+
+    // 2. Tampering the adapter file invalidates the SHA-256 pin and blocks execution fail-closed.
+    fs::remove_file(&marker_file)?;
+    fs::write(&adapter_path, format!("{script_body}\n# tampered\n"))?;
+    let tampered_out = root.join("out-tampered");
+    let tampered_run = Command::new(kat0_bin())
+        .current_dir(root)
+        .args([
+            "exec",
+            "--no-html",
+            "--output-dir",
+            path_utf8(&tampered_out)?,
+            "adapter-release.toml",
+        ])
+        .output()?;
+    assert!(
+        !tampered_run.status.success(),
+        "Tampered external release adapter must be rejected fail-closed"
+    );
+    assert!(
+        !marker_file.exists(),
+        "Tampered external release adapter must NEVER be spawned"
+    );
+    let tampered_stderr = String::from_utf8_lossy(&tampered_run.stderr);
+    assert!(
+        tampered_stderr.contains("SHA-256") || tampered_stderr.contains("Refusing"),
+        "Expected clear SHA-256 rejection in stderr, got: {tampered_stderr:?}"
     );
     Ok(())
 }
