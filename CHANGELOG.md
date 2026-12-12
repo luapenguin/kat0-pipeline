@@ -6,7 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-## [0.18.0] - 2026-12-12
+
+## [0.19.0] - 2026-12-12
 
 ### Added
 
@@ -15,12 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kat0-pipeline-engine`:
   - Added `GithubPushTrigger.tags` (`[ci.github.triggers.push].tags`), rendered immediately by `export-ci --github`, and `[ci.github.action_pins]` SHA-1 override validation.
   - Added declarative `[ci.release]` configuration types (`ReleaseCiConfig`, `ReleaseWorkflowsConfig`, `ReleaseTargetSpec`, `ReleaseArchiveFormat`, `ReleaseKat0Source`, `ReleaseCratesAuth`) with `#[serde(deny_unknown_fields)]`, Debian Policy §5.6.1 `cross_apt` validation, and canonical Layer 1 path constants in `ci_export::release_layout`.
+- Workspace release automation (`xtask` & declarative workflows):
+  - Linked `xtask` directly to `kat0-pipeline-engine` and `toml` (zero new external crates in `Cargo.lock`), removed duplicated `xtask/src/sha256.rs`, enforced explicit `xtask` layer boundaries in `xtask/src/policy.rs`, and implemented `xtask release` pre-release subcommands (`clean`, `validate-version`, `tool-versions`, `notes`, `build`, `package` via `tar` / `tar -a`, `checksums`).
+  - Added root `release.toml`, reusable pre-release sub-workflows (`workflows/release-{verify,build,gate}.toml`), and extended the contract test suite (`server/tests/release_workflows.rs`).
+
+## [0.18.0] - 2026-12-12
+
+### Added
+
 - `kat0-pipeline` CLI (`exec` / `check`):
   - Added `--workspace-root <DIR>` to `exec` and `check` (defaulting to the workflow parent directory for backwards compatibility), validating containment and anti-symlink invariants via `std::fs::canonicalize` while storing `std::path::absolute(...)` as `runtime.workspace_root` (always absolute across Unix and Windows without Windows `\\?\` UNC verbatim prefixes).
   - Resolved and passed the real repository-relative POSIX `root_rel_path` (e.g. `workflows/release-verify.toml` or `release.toml`) to `resolve_workflow` in both `--workspace-root` and default modes, preserving `.kat0/workflows.lock` parity and direct cycle detection with real filenames.
-- Workspace release automation (`xtask` & declarative workflows):
-  - Linked `xtask` directly to `kat0-pipeline-engine` and `toml` (zero new external crates in `Cargo.lock`), removed duplicated `xtask/src/sha256.rs`, enforced explicit `xtask` layer boundaries in `xtask/src/policy.rs`, and implemented `xtask release` pre-release subcommands (`clean`, `validate-version`, `tool-versions`, `notes`, `build`, `package` via `tar` / `tar -a`, `checksums`).
-  - Added root `release.toml`, reusable pre-release sub-workflows (`workflows/release-{verify,build,gate}.toml`), and contract test suite (`server/tests/release_workflows.rs`).
 
 ### Changed
 
