@@ -590,3 +590,94 @@ steps = [
     );
     Ok(())
 }
+
+/// Stage 3 Security & Topology Contract for `.github/workflows/release.yml`:
+/// - Every `uses:` action must be pinned to a full 40-hex lowercase commit SHA (no mutable tags).
+/// - Global `permissions: {}` with zero `rust-cache` and zero PowerShell (`pwsh` / `Compress-Archive`).
+/// - All 6 `workflows/release-*.toml` sub-workflows are invoked with `--workspace-root .`.
+/// - Publication jobs run under `environment: release` with `refs/tags/v` guard and precompile
+///   `xtask` (`cargo build --locked -p xtask`) prior to invoking the token-bearing `exec` step.
+/// - `kat0-pipeline merge` merges only topologically compatible `build-*/snapshot.json` files.
+#[test]
+fn github_release_yml_enforces_sha_pins_security_guards_and_six_subworkflows() -> TestResult {
+    let root = repo_root()?;
+    let yaml = fs::read_to_string(root.join(".github/workflows/release.yml"))?;
+
+    assert!(
+        yaml.contains("\npermissions: {}\n"),
+        "release.yml must declare empty top-level permissions: {{}}"
+    );
+    assert!(
+        !yaml.contains("rust-cache"),
+        "release.yml must not share or use rust-cache"
+    );
+    assert!(
+        !yaml.contains("Compress-Archive") && !yaml.contains("shell: pwsh"),
+        "release.yml must not use PowerShell or Compress-Archive"
+    );
+
+    let mut uses_count = 0usize;
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        let rest = if let Some(val) = trimmed.strip_prefix("- uses:") {
+            Some(val.trim())
+        } else {
+            trimmed.strip_prefix("uses:").map(str::trim)
+        };
+        if let Some(action_ref) = rest {
+            uses_count += 1;
+            let without_comment = action_ref.split('#').next().unwrap_or_default().trim();
+            let Some((_, sha)) = without_comment.split_once('@') else {
+                return Err(
+                    format!("Malformed uses reference in release.yml: {action_ref}").into(),
+                );
+            };
+            assert!(
+                sha.len() == 40
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
+                "Action {action_ref:?} in release.yml must be pinned to a 40-hex lowercase SHA-1"
+            );
+        }
+    }
+    assert!(
+        uses_count >= 15,
+        "Expected SHA-pinned GitHub Actions across all release jobs, found {uses_count}"
+    );
+
+    for sub_workflow in [
+        "workflows/release-verify.toml",
+        "workflows/release-build.toml",
+        "workflows/release-gate.toml",
+        "workflows/release-publish-draft.toml",
+        "workflows/release-publish-crates.toml",
+        "workflows/release-promote.toml",
+    ] {
+        assert!(
+            yaml.contains(sub_workflow),
+            "release.yml must orchestrate {sub_workflow}"
+        );
+    }
+
+    assert!(yaml.contains("--workspace-root ."));
+    assert!(yaml.contains("rust-lang/crates-io-auth-action@"));
+    assert!(yaml.contains("target/kat0-release/reports/build-*/snapshot.json"));
+    assert_eq!(
+        yaml.matches("cargo build --locked -p xtask").count(),
+        3,
+        "All 3 publication jobs must precompile xtask without tokens"
+    );
+    assert_eq!(
+        yaml.matches("environment: release").count(),
+        3,
+        "All 3 publication jobs must target environment: release"
+    );
+    assert_eq!(
+        yaml.matches("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
+            .count(),
+        3,
+        "All 3 publication jobs must be guarded against workflow_dispatch"
+    );
+    Ok(())
+}

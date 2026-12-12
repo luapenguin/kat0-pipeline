@@ -426,8 +426,9 @@ jobs:
     # Descarga dist/* (+ .sha256), release-notes.md, tool-versions.json y todos los snapshot.json
     # Reutiliza binario de `verify` (verificado por SHA-256)
     # Ejecuta: kat0-pipeline exec --workspace-root . --ui terminal --output-dir target/kat0-release/reports/gate-exec workflows/release-gate.toml
-    # Ejecuta: kat0-pipeline merge --output-dir target/kat0-release/reports/merged --junit target/kat0-release/reports/merged/junit.xml target/kat0-release/reports/*/snapshot.json
-    # Sube artifacts: release-bundle (dist/* + SHA256SUMS.txt + release-notes.md) y kat0-report (reports/merged/* + tool-versions.json)
+    # Ejecuta: kat0-pipeline merge --output-dir target/kat0-release/reports/merged --junit target/kat0-release/reports/merged/junit.xml target/kat0-release/reports/build-*/snapshot.json
+    #   (solo los 5 build-*/snapshot.json comparten topología compatible para merge_snapshots; verify y gate-exec se conservan íntegros bajo reports/)
+    # Sube artifacts: release-bundle (dist/* + SHA256SUMS.txt + release-notes.md) y kat0-report (reports/* incluyendo merged/, verify/, gate-exec/ y tool-versions.json)
 
   publish-draft:
     # needs: [verify, build, gate]
