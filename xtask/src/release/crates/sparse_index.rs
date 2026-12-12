@@ -91,14 +91,14 @@ pub(super) fn parse_index_lines(body: &str, version: &str) -> ReleaseResult<Crat
 }
 
 /// Splits the body and trailing HTTP status code produced by `curl -w "\n%{http_code}"`.
-pub(super) fn parse_curl_http_response(stdout: &str) -> ReleaseResult<(&str, u16)> {
+pub(in crate::release) fn parse_curl_http_response(stdout: &str) -> ReleaseResult<(&str, u16)> {
     let trimmed_end = stdout.trim_end_matches('\r');
     let (body, code_str) = match trimmed_end.rsplit_once('\n') {
         Some((body, code_line)) => (body, code_line.trim()),
         None => ("", trimmed_end.trim()),
     };
     let status: u16 = code_str.parse().map_err(|_| {
-        format!("Unexpected trailing HTTP status code from curl sparse index query: {code_str:?}")
+        format!("Unexpected trailing HTTP status code from curl HTTP request: {code_str:?}")
     })?;
     Ok((body, status))
 }

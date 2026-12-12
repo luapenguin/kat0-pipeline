@@ -4,12 +4,15 @@
 //!
 //! All paths derive from `panel::workspace_root()` + `kat0_pipeline_engine::ci_export::release_layout`.
 
+mod adapter_rpc;
 mod build;
 mod checksums;
 mod clean;
 mod command;
 mod crates;
 mod github;
+mod gitlab;
+mod lock;
 mod model;
 mod notes;
 mod package;
@@ -19,45 +22,58 @@ use model::{ReleasePaths, ReleaseResult};
 
 const RELEASE_USAGE: &str = "\
 Usage:
-    cargo run --locked -p xtask -- release clean
+    cargo run --locked -p xtask -- release clean [--runs]
     cargo run --locked -p xtask -- release validate-version
     cargo run --locked -p xtask -- release tool-versions
     cargo run --locked -p xtask -- release notes
     cargo run --locked -p xtask -- release build
     cargo run --locked -p xtask -- release package
     cargo run --locked -p xtask -- release checksums
+    cargo run --locked -p xtask -- release lock [--check]
     cargo run --locked -p xtask -- release publish-draft
     cargo run --locked -p xtask -- release publish-crates
-    cargo run --locked -p xtask -- release promote";
+    cargo run --locked -p xtask -- release promote
+    cargo run --locked -p xtask -- release publish-gitlab
+    cargo run --locked -p xtask -- release adapter-rpc";
 
 /// Parsed subcommand for `xtask release`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseAction {
-    Clean,
+    Clean { include_runs: bool },
     ValidateVersion,
     ToolVersions,
     Notes,
     Build,
     Package,
     Checksums,
+    Lock { check: bool },
     PublishDraft,
     PublishCrates,
     Promote,
+    PublishGitlab,
+    AdapterRpc,
 }
 
 /// Parses arguments passed after `release`.
 pub fn parse_args(args: &[&str]) -> ReleaseResult<ReleaseAction> {
     match args {
-        ["clean"] => Ok(ReleaseAction::Clean),
+        ["clean"] => Ok(ReleaseAction::Clean {
+            include_runs: false,
+        }),
+        ["clean", "--runs"] => Ok(ReleaseAction::Clean { include_runs: true }),
         ["validate-version"] => Ok(ReleaseAction::ValidateVersion),
         ["tool-versions"] => Ok(ReleaseAction::ToolVersions),
         ["notes"] => Ok(ReleaseAction::Notes),
         ["build"] => Ok(ReleaseAction::Build),
         ["package"] => Ok(ReleaseAction::Package),
         ["checksums"] => Ok(ReleaseAction::Checksums),
+        ["lock"] => Ok(ReleaseAction::Lock { check: false }),
+        ["lock", "--check"] => Ok(ReleaseAction::Lock { check: true }),
         ["publish-draft"] => Ok(ReleaseAction::PublishDraft),
         ["publish-crates"] => Ok(ReleaseAction::PublishCrates),
         ["promote"] => Ok(ReleaseAction::Promote),
+        ["publish-gitlab"] => Ok(ReleaseAction::PublishGitlab),
+        ["adapter-rpc"] => Ok(ReleaseAction::AdapterRpc),
         _ => Err(RELEASE_USAGE.into()),
     }
 }
@@ -66,16 +82,19 @@ pub fn parse_args(args: &[&str]) -> ReleaseResult<ReleaseAction> {
 pub fn execute(action: ReleaseAction) -> ReleaseResult {
     let paths = ReleasePaths::from_workspace();
     match action {
-        ReleaseAction::Clean => clean::run(&paths),
+        ReleaseAction::Clean { include_runs } => clean::run(&paths, include_runs),
         ReleaseAction::ValidateVersion => version::validate_version(&paths),
         ReleaseAction::ToolVersions => version::record_tool_versions(&paths),
         ReleaseAction::Notes => notes::run(&paths),
         ReleaseAction::Build => build::run(&paths),
         ReleaseAction::Package => package::run(&paths),
         ReleaseAction::Checksums => checksums::run(&paths),
+        ReleaseAction::Lock { check } => lock::run(&paths, check),
         ReleaseAction::PublishDraft => github::run_publish_draft(&paths),
         ReleaseAction::PublishCrates => crates::run(&paths),
         ReleaseAction::Promote => github::run_promote(&paths),
+        ReleaseAction::PublishGitlab => gitlab::run(&paths),
+        ReleaseAction::AdapterRpc => adapter_rpc::run(&paths),
     }
 }
 
@@ -89,7 +108,16 @@ mod tests {
 
     #[test]
     fn parses_release_subcommands() {
-        assert_eq!(parse_args(&["clean"]).unwrap(), ReleaseAction::Clean);
+        assert_eq!(
+            parse_args(&["clean"]).unwrap(),
+            ReleaseAction::Clean {
+                include_runs: false
+            }
+        );
+        assert_eq!(
+            parse_args(&["clean", "--runs"]).unwrap(),
+            ReleaseAction::Clean { include_runs: true }
+        );
         assert_eq!(
             parse_args(&["validate-version"]).unwrap(),
             ReleaseAction::ValidateVersion
@@ -106,6 +134,14 @@ mod tests {
             ReleaseAction::Checksums
         );
         assert_eq!(
+            parse_args(&["lock"]).unwrap(),
+            ReleaseAction::Lock { check: false }
+        );
+        assert_eq!(
+            parse_args(&["lock", "--check"]).unwrap(),
+            ReleaseAction::Lock { check: true }
+        );
+        assert_eq!(
             parse_args(&["publish-draft"]).unwrap(),
             ReleaseAction::PublishDraft
         );
@@ -114,13 +150,22 @@ mod tests {
             ReleaseAction::PublishCrates
         );
         assert_eq!(parse_args(&["promote"]).unwrap(), ReleaseAction::Promote);
+        assert_eq!(
+            parse_args(&["publish-gitlab"]).unwrap(),
+            ReleaseAction::PublishGitlab
+        );
+        assert_eq!(
+            parse_args(&["adapter-rpc"]).unwrap(),
+            ReleaseAction::AdapterRpc
+        );
         assert!(parse_args(&[]).is_err());
         assert!(parse_args(&["unknown"]).is_err());
         assert!(parse_args(&["clean", "--extra"]).is_err());
+        assert!(parse_args(&["lock", "--extra"]).is_err());
     }
 
     #[test]
-    fn clean_removes_only_derived_artifacts_and_preserves_local_runs() {
+    fn clean_removes_only_derived_artifacts_and_preserves_local_runs_unless_runs_flag_set() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ReleasePaths::new(dir.path().to_path_buf());
         let local_run = dir
@@ -134,7 +179,7 @@ mod tests {
         model::write_atomic_noclobber(&paths.tool_versions_path(), b"{}").unwrap();
         model::write_atomic_noclobber(&paths.dist_dir().join("a.tar.gz"), b"abc").unwrap();
 
-        clean::run(&paths).unwrap();
+        clean::run(&paths, false).unwrap();
 
         assert!(!paths.dist_dir().exists());
         assert!(!paths.notes_path().exists());
@@ -142,7 +187,12 @@ mod tests {
         assert!(local_run.join("snapshot.json").is_file());
 
         // Second clean is an idempotent no-op.
-        clean::run(&paths).unwrap();
+        clean::run(&paths, false).unwrap();
+        assert!(local_run.join("snapshot.json").is_file());
+
+        // Explicit `clean --runs` purges `local-runs/`.
+        clean::run(&paths, true).unwrap();
+        assert!(!paths.local_runs_dir().exists());
     }
 
     #[test]

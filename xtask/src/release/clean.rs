@@ -8,12 +8,17 @@ use std::{fs, io, path::Path};
 use super::model::{ReleasePaths, ReleaseResult};
 
 /// Removes prior derived release artifacts so repeated local dry-runs work cleanly with
-/// `persist_noclobber`.
-pub(super) fn run(paths: &ReleasePaths) -> ReleaseResult {
+/// `persist_noclobber`. Only purges `target/kat0-release/local-runs/` when `include_runs` is true.
+pub(super) fn run(paths: &ReleasePaths, include_runs: bool) -> ReleaseResult {
     remove_dir_if_exists(&paths.dist_dir())?;
     remove_file_if_exists(&paths.notes_path())?;
     remove_file_if_exists(&paths.tool_versions_path())?;
-    println!("Cleaned derived release artifacts under target/kat0-release/");
+    if include_runs {
+        remove_dir_if_exists(&paths.local_runs_dir())?;
+        println!("Cleaned derived release artifacts and local-runs/ under target/kat0-release/");
+    } else {
+        println!("Cleaned derived release artifacts under target/kat0-release/");
+    }
     Ok(())
 }
 

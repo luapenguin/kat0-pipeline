@@ -71,6 +71,7 @@ pub use adapter::{
     AdapterInputSchema, AdapterInputType, AdapterManifest, AdapterRequest, AdapterResponse,
     ExternalAdapterConfig, MAX_ADAPTER_MESSAGE_BYTES, StepAdapter, builtin_adapter_manifest,
     builtin_exec_manifest, builtin_http_manifest, builtin_ndjson_manifest,
+    release_publisher_adapter_manifest, validate_release_adapter_capabilities,
 };
 pub use artifact::{
     ArtifactDescriptor, ArtifactDownloadSpec, ArtifactPutRequest, ArtifactQuota, ArtifactStore,

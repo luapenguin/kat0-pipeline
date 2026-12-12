@@ -11,7 +11,13 @@ use std::{
 
 use super::model::ReleaseResult;
 
-const SENSITIVE_ENV_KEYS: [&str; 3] = ["GH_TOKEN", "GITHUB_TOKEN", "CARGO_REGISTRY_TOKEN"];
+const SENSITIVE_ENV_KEYS: [&str; 5] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "GITLAB_TOKEN",
+    "CI_JOB_TOKEN",
+];
 
 /// Captured outcome of an external command executed via [`CommandRunner`].
 #[derive(Clone, Debug, PartialEq, Eq)]

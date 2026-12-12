@@ -1,0 +1,16 @@
+schema_version = 1
+title = "Release Publish (GitLab)"
+workers = 1
+fail_fast = true
+
+# `target/debug/xtask` is precompiled in a prior token-free step and publishes verified archives
+# + SHA256SUMS.txt to the GitLab Generic Package Registry before creating the GitLab Release.
+[jobs.publish-gitlab]
+title = "Upload verified archives to GitLab Generic Package Registry and create GitLab Release"
+stage = "Publish"
+is_test = false
+timeout_ms = 900000
+secrets = ["GITLAB_TOKEN"]
+steps = [
+  { id = "publish-gitlab", title = "Publish verified GitLab release via Generic Package Registry", command = ["target/debug/xtask", "release", "publish-gitlab"] },
+]

@@ -31,7 +31,7 @@ This workspace contains nine crates sharing a single `Cargo.lock` and producing 
 - [`xtask`](xtask/src/main.rs) (`publish = false`): reproducible build and SHA-256 verification of the embedded panel assets under [`server/assets/`](server/assets/), workspace policy checks (`check-policy`), and local 6-stage CI mirror (`ci`).
 - [`e2e`](e2e/README.md) (`kat0-pipeline-e2e`, `publish = false`): Firefox browser verification suite (`pipeline_viewer`) for offline reports, live SSE updates, live dynamic expansion redraw, diagnostic cards, and orchestrated `run`.
 
-See also: [Full Feature Reference](docs/FEATURES-English.md), [Wire Protocol Specification](docs/PROTOCOL.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
+See also: [Full Feature Reference](docs/FEATURES-English.md), [Release Adoption Guide](docs/RELEASE-ADOPTION.md), [Wire Protocol Specification](docs/PROTOCOL.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
 
 ## Installing the CLI
 
@@ -153,7 +153,7 @@ kat0-pipeline export-release --github --check
 kat0-pipeline export-release --gitlab --check
 ```
 
-`[ci.release]` supports independent, composable publication channels per provider (`publish_github`, `publish_gitlab`, and `publish_crates`, all defaulting to `true`) so any project can automate **GitHub Releases only**, **GitLab Releases only**, **crates.io only** (`oidc` or `token`), **both together**, or **pre-release verification only**. Generated GitHub workflows pin every Action by full 40-hex commit SHA-1, set global `permissions: {}`, precompile `xtask` without tokens, and confine `GH_TOKEN`/`CARGO_REGISTRY_TOKEN` strictly to the publication `exec` step.
+`[ci.release]` supports independent, composable publication channels per provider (`publish_github`, `publish_gitlab`, and `publish_crates`, all defaulting to `true`) so any project can automate **GitHub Releases only**, **GitLab Releases only** (Generic Package Registry + `glab`), **crates.io only** (`oidc` or `token`), **both together**, or **pre-release verification only**. Generated GitHub workflows pin every Action by full 40-hex commit SHA-1, set global `permissions: {}`, precompile `xtask` without tokens, and confine `GH_TOKEN`/`CARGO_REGISTRY_TOKEN` strictly to the publication `exec` step. For third-party setup, `.kat0/workflows.lock` (`xtask release lock`), `xtask release clean --runs`, and workspace-pinned external Release Adapters (`[adapters.<name>]`), see the [Release Adoption Guide](docs/RELEASE-ADOPTION.md).
 
 ### Inspect run history, flaky test stats, and encrypted local vault (`history`, `stats`, `vault`)
 

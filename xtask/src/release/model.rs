@@ -3,6 +3,7 @@
 //! Validated release domain types, layout path resolver, atomic file writer, and streaming SHA-256.
 
 use std::{
+    collections::BTreeMap,
     error::Error,
     fmt::Write as _,
     fs::{self, File},
@@ -11,8 +12,8 @@ use std::{
 };
 
 use kat0_pipeline_engine::{
-    ReleaseArchiveFormat, ci_export::release_layout, sha256::Sha256, validate_sha256_hex,
-    validate_target_triple,
+    ReleaseArchiveFormat, WorkflowDoc, ci_export::release_layout, sha256::Sha256,
+    validate_sha256_hex, validate_target_triple,
 };
 use serde::Deserialize;
 
@@ -56,6 +57,15 @@ impl ReleasePaths {
     pub(super) fn tool_versions_path(&self) -> PathBuf {
         self.workspace_root
             .join(release_layout::RELEASE_TOOL_VERSIONS_PATH)
+    }
+
+    pub(super) fn local_runs_dir(&self) -> PathBuf {
+        self.workspace_root
+            .join(release_layout::RELEASE_LOCAL_RUNS_DIR)
+    }
+
+    pub(super) fn lockfile_path(&self) -> PathBuf {
+        self.workspace_root.join(".kat0").join("workflows.lock")
     }
 
     pub(super) fn cargo_toml_path(&self) -> PathBuf {
@@ -254,4 +264,106 @@ pub(super) fn parse_checksum_line(line: &str) -> ReleaseResult<(String, String)>
         return Err(format!("Invalid filename {filename:?} in checksum line").into());
     }
     Ok((hex.to_owned(), filename.to_owned()))
+}
+
+/// Validates that `path` exists as a regular, non-symlink, non-empty file.
+pub(super) fn verify_regular_nonempty_file(path: &Path, label: &str) -> ReleaseResult {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("Required {label} missing at {}: {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing symlink for {label}: {}", path.display()).into());
+    }
+    if !meta.is_file() {
+        return Err(format!("Expected regular file for {label}: {}", path.display()).into());
+    }
+    if meta.len() == 0 {
+        return Err(format!("Required {label} is empty: {}", path.display()).into());
+    }
+    Ok(())
+}
+
+/// Converts a [`Path`] to UTF-8 or returns a clear diagnostic error.
+pub(super) fn path_utf8(path: &Path) -> ReleaseResult<&str> {
+    path.to_str()
+        .ok_or_else(|| format!("Path is not valid UTF-8: {}", path.display()).into())
+}
+
+/// Loads `dist/SHA256SUMS.txt`, validates every local file's SHA-256 digest on disk, and returns
+/// the full expected remote asset digest map (all listed archives plus `SHA256SUMS.txt` itself).
+pub(super) fn load_verified_expected_assets(
+    paths: &ReleasePaths,
+) -> ReleaseResult<BTreeMap<String, String>> {
+    let sums_path = paths.sha256sums_path();
+    verify_regular_nonempty_file(&sums_path, "SHA256SUMS.txt")?;
+    let raw = fs::read_to_string(&sums_path)
+        .map_err(|err| format!("Failed to read {}: {err}", sums_path.display()))?;
+
+    let dist_dir = paths.dist_dir();
+    let mut expected = BTreeMap::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (expected_hex, filename) = parse_checksum_line(line)?;
+        if filename == release_layout::RELEASE_SHA256SUMS_FILE {
+            return Err("SHA256SUMS.txt must not list itself as an archive entry".into());
+        }
+        if expected.contains_key(&filename) {
+            return Err(format!("Duplicate asset {filename:?} in SHA256SUMS.txt").into());
+        }
+        let local_path = dist_dir.join(&filename);
+        verify_regular_nonempty_file(&local_path, &filename)?;
+        let actual_hex = sha256_file_hex(&local_path)?;
+        if actual_hex != expected_hex {
+            return Err(format!(
+                "Local SHA-256 mismatch for {filename}: SHA256SUMS.txt expects {expected_hex}, disk has {actual_hex}"
+            )
+            .into());
+        }
+        expected.insert(filename, expected_hex);
+    }
+
+    if expected.is_empty() {
+        return Err(format!(
+            "{} contains no release archive entries",
+            sums_path.display()
+        )
+        .into());
+    }
+
+    let sums_hex = sha256_file_hex(&sums_path)?;
+    expected.insert(release_layout::RELEASE_SHA256SUMS_FILE.to_owned(), sums_hex);
+    Ok(expected)
+}
+
+/// Reads `[ci.release].publish_crates` from `<workspace_root>/release.toml`.
+/// Defaults fail-closed to `true` when `release.toml` or `[ci.release]` is absent.
+pub(super) fn resolve_require_crates_published(paths: &ReleasePaths) -> ReleaseResult<bool> {
+    let release_toml = paths.workspace_root().join("release.toml");
+    let meta = match fs::symlink_metadata(&release_toml) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(err) => {
+            return Err(format!("Failed to access {}: {err}", release_toml.display()).into());
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing symlink for release.toml: {}",
+            release_toml.display()
+        )
+        .into());
+    }
+    let raw = fs::read_to_string(&release_toml)
+        .map_err(|err| format!("Failed to read {}: {err}", release_toml.display()))?;
+    let doc = WorkflowDoc::parse_toml(&raw)
+        .map_err(|err| format!("Failed to parse {}: {err}", release_toml.display()))?;
+    if let Some(ci) = &doc.ci {
+        ci.validate()
+            .map_err(|err| format!("Invalid [ci] in {}: {err}", release_toml.display()))?;
+        if let Some(release_cfg) = &ci.release {
+            return Ok(release_cfg.publish_crates);
+        }
+    }
+    Ok(true)
 }
