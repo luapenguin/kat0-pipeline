@@ -8,12 +8,11 @@ mod build;
 mod checksums;
 mod clean;
 mod command;
+mod crates;
+mod github;
 mod model;
 mod notes;
 mod package;
-mod publish_crates;
-mod publish_github;
-mod sparse_index;
 mod version;
 
 use model::{ReleasePaths, ReleaseResult};
@@ -74,9 +73,9 @@ pub fn execute(action: ReleaseAction) -> ReleaseResult {
         ReleaseAction::Build => build::run(&paths),
         ReleaseAction::Package => package::run(&paths),
         ReleaseAction::Checksums => checksums::run(&paths),
-        ReleaseAction::PublishDraft => publish_github::run_publish_draft(&paths),
-        ReleaseAction::PublishCrates => publish_crates::run(&paths),
-        ReleaseAction::Promote => publish_github::run_promote(&paths),
+        ReleaseAction::PublishDraft => github::run_publish_draft(&paths),
+        ReleaseAction::PublishCrates => crates::run(&paths),
+        ReleaseAction::Promote => github::run_promote(&paths),
     }
 }
 

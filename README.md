@@ -153,7 +153,7 @@ kat0-pipeline export-release --github --check
 kat0-pipeline export-release --gitlab --check
 ```
 
-`[ci.release]` supports independent, composable publication channels (`publish_github = true|false` and `publish_crates = true|false`, both defaulting to `true`) so any project can automate **GitHub Releases only**, **crates.io only** (`oidc` or `token`), **both together** (`publish-draft → publish-crates → promote`), or **pre-release verification only**. Generated workflows pin every GitHub Action by full 40-hex commit SHA-1, set global `permissions: {}`, precompile `xtask` without tokens, and confine `GH_TOKEN`/`CARGO_REGISTRY_TOKEN` strictly to the publication `exec` step.
+`[ci.release]` supports independent, composable publication channels per provider (`publish_github`, `publish_gitlab`, and `publish_crates`, all defaulting to `true`) so any project can automate **GitHub Releases only**, **GitLab Releases only**, **crates.io only** (`oidc` or `token`), **both together**, or **pre-release verification only**. Generated GitHub workflows pin every Action by full 40-hex commit SHA-1, set global `permissions: {}`, precompile `xtask` without tokens, and confine `GH_TOKEN`/`CARGO_REGISTRY_TOKEN` strictly to the publication `exec` step.
 
 ### Inspect run history, flaky test stats, and encrypted local vault (`history`, `stats`, `vault`)
 

@@ -21,6 +21,7 @@ cancel_in_progress = false
 provider_environment = "release"
 kat0_from = "source"
 publish_github = true
+publish_gitlab = false
 publish_crates = false
 crates_auth = "oidc"
 publish_on_tag_prefix = "v"
@@ -29,9 +30,9 @@ publish_on_tag_prefix = "v"
 verify = "workflows/release-verify.toml"
 build = "workflows/release-build.toml"
 gate = "workflows/release-gate.toml"
-publish_draft = "workflows/release-publish-draft.toml"
+publish_draft = "workflows/github/release-publish-draft.toml"
+promote = "workflows/github/release-promote.toml"
 publish_crates = "workflows/release-publish-crates.toml"
-promote = "workflows/release-promote.toml"
 
 [[ci.release.targets]]
 triple = "x86_64-unknown-linux-gnu"

@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::ci::PUBLISHABLE_CRATES;
 
-use super::{
+use super::super::{
     command::{CommandRunner, format_command_failure},
     model::ReleaseResult,
 };
@@ -16,7 +16,7 @@ use super::{
 const SPARSE_INDEX_BASE_URL: &str = "https://index.crates.io";
 
 /// Bounded backoff schedule for transient HTTP 5xx / transport failures against `index.crates.io`.
-pub(super) const DEFAULT_INDEX_RETRY_DELAYS: &[Duration] = &[
+pub(in crate::release) const DEFAULT_INDEX_RETRY_DELAYS: &[Duration] = &[
     Duration::from_secs(2),
     Duration::from_secs(5),
     Duration::from_secs(10),
@@ -24,7 +24,7 @@ pub(super) const DEFAULT_INDEX_RETRY_DELAYS: &[Duration] = &[
 
 /// Publication status of a specific `(crate, version)` entry in the crates.io sparse index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CrateIndexStatus {
+pub(in crate::release) enum CrateIndexStatus {
     /// Crate does not exist yet (HTTP 404) or does not contain the requested version.
     Missing,
     /// Exact version is published and active (`yanked: false`).
@@ -172,7 +172,7 @@ pub(super) fn query_crate_status_with(
 }
 
 /// Queries the crates.io sparse index for all 6 crates in [`PUBLISHABLE_CRATES`].
-pub(super) fn query_workspace_crates(
+pub(in crate::release) fn query_workspace_crates(
     runner: &dyn CommandRunner,
     cwd: &Path,
     version: &str,

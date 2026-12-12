@@ -685,8 +685,8 @@ fn github_release_yml_matches_export_release_and_enforces_security_guards() -> T
     assert!(yaml.contains("workflows/release-build.toml"));
     assert!(yaml.contains("workflows/release-gate.toml"));
     if release_cfg.publish_github {
-        assert!(yaml.contains("workflows/release-publish-draft.toml"));
-        assert!(yaml.contains("workflows/release-promote.toml"));
+        assert!(yaml.contains("workflows/github/release-publish-draft.toml"));
+        assert!(yaml.contains("workflows/github/release-promote.toml"));
         expected_publish_jobs += 2;
     }
     if release_cfg.publish_crates {

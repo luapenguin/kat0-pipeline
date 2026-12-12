@@ -354,8 +354,9 @@ steps = [{ id = "s1", title = "Step", command = ["echo", "ok"] }]
             "workflows/release-verify.toml",
             "workflows/release-build.toml",
             "workflows/release-gate.toml",
-            "workflows/release-publish-draft.toml",
-            "workflows/release-promote.toml",
+            "workflows/github/release-publish-draft.toml",
+            "workflows/github/release-promote.toml",
+            "workflows/gitlab/release-publish.toml",
         ] {
             write_minimal_subworkflow(root, rel);
         }
@@ -371,14 +372,16 @@ title = "Demo Release"
 provider_environment = "release"
 kat0_from = "source"
 publish_github = true
+publish_gitlab = true
 publish_crates = false
 
 [ci.release.workflows]
 verify = "workflows/release-verify.toml"
 build = "workflows/release-build.toml"
 gate = "workflows/release-gate.toml"
-publish_draft = "workflows/release-publish-draft.toml"
-promote = "workflows/release-promote.toml"
+publish_draft = "workflows/github/release-publish-draft.toml"
+promote = "workflows/github/release-promote.toml"
+publish_gitlab = "workflows/gitlab/release-publish.toml"
 
 [[ci.release.targets]]
 triple = "x86_64-unknown-linux-gnu"
@@ -393,45 +396,75 @@ uses = "./workflows/release-verify.toml"
         .unwrap();
 
         let gh_out = root.join(".github/workflows/release.yml");
-        let make_cmd = |check: bool, force: bool| ExportReleaseCommand {
-            provider: CiProvider::Github,
-            workflow_path: release_toml.clone(),
-            workflow_rel_path: "release.toml".into(),
-            output_path: gh_out.clone(),
-            kat0_from_override: None,
-            kat0_version: "0.21.0".into(),
-            release_repo: DEFAULT_RELEASE_REPO.into(),
-            check,
-            force,
+        let gl_out = root.join(".gitlab/release.yml");
+        let make_cmd = |provider: CiProvider, output_path: PathBuf, check: bool, force: bool| {
+            ExportReleaseCommand {
+                provider,
+                workflow_path: release_toml.clone(),
+                workflow_rel_path: "release.toml".into(),
+                output_path,
+                kat0_from_override: None,
+                kat0_version: "0.21.0".into(),
+                release_repo: DEFAULT_RELEASE_REPO.into(),
+                check,
+                force,
+            }
         };
 
         // Missing file fails --check.
-        assert!(execute(make_cmd(true, false)).await.is_err());
+        assert!(
+            execute(make_cmd(CiProvider::Github, gh_out.clone(), true, false))
+                .await
+                .is_err()
+        );
 
         // Hand-written non-generated file refused without --force.
         std::fs::create_dir_all(gh_out.parent().unwrap()).unwrap();
         std::fs::write(&gh_out, "name: Hand Written\n").unwrap();
-        let clobber = execute(make_cmd(false, false)).await.unwrap_err();
+        let clobber = execute(make_cmd(CiProvider::Github, gh_out.clone(), false, false))
+            .await
+            .unwrap_err();
         assert!(clobber.to_string().contains("non-generated"));
 
-        // With --force overwrites cleanly and subsequent --check passes.
-        execute(make_cmd(false, true)).await.unwrap();
-        execute(make_cmd(true, false)).await.unwrap();
+        // With --force overwrites cleanly and subsequent --check passes (GitHub + GitLab).
+        execute(make_cmd(CiProvider::Github, gh_out.clone(), false, true))
+            .await
+            .unwrap();
+        execute(make_cmd(CiProvider::Github, gh_out.clone(), true, false))
+            .await
+            .unwrap();
 
-        let rendered = std::fs::read_to_string(&gh_out).unwrap();
-        assert!(rendered.starts_with(GENERATED_RELEASE_CI_HEADER));
-        assert!(rendered.contains("publish-draft:"));
-        assert!(rendered.contains("promote:"));
-        assert!(!rendered.contains("publish-crates:"));
+        execute(make_cmd(CiProvider::Gitlab, gl_out.clone(), false, false))
+            .await
+            .unwrap();
+        execute(make_cmd(CiProvider::Gitlab, gl_out.clone(), true, false))
+            .await
+            .unwrap();
+
+        let rendered_gh = std::fs::read_to_string(&gh_out).unwrap();
+        assert!(rendered_gh.starts_with(GENERATED_RELEASE_CI_HEADER));
+        assert!(rendered_gh.contains("workflows/github/release-publish-draft.toml"));
+        assert!(rendered_gh.contains("workflows/github/release-promote.toml"));
+        assert!(!rendered_gh.contains("publish-crates:"));
+
+        let rendered_gl = std::fs::read_to_string(&gl_out).unwrap();
+        assert!(rendered_gl.starts_with(GENERATED_RELEASE_CI_HEADER));
+        assert!(rendered_gl.contains("release_publish_gitlab:"));
+        assert!(rendered_gl.contains("workflows/gitlab/release-publish.toml"));
+        assert!(!rendered_gl.contains("release_publish_crates:"));
 
         // Drift makes --check fail.
-        std::fs::write(&gh_out, format!("{rendered}# drift\n")).unwrap();
-        let drift = execute(make_cmd(true, false)).await.unwrap_err();
+        std::fs::write(&gh_out, format!("{rendered_gh}# drift\n")).unwrap();
+        let drift = execute(make_cmd(CiProvider::Github, gh_out.clone(), true, false))
+            .await
+            .unwrap_err();
         assert!(drift.to_string().contains("out of sync"));
 
         // Missing or broken sub-workflow fails before writing.
         std::fs::write(root.join("workflows/release-gate.toml"), "invalid = [toml").unwrap();
-        let invalid_sub = execute(make_cmd(false, true)).await.unwrap_err();
+        let invalid_sub = execute(make_cmd(CiProvider::Github, gh_out, false, true))
+            .await
+            .unwrap_err();
         assert!(invalid_sub.to_string().contains("release-gate.toml"));
     }
 }

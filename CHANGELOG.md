@@ -10,13 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `kat0-pipeline-engine`:
-  - Added centralized 40-hex SHA-1 GitHub Actions pin table (`ci_export::actions_pins`) shared by `export-ci` and `export-release` with validated `[ci.github.action_pins]` override lookup.
-  - Added orthogonal `publish_github` and `publish_crates` toggles (both defaulting to `true`) under `[ci.release]`, with channel-aware `[ci.release.workflows]` validation supporting GitHub-only, crates.io-only (`oidc` or `token`), dual-channel, or pre-release-only workflows.
+  - Reorganized `ci_export` into independent provider modules (`ci_export::github::{actions_pins, ci, release}` and `ci_export::gitlab::{ci, release}`) with centralized 40-hex SHA-1 GitHub Actions pins and validated `[ci.github.action_pins]` override lookup.
+  - Added independent `publish_github`, `publish_gitlab`, and `publish_crates` toggles (all defaulting to `true`) under `[ci.release]`, with provider-aware `[ci.release.workflows]` validation (`workflows/github/...`, `workflows/gitlab/...`, `workflows/release-publish-crates.toml`) supporting GitHub-only, GitLab-only, crates.io-only (`oidc` or `token`), dual-channel, or pre-release-only workflows.
   - Added deterministic, pure `export_release_yaml` (`ReleaseExportOptions`, `GENERATED_RELEASE_CI_HEADER`) generating hardened GitHub Actions and GitLab CI release pipelines with global `permissions: {}`, SHA-pinned Actions, `--workspace-root .`, token-free `xtask` precompilation, step-confined tokens, and zero shared caches.
 - `kat0-pipeline` CLI (`export-release`):
   - Added `kat0-pipeline export-release (--github | --gitlab) [--workflow] [--out] [--kat0-from] [--version] [--repo] [--check | --force]` validating `release.toml` and all declared sub-workflows (anti-symlink/anti-traversal + compilation), extracted shared export helpers into `server/src/cli/export_common.rs`, and regenerated `.github/workflows/release.yml` with `--check` drift enforcement in `.github/workflows/ci.yml` and `kat0-pipeline.toml`.
 - Workspace release automation & fuzzing:
-  - Updated `xtask release promote` to read `[ci.release].publish_crates` from `release.toml` (skipping the crates.io sparse-index check when `publish_crates = false` while always re-verifying draft asset SHA-256 digests against `SHA256SUMS.txt`).
+  - Reorganized `xtask/src/release/` into provider-isolated modules (`crates/{mod,sparse_index}.rs` and `github/mod.rs`), moved GitHub publication sub-workflows into `workflows/github/`, and updated `xtask release promote` to read `[ci.release].publish_crates` from `release.toml` (skipping the crates.io sparse-index check when `publish_crates = false` while always re-verifying draft asset SHA-256 digests against `SHA256SUMS.txt`).
   - Extended `fuzz/fuzz_targets/ingest_and_ci_export.rs` to fuzz `ReleaseCiConfig`, `ActionPinsConfig`, and `export_release_yaml` determinism across GitHub Actions and GitLab CI.
 
 ### Changed

@@ -304,7 +304,7 @@ jobs:
         shell: bash
         run: cargo build --locked -p xtask
 
-      - name: Run workflows/release-publish-draft.toml
+      - name: Run workflows/github/release-publish-draft.toml
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -314,7 +314,7 @@ jobs:
           --ui terminal
           --shutdown-grace-ms 60000
           --output-dir target/kat0-release/reports/publish-draft
-          workflows/release-publish-draft.toml
+          workflows/github/release-publish-draft.toml
 
   promote:
     name: Promote verified draft GitHub Release to public
@@ -352,7 +352,7 @@ jobs:
         shell: bash
         run: cargo build --locked -p xtask
 
-      - name: Run workflows/release-promote.toml
+      - name: Run workflows/github/release-promote.toml
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -362,4 +362,4 @@ jobs:
           --ui terminal
           --shutdown-grace-ms 60000
           --output-dir target/kat0-release/reports/promote
-          workflows/release-promote.toml
+          workflows/github/release-promote.toml

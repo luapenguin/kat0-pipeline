@@ -658,9 +658,9 @@ impl ReleaseArchiveFormat {
 
 /// Repository-relative POSIX paths to the reusable release sub-workflows (`[ci.release.workflows]`).
 ///
-/// `verify`, `build`, and `gate` are always required. Publication sub-workflows (`publish_draft`,
-/// `promote`, and `publish_crates`) are required only when their corresponding publication channel
-/// (`publish_github` / `publish_crates`) is enabled.
+/// `verify`, `build`, and `gate` are always required. Provider-specific publication sub-workflows
+/// (`publish_draft`/`promote` for GitHub, `publish_gitlab` for GitLab, and `publish_crates` for
+/// crates.io) are required only when their corresponding publication channel is enabled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseWorkflowsConfig {
@@ -673,15 +673,18 @@ pub struct ReleaseWorkflowsConfig {
     /// Gate & checksum sub-workflow path (default: `"workflows/release-gate.toml"`).
     #[serde(default = "default_gate_workflow")]
     pub gate: String,
-    /// Provider draft publication sub-workflow path (required when `publish_github = true`).
+    /// GitHub draft publication sub-workflow path (required when `publish_github = true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_draft: Option<String>,
+    /// GitHub release promotion sub-workflow path (required when `publish_github = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promote: Option<String>,
+    /// GitLab publication sub-workflow path (required when `publish_gitlab = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_gitlab: Option<String>,
     /// crates.io publication sub-workflow path (required when `publish_crates = true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_crates: Option<String>,
-    /// Release promotion sub-workflow path (required when `publish_github = true`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub promote: Option<String>,
 }
 
 impl Default for ReleaseWorkflowsConfig {
@@ -691,8 +694,9 @@ impl Default for ReleaseWorkflowsConfig {
             build: default_build_workflow(),
             gate: default_gate_workflow(),
             publish_draft: Some(default_publish_draft_workflow()),
-            publish_crates: Some(default_publish_crates_workflow()),
             promote: Some(default_promote_workflow()),
+            publish_gitlab: Some(default_publish_gitlab_workflow()),
+            publish_crates: Some(default_publish_crates_workflow()),
         }
     }
 }
@@ -708,11 +712,14 @@ impl ReleaseWorkflowsConfig {
         if let Some(path) = self.publish_draft.as_deref() {
             entries.push(("publish_draft", path));
         }
-        if let Some(path) = self.publish_crates.as_deref() {
-            entries.push(("publish_crates", path));
-        }
         if let Some(path) = self.promote.as_deref() {
             entries.push(("promote", path));
+        }
+        if let Some(path) = self.publish_gitlab.as_deref() {
+            entries.push(("publish_gitlab", path));
+        }
+        if let Some(path) = self.publish_crates.as_deref() {
+            entries.push(("publish_crates", path));
         }
         entries
     }
@@ -722,6 +729,7 @@ impl ReleaseWorkflowsConfig {
     pub fn validate_for_channels(
         &self,
         publish_github: bool,
+        publish_gitlab: bool,
         publish_crates: bool,
     ) -> Result<(), EngineError> {
         if publish_github {
@@ -735,6 +743,11 @@ impl ReleaseWorkflowsConfig {
                     "[ci.release.workflows].promote is required when publish_github = true",
                 ));
             }
+        }
+        if publish_gitlab && self.publish_gitlab.is_none() {
+            return Err(EngineError::new(
+                "[ci.release.workflows].publish_gitlab is required when publish_gitlab = true",
+            ));
         }
         if publish_crates && self.publish_crates.is_none() {
             return Err(EngineError::new(
@@ -813,10 +826,13 @@ pub struct ReleaseCiConfig {
     /// Strategy for obtaining the `kat0-pipeline` binary inside CI (`release` or `source`).
     #[serde(default)]
     pub kat0_from: ReleaseKat0Source,
-    /// Whether to emit GitHub/provider release staging and promotion jobs (`publish-draft` +
-    /// `promote`; default: `true`).
+    /// Whether to emit GitHub release staging and promotion jobs (`publish-draft` + `promote`;
+    /// default: `true`).
     #[serde(default = "default_true")]
     pub publish_github: bool,
+    /// Whether to emit GitLab release publication job (`release_publish_gitlab`; default: `true`).
+    #[serde(default = "default_true")]
+    pub publish_gitlab: bool,
     /// Whether to emit crates.io publication (`publish-crates`; default: `true`).
     #[serde(default = "default_true")]
     pub publish_crates: bool,
@@ -842,8 +858,11 @@ impl ReleaseCiConfig {
     pub fn validate(&self) -> Result<(), EngineError> {
         validate_environment_name(&self.provider_environment)?;
         validate_tag_prefix(&self.publish_on_tag_prefix)?;
-        self.workflows
-            .validate_for_channels(self.publish_github, self.publish_crates)?;
+        self.workflows.validate_for_channels(
+            self.publish_github,
+            self.publish_gitlab,
+            self.publish_crates,
+        )?;
 
         if self.kat0_digests.len() > MAX_RELEASE_KAT0_DIGESTS {
             return Err(EngineError::new(format!(
@@ -900,7 +919,7 @@ fn default_gate_workflow() -> String {
 }
 
 fn default_publish_draft_workflow() -> String {
-    "workflows/release-publish-draft.toml".to_owned()
+    "workflows/github/release-publish-draft.toml".to_owned()
 }
 
 fn default_publish_crates_workflow() -> String {
@@ -908,7 +927,11 @@ fn default_publish_crates_workflow() -> String {
 }
 
 fn default_promote_workflow() -> String {
-    "workflows/release-promote.toml".to_owned()
+    "workflows/github/release-promote.toml".to_owned()
+}
+
+fn default_publish_gitlab_workflow() -> String {
+    "workflows/gitlab/release-publish.toml".to_owned()
 }
 
 fn has_disallowed_ci_path_chars(path: &str) -> bool {

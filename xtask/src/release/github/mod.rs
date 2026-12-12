@@ -24,10 +24,10 @@ use crate::ci::PUBLISHABLE_CRATES;
 
 use super::{
     command::{CommandOutput, CommandRunner, SystemCommandRunner, format_command_failure},
+    crates::sparse_index::{self, CrateIndexStatus, DEFAULT_INDEX_RETRY_DELAYS},
     model::{
         ReleasePaths, ReleaseResult, parse_checksum_line, read_workspace_version, sha256_file_hex,
     },
-    sparse_index::{self, CrateIndexStatus, DEFAULT_INDEX_RETRY_DELAYS},
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -934,14 +934,15 @@ title = "GitHub-Only Release"
 
 [ci.release]
 publish_github = true
+publish_gitlab = false
 publish_crates = false
 
 [ci.release.workflows]
 verify = "workflows/release-verify.toml"
 build = "workflows/release-build.toml"
 gate = "workflows/release-gate.toml"
-publish_draft = "workflows/release-publish-draft.toml"
-promote = "workflows/release-promote.toml"
+publish_draft = "workflows/github/release-publish-draft.toml"
+promote = "workflows/github/release-promote.toml"
 
 [[ci.release.targets]]
 triple = "x86_64-unknown-linux-gnu"

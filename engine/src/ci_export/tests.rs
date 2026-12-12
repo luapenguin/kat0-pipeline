@@ -718,7 +718,11 @@ native_smoke = true
     assert_eq!(release.workflows.verify, "workflows/release-verify.toml");
     assert_eq!(
         release.workflows.promote.as_deref(),
-        Some("workflows/release-promote.toml")
+        Some("workflows/github/release-promote.toml")
+    );
+    assert_eq!(
+        release.workflows.publish_gitlab.as_deref(),
+        Some("workflows/gitlab/release-publish.toml")
     );
 
     // Unknown field under [ci.release] rejected (`deny_unknown_fields`).
@@ -902,6 +906,7 @@ workflow_dispatch = true
 provider_environment = "release"
 kat0_from = "source"
 publish_github = true
+publish_gitlab = true
 publish_crates = true
 crates_auth = "oidc"
 publish_on_tag_prefix = "v"
@@ -910,9 +915,10 @@ publish_on_tag_prefix = "v"
 verify = "workflows/release-verify.toml"
 build = "workflows/release-build.toml"
 gate = "workflows/release-gate.toml"
-publish_draft = "workflows/release-publish-draft.toml"
+publish_draft = "workflows/github/release-publish-draft.toml"
+promote = "workflows/github/release-promote.toml"
+publish_gitlab = "workflows/gitlab/release-publish.toml"
 publish_crates = "workflows/release-publish-crates.toml"
-promote = "workflows/release-promote.toml"
 {base_targets}
 "#
     ));
@@ -964,11 +970,12 @@ promote = "workflows/release-promote.toml"
         );
     }
 
-    // 2. GitHub-only mode (`publish_github = true, publish_crates = false`, without publish_crates workflow).
+    // 2. GitHub-only mode (`publish_github = true, publish_gitlab = false, publish_crates = false`).
     let gh_only_toml = minimal_workflow_toml(&format!(
         r#"
 [ci.release]
 publish_github = true
+publish_gitlab = false
 publish_crates = false
 kat0_from = "source"
 
@@ -976,8 +983,8 @@ kat0_from = "source"
 verify = "workflows/release-verify.toml"
 build = "workflows/release-build.toml"
 gate = "workflows/release-gate.toml"
-publish_draft = "workflows/release-publish-draft.toml"
-promote = "workflows/release-promote.toml"
+publish_draft = "workflows/github/release-publish-draft.toml"
+promote = "workflows/github/release-promote.toml"
 {base_targets}
 "#
     ));
@@ -991,11 +998,12 @@ promote = "workflows/release-promote.toml"
     assert!(!gh_only.contains("crates-io-auth-action"));
     assert_eq!(gh_only.matches("cargo build --locked -p xtask").count(), 2);
 
-    // 3. crates.io-only mode with static token (`publish_github = false, publish_crates = true, crates_auth = "token"`).
+    // 3. crates.io-only mode with static token (`publish_github = false, publish_gitlab = false, publish_crates = true`).
     let crates_only_toml = minimal_workflow_toml(&format!(
         r#"
 [ci.release]
 publish_github = false
+publish_gitlab = false
 publish_crates = true
 crates_auth = "token"
 kat0_from = "release"
@@ -1027,11 +1035,12 @@ publish_crates = "workflows/release-publish-crates.toml"
         1
     );
 
-    // 4. Pre-release only (`publish_github = false, publish_crates = false`).
+    // 4. Pre-release only (`publish_github = false, publish_gitlab = false, publish_crates = false`).
     let pre_only_toml = minimal_workflow_toml(&format!(
         r#"
 [ci.release]
 publish_github = false
+publish_gitlab = false
 publish_crates = false
 
 [ci.release.workflows]
@@ -1047,11 +1056,12 @@ gate = "workflows/release-gate.toml"
     assert!(!pre_only.contains("\n  publish-crates:\n"));
     assert!(!pre_only.contains("\n  promote:\n"));
 
-    // 5. Missing required sub-workflow when channel is enabled is rejected.
+    // 5. Missing required sub-workflow when channel is enabled is rejected (crates and GitLab).
     let missing_crates_wf = WorkflowDoc::parse_toml(&minimal_workflow_toml(&format!(
         r#"
 [ci.release]
 publish_github = false
+publish_gitlab = false
 publish_crates = true
 [ci.release.workflows]
 verify = "workflows/release-verify.toml"
@@ -1063,17 +1073,59 @@ gate = "workflows/release-gate.toml"
     .unwrap();
     assert!(export_release_yaml(&missing_crates_wf, CiProvider::Github, &opts).is_err());
 
-    // 6. GitLab release export is deterministic and respects publish channels.
+    let missing_gitlab_wf = WorkflowDoc::parse_toml(&minimal_workflow_toml(&format!(
+        r#"
+[ci.release]
+publish_github = false
+publish_gitlab = true
+publish_crates = false
+[ci.release.workflows]
+verify = "workflows/release-verify.toml"
+build = "workflows/release-build.toml"
+gate = "workflows/release-gate.toml"
+{base_targets}
+"#
+    )))
+    .unwrap();
+    assert!(export_release_yaml(&missing_gitlab_wf, CiProvider::Gitlab, &opts).is_err());
+
+    // 6. GitLab release export independently supports: both, GitLab-only, crates-only, and none.
     let gl_a = export_release_yaml(&both_doc, CiProvider::Gitlab, &opts).unwrap();
     let gl_b = export_release_yaml(&both_doc, CiProvider::Gitlab, &opts).unwrap();
     assert_eq!(gl_a, gl_b);
     assert!(gl_a.starts_with(GENERATED_RELEASE_CI_HEADER));
     assert!(gl_a.contains("release_publish_crates:"));
-    assert!(gl_a.contains("release_publish_provider:"));
+    assert!(gl_a.contains("release_publish_gitlab:"));
+    assert!(gl_a.contains("workflows/gitlab/release-publish.toml"));
 
-    let gl_gh_only = export_release_yaml(&gh_only_doc, CiProvider::Gitlab, &opts).unwrap();
-    assert!(!gl_gh_only.contains("release_publish_crates:"));
-    assert!(gl_gh_only.contains("release_publish_provider:"));
+    let gl_only_toml = minimal_workflow_toml(&format!(
+        r#"
+[ci.release]
+publish_github = false
+publish_gitlab = true
+publish_crates = false
+
+[ci.release.workflows]
+verify = "workflows/release-verify.toml"
+build = "workflows/release-build.toml"
+gate = "workflows/release-gate.toml"
+publish_gitlab = "workflows/gitlab/release-publish.toml"
+{base_targets}
+"#
+    ));
+    let gl_only_doc = WorkflowDoc::parse_toml(&gl_only_toml).unwrap();
+    let gl_only = export_release_yaml(&gl_only_doc, CiProvider::Gitlab, &opts).unwrap();
+    assert!(!gl_only.contains("release_publish_crates:"));
+    assert!(gl_only.contains("release_publish_gitlab:"));
+
+    let gl_crates_only = export_release_yaml(&crates_only_doc, CiProvider::Gitlab, &opts).unwrap();
+    assert!(gl_crates_only.contains("release_publish_crates:"));
+    assert!(!gl_crates_only.contains("release_publish_gitlab:"));
+
+    let gl_none = export_release_yaml(&pre_only_doc, CiProvider::Gitlab, &opts).unwrap();
+    assert!(!gl_none.contains("  - publish\n"));
+    assert!(!gl_none.contains("release_publish_crates:"));
+    assert!(!gl_none.contains("release_publish_gitlab:"));
 
     // 7. YAML injection in workflow title is safely double-quoted.
     let mut injected = both_doc.clone();
