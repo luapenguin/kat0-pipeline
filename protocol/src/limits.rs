@@ -165,3 +165,19 @@ pub const MAX_CI_BRANCH_BYTES: usize = 128;
 pub const MAX_CI_PR_TYPES: usize = 24;
 /// Maximum UTF-8 byte length of a CI `concurrency.group` expression.
 pub const MAX_CI_CONCURRENCY_GROUP_BYTES: usize = 256;
+/// Maximum number of tag filters allowed on `[ci.github.triggers.push].tags`.
+pub const MAX_CI_TRIGGER_TAGS: usize = 32;
+/// Maximum UTF-8 byte length of a single CI tag filter pattern.
+pub const MAX_CI_TAG_BYTES: usize = 128;
+/// Maximum number of build targets allowed in `[[ci.release.targets]]`.
+pub const MAX_RELEASE_TARGETS: usize = 16;
+/// Maximum UTF-8 byte length of `[ci.release].provider_environment`.
+pub const MAX_RELEASE_ENV_NAME_BYTES: usize = 64;
+/// Maximum number of Debian cross-compilation packages allowed in `cross_apt` per target.
+pub const MAX_RELEASE_CROSS_APT_PACKAGES: usize = 8;
+/// Maximum UTF-8 byte length of a single Debian package name in `cross_apt`.
+pub const MAX_RELEASE_APT_PACKAGE_BYTES: usize = 64;
+/// Maximum number of pinned platform digests allowed in `[ci.release.kat0_digests]`.
+pub const MAX_RELEASE_KAT0_DIGESTS: usize = 16;
+/// Maximum number of GitHub Action SHA pin overrides allowed in `[ci.github.action_pins]`.
+pub const MAX_CI_ACTION_PIN_OVERRIDES: usize = 16;

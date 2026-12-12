@@ -9,13 +9,16 @@
 use std::{collections::BTreeSet, fmt::Write as _};
 
 use kat0_pipeline_protocol::limits::MAX_SHARDS;
+use serde::{Deserialize, Serialize};
 
 mod config;
+pub mod release_layout;
 
 pub use config::{
     DEFAULT_GITHUB_CONCURRENCY_GROUP, GITHUB_PULL_REQUEST_ACTIVITY_TYPES, GithubCiConfig,
     GithubConcurrencyConfig, GithubPullRequestTrigger, GithubPushTrigger, GithubTriggersConfig,
-    WorkflowCiConfig,
+    ReleaseArchiveFormat, ReleaseCiConfig, ReleaseCratesAuth, ReleaseKat0Source, ReleaseTargetSpec,
+    ReleaseWorkflowsConfig, WorkflowCiConfig, validate_debian_package_name, validate_target_triple,
 };
 
 use crate::{
@@ -59,7 +62,8 @@ impl CiProvider {
 }
 
 /// Target operating system runner for generated CI wrappers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CiTargetOs {
     /// Linux runner (`ubuntu-latest` on GitHub Actions; `.tar.gz` verified with `sha256sum`).
     Linux,

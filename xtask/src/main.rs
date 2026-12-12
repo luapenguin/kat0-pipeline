@@ -5,7 +5,7 @@
 mod ci;
 mod panel;
 mod policy;
-mod sha256;
+mod release;
 
 use std::process::ExitCode;
 
@@ -14,7 +14,8 @@ Usage:
     cargo run --locked -p xtask -- build-panel
     cargo run --locked -p xtask -- verify-panel [--manifest-only]
     cargo run --locked -p xtask -- check-policy
-    cargo run --locked -p xtask -- ci [--list | --only <check>[,<check>...]]";
+    cargo run --locked -p xtask -- ci [--list | --only <check>[,<check>...]]
+    cargo run --locked -p xtask -- release <clean|validate-version|tool-versions|notes|build|package|checksums>";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Task {
@@ -23,6 +24,7 @@ enum Task {
     VerifyPanel { rebuild: bool },
     CheckPolicy,
     Ci(ci::CiAction),
+    Release(release::ReleaseAction),
 }
 
 fn main() -> ExitCode {
@@ -47,6 +49,7 @@ fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
         Task::VerifyPanel { rebuild } => panel::verify(rebuild),
         Task::CheckPolicy => policy::verify(&panel::workspace_root()),
         Task::Ci(action) => ci::execute(action),
+        Task::Release(action) => release::execute(action),
     }
 }
 
@@ -58,6 +61,7 @@ fn parse(args: &[&str]) -> Result<Task, Box<dyn std::error::Error>> {
         ["verify-panel", "--manifest-only"] => Ok(Task::VerifyPanel { rebuild: false }),
         ["check-policy"] => Ok(Task::CheckPolicy),
         ["ci", rest @ ..] => Ok(Task::Ci(ci::parse_args(rest)?)),
+        ["release", rest @ ..] => Ok(Task::Release(release::parse_args(rest)?)),
         _ => Err(USAGE.into()),
     }
 }

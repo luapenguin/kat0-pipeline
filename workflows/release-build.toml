@@ -1,0 +1,18 @@
+schema_version = 1
+title = "Release Build"
+workers = 1
+fail_fast = true
+
+# Optional env overrides (validated in xtask):
+#   KAT0_RELEASE_TARGET        (default: host target triple)
+#   KAT0_RELEASE_ARCHIVE       (default: tar.gz on Unix, zip on Windows)
+#   KAT0_RELEASE_NATIVE_SMOKE  (default: true)
+[jobs.build]
+title = "Build, smoke-test, and package release archive with .sha256"
+stage = "Build"
+is_test = false
+timeout_ms = 1800000
+steps = [
+  { id = "compile-and-smoke", title = "Compile release binary and run native smoke test", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "release", "build"] },
+  { id = "package-archive", title = "Package archive (tar -a) and write atomic .sha256 digest", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "release", "package"] },
+]

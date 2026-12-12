@@ -6,18 +6,25 @@
 //! generated GitHub Actions `on:` events and workflow-level `concurrency:` settings
 //! without altering DAG execution or GitLab CI export.
 
-use std::{collections::BTreeSet, fmt, fmt::Write as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    fmt::Write as _,
+};
 
 use kat0_pipeline_protocol::limits::{
-    MAX_CI_BRANCH_BYTES, MAX_CI_CONCURRENCY_GROUP_BYTES, MAX_CI_PR_TYPES, MAX_CI_TRIGGER_BRANCHES,
+    MAX_CI_ACTION_PIN_OVERRIDES, MAX_CI_BRANCH_BYTES, MAX_CI_CONCURRENCY_GROUP_BYTES,
+    MAX_CI_PR_TYPES, MAX_CI_TAG_BYTES, MAX_CI_TRIGGER_BRANCHES, MAX_CI_TRIGGER_TAGS,
+    MAX_RELEASE_APT_PACKAGE_BYTES, MAX_RELEASE_CROSS_APT_PACKAGES, MAX_RELEASE_ENV_NAME_BYTES,
+    MAX_RELEASE_KAT0_DIGESTS, MAX_RELEASE_TARGETS,
 };
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 
-use super::yaml_double_quoted;
-use crate::EngineError;
+use super::{CiTargetOs, validate_repo_slug, yaml_double_quoted};
+use crate::{EngineError, validate_safe_rel_path, validate_sha256_hex};
 
 /// Default GitHub Actions concurrency group expression used when
 /// `[ci.github.concurrency]` omits `group`.
@@ -56,13 +63,19 @@ pub struct WorkflowCiConfig {
     /// GitHub Actions export settings (`[ci.github]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GithubCiConfig>,
+    /// Declarative release orchestration export settings (`[ci.release]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseCiConfig>,
 }
 
 impl WorkflowCiConfig {
-    /// Validates all configured CI provider sections.
+    /// Validates all configured CI provider and release sections.
     pub fn validate(&self) -> Result<(), EngineError> {
         if let Some(github) = &self.github {
             github.validate()?;
+        }
+        if let Some(release) = &self.release {
+            release.validate()?;
         }
         Ok(())
     }
@@ -81,10 +94,13 @@ pub struct GithubCiConfig {
     /// Optional workflow-level concurrency control (`[ci.github.concurrency]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<GithubConcurrencyConfig>,
+    /// Optional audited SHA-1 (40-hex) pin overrides for GitHub Actions (`[ci.github.action_pins]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub action_pins: BTreeMap<String, String>,
 }
 
 impl GithubCiConfig {
-    /// Validates trigger and concurrency settings for GitHub Actions export.
+    /// Validates trigger, concurrency, and action-pin settings for GitHub Actions export.
     pub fn validate(&self) -> Result<(), EngineError> {
         if let Some(triggers) = &self.triggers {
             triggers.validate()?;
@@ -92,6 +108,7 @@ impl GithubCiConfig {
         if let Some(concurrency) = &self.concurrency {
             concurrency.validate()?;
         }
+        validate_action_pins(&self.action_pins)?;
         Ok(())
     }
 }
@@ -127,6 +144,7 @@ impl GithubTriggersConfig {
     pub fn validate(&self) -> Result<(), EngineError> {
         if let Some(push) = &self.push {
             validate_branch_filters("push", &push.branches)?;
+            validate_tag_filters(&push.tags)?;
         }
         if let Some(pr) = &self.pull_request {
             validate_branch_filters("pull_request", &pr.branches)?;
@@ -144,14 +162,18 @@ impl GithubTriggersConfig {
 /// Configuration for the GitHub Actions `push` trigger (`[ci.github.triggers.push]`).
 ///
 /// Deserializes from either a boolean shorthand (`push = false`) or a table
-/// (`[ci.github.triggers.push]` with optional `enabled` defaulting to `true` and `branches`).
+/// (`[ci.github.triggers.push]` with optional `enabled` defaulting to `true`, `branches`, and
+/// `tags`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GithubPushTrigger {
     /// Whether the `push` event trigger is enabled (defaults to `true` for table syntax).
     pub enabled: bool,
-    /// Optional branch filter patterns; when empty, matches all branches.
+    /// Optional branch filter patterns; when empty, matches all branches unless `tags` is set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<String>,
+    /// Optional tag filter patterns (for example, `["v*.*.*"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl Default for GithubPushTrigger {
@@ -159,6 +181,7 @@ impl Default for GithubPushTrigger {
         Self {
             enabled: true,
             branches: Vec::new(),
+            tags: Vec::new(),
         }
     }
 }
@@ -175,6 +198,8 @@ impl<'de> Deserialize<'de> for GithubPushTrigger {
             enabled: bool,
             #[serde(default)]
             branches: Vec<String>,
+            #[serde(default)]
+            tags: Vec<String>,
         }
 
         struct PushTriggerVisitor;
@@ -193,6 +218,7 @@ impl<'de> Deserialize<'de> for GithubPushTrigger {
                 Ok(GithubPushTrigger {
                     enabled,
                     branches: Vec::new(),
+                    tags: Vec::new(),
                 })
             }
 
@@ -204,6 +230,7 @@ impl<'de> Deserialize<'de> for GithubPushTrigger {
                 Ok(GithubPushTrigger {
                     enabled: raw.enabled,
                     branches: raw.branches,
+                    tags: raw.tags,
                 })
             }
         }
@@ -467,6 +494,9 @@ pub(super) fn render_github_triggers(triggers: Option<&GithubTriggersConfig>, ya
                 format_yaml_flow_list(&push.branches)
             );
         }
+        if !push.tags.is_empty() {
+            let _ = writeln!(yaml, "    tags: [{}]", format_yaml_flow_list(&push.tags));
+        }
     }
     if let Some(pr) = cfg.pull_request.as_ref().filter(|trigger| trigger.enabled) {
         yaml.push_str("  pull_request:\n");
@@ -539,4 +569,419 @@ fn is_safe_plain_yaml_scalar(raw: &str) -> bool {
         raw.to_ascii_lowercase().as_str(),
         "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n"
     )
+}
+
+/// Source strategy for obtaining the `kat0-pipeline` binary inside generated release CI wrappers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseKat0Source {
+    /// Download a pinned release archive verified by `[ci.release.kat0_digests]` (or `SHA256SUMS.txt`).
+    #[default]
+    Release,
+    /// Build `kat0-pipeline` directly from the checked-out repository commit (dogfooding).
+    Source,
+}
+
+impl ReleaseKat0Source {
+    /// Canonical lowercase identifier (`release` or `source`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Source => "source",
+        }
+    }
+}
+
+/// Authentication mode for publishing workspace crates to crates.io.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseCratesAuth {
+    /// Ephemeral OIDC Trusted Publishing token minted inside the `publish-crates` job (`id-token: write`).
+    #[default]
+    Oidc,
+    /// Static `CARGO_REGISTRY_TOKEN` secret scoped to `environment: release` (fallback).
+    Token,
+}
+
+impl ReleaseCratesAuth {
+    /// Canonical lowercase identifier (`oidc` or `token`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Oidc => "oidc",
+            Self::Token => "token",
+        }
+    }
+}
+
+/// Archive format packaged for a release build target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReleaseArchiveFormat {
+    /// Gzipped tar archive (`.tar.gz`, Linux and macOS).
+    #[serde(rename = "tar.gz")]
+    TarGz,
+    /// ZIP archive (`.zip`, Windows via `tar.exe -a`).
+    #[serde(rename = "zip")]
+    Zip,
+}
+
+impl ReleaseArchiveFormat {
+    /// Canonical archive file extension without leading dot (`tar.gz` or `zip`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TarGz => "tar.gz",
+            Self::Zip => "zip",
+        }
+    }
+
+    /// Parses a canonical archive format string (`tar.gz` or `zip`).
+    pub fn parse(raw: &str) -> Result<Self, EngineError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tar.gz" => Ok(Self::TarGz),
+            "zip" => Ok(Self::Zip),
+            other => Err(EngineError::new(format!(
+                "Unknown release archive format {other:?}. Valid values: tar.gz, zip"
+            ))),
+        }
+    }
+}
+
+/// Repository-relative POSIX paths to the 6 reusable release sub-workflows (`[ci.release.workflows]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseWorkflowsConfig {
+    /// Verification sub-workflow path (default: `"workflows/release-verify.toml"`).
+    #[serde(default = "default_verify_workflow")]
+    pub verify: String,
+    /// Build & package sub-workflow path (default: `"workflows/release-build.toml"`).
+    #[serde(default = "default_build_workflow")]
+    pub build: String,
+    /// Gate & checksum sub-workflow path (default: `"workflows/release-gate.toml"`).
+    #[serde(default = "default_gate_workflow")]
+    pub gate: String,
+    /// Provider draft publication sub-workflow path (default: `"workflows/release-publish-draft.toml"`).
+    #[serde(default = "default_publish_draft_workflow")]
+    pub publish_draft: String,
+    /// crates.io publication sub-workflow path (default: `"workflows/release-publish-crates.toml"`).
+    #[serde(default = "default_publish_crates_workflow")]
+    pub publish_crates: String,
+    /// Release promotion sub-workflow path (default: `"workflows/release-promote.toml"`).
+    #[serde(default = "default_promote_workflow")]
+    pub promote: String,
+}
+
+impl Default for ReleaseWorkflowsConfig {
+    fn default() -> Self {
+        Self {
+            verify: default_verify_workflow(),
+            build: default_build_workflow(),
+            gate: default_gate_workflow(),
+            publish_draft: default_publish_draft_workflow(),
+            publish_crates: default_publish_crates_workflow(),
+            promote: default_promote_workflow(),
+        }
+    }
+}
+
+impl ReleaseWorkflowsConfig {
+    /// Returns all 6 configured sub-workflow `(role, path)` pairs in execution order.
+    pub fn all_entries(&self) -> [(&'static str, &str); 6] {
+        [
+            ("verify", self.verify.as_str()),
+            ("build", self.build.as_str()),
+            ("gate", self.gate.as_str()),
+            ("publish_draft", self.publish_draft.as_str()),
+            ("publish_crates", self.publish_crates.as_str()),
+            ("promote", self.promote.as_str()),
+        ]
+    }
+
+    /// Validates all 6 sub-workflow paths as safe, shell-free relative POSIX paths.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        for (role, path) in self.all_entries() {
+            let label = format!("ci.release.workflows.{role}");
+            validate_safe_rel_path(path, &label)?;
+            if has_disallowed_ci_path_chars(path) {
+                return Err(EngineError::new(format!(
+                    "Release workflow path {path:?} in [{label}] contains shell or whitespace characters"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Declarative build target entry under `[[ci.release.targets]]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseTargetSpec {
+    /// Rust target triple (for example, `"x86_64-unknown-linux-gnu"`).
+    pub triple: String,
+    /// Runner operating system (`linux`, `macos`, or `windows`).
+    pub os: CiTargetOs,
+    /// Archive format (`tar.gz` or `zip`).
+    pub archive: ReleaseArchiveFormat,
+    /// Whether the target binary can be smoke-tested natively on its runner (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub native_smoke: bool,
+    /// Optional Debian/Ubuntu cross-compilation packages installed on Linux runners.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_apt: Vec<String>,
+}
+
+impl ReleaseTargetSpec {
+    /// Validates target triple, OS/archive compatibility, and Debian `cross_apt` package names.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        validate_target_triple(&self.triple, "ci.release.targets[].triple")?;
+        if !self.cross_apt.is_empty() && self.os != CiTargetOs::Linux {
+            return Err(EngineError::new(format!(
+                "Release target {:?} declares `cross_apt` packages on non-Linux OS {:?}",
+                self.triple,
+                self.os.as_str()
+            )));
+        }
+        if self.cross_apt.len() > MAX_RELEASE_CROSS_APT_PACKAGES {
+            return Err(EngineError::new(format!(
+                "Release target {:?} exceeds maximum of {MAX_RELEASE_CROSS_APT_PACKAGES} cross_apt packages",
+                self.triple
+            )));
+        }
+        let mut seen_pkg = BTreeSet::new();
+        for pkg in &self.cross_apt {
+            validate_debian_package_name(pkg)?;
+            if !seen_pkg.insert(pkg.as_str()) {
+                return Err(EngineError::new(format!(
+                    "Duplicate cross_apt package {pkg:?} on release target {:?}",
+                    self.triple
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Declarative release pipeline export configuration declared under `[ci.release]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseCiConfig {
+    /// Protected CI deployment environment name used for publication jobs (default: `"release"`).
+    #[serde(default = "default_release_environment")]
+    pub provider_environment: String,
+    /// Strategy for obtaining the `kat0-pipeline` binary inside CI (`release` or `source`).
+    #[serde(default)]
+    pub kat0_from: ReleaseKat0Source,
+    /// Authentication strategy for publishing crates to crates.io (`oidc` or `token`).
+    #[serde(default)]
+    pub crates_auth: ReleaseCratesAuth,
+    /// Required git tag prefix gating publication jobs (default: `"v"`).
+    #[serde(default = "default_tag_prefix")]
+    pub publish_on_tag_prefix: String,
+    /// Optional map of target triple -> pinned 64-hex SHA-256 digest of the `kat0-pipeline`
+    /// release archive when `kat0_from == ReleaseKat0Source::Release`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kat0_digests: BTreeMap<String, String>,
+    /// Repository-relative POSIX paths to the 6 reusable release sub-workflows.
+    #[serde(default)]
+    pub workflows: ReleaseWorkflowsConfig,
+    /// Build target matrix (`1..=MAX_RELEASE_TARGETS`, unique target triples).
+    pub targets: Vec<ReleaseTargetSpec>,
+}
+
+impl ReleaseCiConfig {
+    /// Validates all release export settings, quotas, target triples, and security constraints.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        validate_environment_name(&self.provider_environment)?;
+        validate_tag_prefix(&self.publish_on_tag_prefix)?;
+        self.workflows.validate()?;
+
+        if self.kat0_digests.len() > MAX_RELEASE_KAT0_DIGESTS {
+            return Err(EngineError::new(format!(
+                "[ci.release.kat0_digests] exceeds maximum of {MAX_RELEASE_KAT0_DIGESTS} entries"
+            )));
+        }
+        for (triple, digest) in &self.kat0_digests {
+            validate_target_triple(triple, "ci.release.kat0_digests")?;
+            validate_sha256_hex(digest)?;
+        }
+
+        if self.targets.is_empty() {
+            return Err(EngineError::new(
+                "[ci.release].targets must specify at least one release build target",
+            ));
+        }
+        if self.targets.len() > MAX_RELEASE_TARGETS {
+            return Err(EngineError::new(format!(
+                "[ci.release].targets exceeds maximum of {MAX_RELEASE_TARGETS} entries"
+            )));
+        }
+        let mut seen_triples = BTreeSet::new();
+        for target in &self.targets {
+            target.validate()?;
+            if !seen_triples.insert(target.triple.as_str()) {
+                return Err(EngineError::new(format!(
+                    "Duplicate release target triple {:?} in [[ci.release.targets]]",
+                    target.triple
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_release_environment() -> String {
+    "release".to_owned()
+}
+
+fn default_tag_prefix() -> String {
+    "v".to_owned()
+}
+
+fn default_verify_workflow() -> String {
+    "workflows/release-verify.toml".to_owned()
+}
+
+fn default_build_workflow() -> String {
+    "workflows/release-build.toml".to_owned()
+}
+
+fn default_gate_workflow() -> String {
+    "workflows/release-gate.toml".to_owned()
+}
+
+fn default_publish_draft_workflow() -> String {
+    "workflows/release-publish-draft.toml".to_owned()
+}
+
+fn default_publish_crates_workflow() -> String {
+    "workflows/release-publish-crates.toml".to_owned()
+}
+
+fn default_promote_workflow() -> String {
+    "workflows/release-promote.toml".to_owned()
+}
+
+fn has_disallowed_ci_path_chars(path: &str) -> bool {
+    path.bytes().any(|b| {
+        matches!(
+            b,
+            b'\'' | b'"' | b'$' | b'`' | b'\\' | b';' | b'|' | b'&' | b'<' | b'>' | b' ' | b'\t'
+        )
+    })
+}
+
+fn validate_tag_filters(tags: &[String]) -> Result<(), EngineError> {
+    if tags.len() > MAX_CI_TRIGGER_TAGS {
+        return Err(EngineError::new(format!(
+            "GitHub Actions [ci.github.triggers.push].tags exceeds maximum of {MAX_CI_TRIGGER_TAGS} entries"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for tag in tags {
+        if tag.is_empty() || tag.trim().len() != tag.len() || tag.chars().any(char::is_control) {
+            return Err(EngineError::new(format!(
+                "Invalid tag filter {tag:?} in [ci.github.triggers.push].tags: must be non-empty without control characters or surrounding whitespace"
+            )));
+        }
+        if tag.len() > MAX_CI_TAG_BYTES {
+            return Err(EngineError::new(format!(
+                "Tag filter {tag:?} in [ci.github.triggers.push].tags exceeds maximum of {MAX_CI_TAG_BYTES} bytes"
+            )));
+        }
+        if !seen.insert(tag.as_str()) {
+            return Err(EngineError::new(format!(
+                "Duplicate tag filter {tag:?} in [ci.github.triggers.push].tags"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_action_pins(pins: &BTreeMap<String, String>) -> Result<(), EngineError> {
+    if pins.len() > MAX_CI_ACTION_PIN_OVERRIDES {
+        return Err(EngineError::new(format!(
+            "[ci.github.action_pins] exceeds maximum of {MAX_CI_ACTION_PIN_OVERRIDES} entries"
+        )));
+    }
+    for (action, sha) in pins {
+        validate_repo_slug(action)?;
+        if sha.len() != 40
+            || !sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(EngineError::new(format!(
+                "Invalid SHA-1 pin {sha:?} for action {action:?} in [ci.github.action_pins]: expected 40 lowercase hex characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_environment_name(name: &str) -> Result<(), EngineError> {
+    if name.is_empty()
+        || name.len() > MAX_RELEASE_ENV_NAME_BYTES
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || !name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return Err(EngineError::new(format!(
+            "Invalid [ci.release].provider_environment {name:?}: expected 1..={MAX_RELEASE_ENV_NAME_BYTES} ASCII [A-Za-z0-9._-] starting with alphanumeric"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_tag_prefix(prefix: &str) -> Result<(), EngineError> {
+    if prefix.is_empty()
+        || prefix.len() > 16
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        return Err(EngineError::new(format!(
+            "Invalid [ci.release].publish_on_tag_prefix {prefix:?}: expected 1..=16 safe ASCII tag prefix characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a Rust target triple identifier (e.g. `x86_64-unknown-linux-gnu`).
+pub fn validate_target_triple(triple: &str, field: &str) -> Result<(), EngineError> {
+    if triple.is_empty()
+        || triple.len() > 64
+        || !triple.contains('-')
+        || !triple
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !triple
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(EngineError::new(format!(
+            "Invalid Rust target triple {triple:?} in [{field}]"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a Debian package name per Debian Policy §5.6.1 (`^[a-z0-9][a-z0-9+.-]+$`, 2..=64 bytes).
+pub fn validate_debian_package_name(pkg: &str) -> Result<(), EngineError> {
+    let bytes = pkg.as_bytes();
+    let valid_first = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let valid_rest = bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'-'));
+    if bytes.len() < 2 || bytes.len() > MAX_RELEASE_APT_PACKAGE_BYTES || !valid_first || !valid_rest
+    {
+        return Err(EngineError::new(format!(
+            "Invalid Debian package name {pkg:?} in cross_apt: must match ^[a-z0-9][a-z0-9+.-]+$ (2..={MAX_RELEASE_APT_PACKAGE_BYTES} bytes)"
+        )));
+    }
+    Ok(())
 }

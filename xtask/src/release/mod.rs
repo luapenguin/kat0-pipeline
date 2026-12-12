@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Release automation subcommands (`cargo run --locked -p xtask -- release <subcommand>`).
+//!
+//! All paths derive from `panel::workspace_root()` + `kat0_pipeline_engine::ci_export::release_layout`.
+
+mod build;
+mod checksums;
+mod clean;
+mod command;
+mod model;
+mod notes;
+mod package;
+mod version;
+
+use model::{ReleasePaths, ReleaseResult};
+
+const RELEASE_USAGE: &str = "\
+Usage:
+    cargo run --locked -p xtask -- release clean
+    cargo run --locked -p xtask -- release validate-version
+    cargo run --locked -p xtask -- release tool-versions
+    cargo run --locked -p xtask -- release notes
+    cargo run --locked -p xtask -- release build
+    cargo run --locked -p xtask -- release package
+    cargo run --locked -p xtask -- release checksums";
+
+/// Parsed subcommand for `xtask release`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseAction {
+    Clean,
+    ValidateVersion,
+    ToolVersions,
+    Notes,
+    Build,
+    Package,
+    Checksums,
+}
+
+/// Parses arguments passed after `release`.
+pub fn parse_args(args: &[&str]) -> ReleaseResult<ReleaseAction> {
+    match args {
+        ["clean"] => Ok(ReleaseAction::Clean),
+        ["validate-version"] => Ok(ReleaseAction::ValidateVersion),
+        ["tool-versions"] => Ok(ReleaseAction::ToolVersions),
+        ["notes"] => Ok(ReleaseAction::Notes),
+        ["build"] => Ok(ReleaseAction::Build),
+        ["package"] => Ok(ReleaseAction::Package),
+        ["checksums"] => Ok(ReleaseAction::Checksums),
+        _ => Err(RELEASE_USAGE.into()),
+    }
+}
+
+/// Executes the parsed `release` subcommand against the workspace root.
+pub fn execute(action: ReleaseAction) -> ReleaseResult {
+    let paths = ReleasePaths::from_workspace();
+    match action {
+        ReleaseAction::Clean => clean::run(&paths),
+        ReleaseAction::ValidateVersion => version::validate_version(&paths),
+        ReleaseAction::ToolVersions => version::record_tool_versions(&paths),
+        ReleaseAction::Notes => notes::run(&paths),
+        ReleaseAction::Build => build::run(&paths),
+        ReleaseAction::Package => package::run(&paths),
+        ReleaseAction::Checksums => checksums::run(&paths),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use kat0_pipeline_engine::{ci_export::release_layout, sha256};
+
+    use super::*;
+
+    #[test]
+    fn parses_release_subcommands() {
+        assert_eq!(parse_args(&["clean"]).unwrap(), ReleaseAction::Clean);
+        assert_eq!(
+            parse_args(&["validate-version"]).unwrap(),
+            ReleaseAction::ValidateVersion
+        );
+        assert_eq!(
+            parse_args(&["tool-versions"]).unwrap(),
+            ReleaseAction::ToolVersions
+        );
+        assert_eq!(parse_args(&["notes"]).unwrap(), ReleaseAction::Notes);
+        assert_eq!(parse_args(&["build"]).unwrap(), ReleaseAction::Build);
+        assert_eq!(parse_args(&["package"]).unwrap(), ReleaseAction::Package);
+        assert_eq!(
+            parse_args(&["checksums"]).unwrap(),
+            ReleaseAction::Checksums
+        );
+        assert!(parse_args(&[]).is_err());
+        assert!(parse_args(&["unknown"]).is_err());
+        assert!(parse_args(&["clean", "--extra"]).is_err());
+    }
+
+    #[test]
+    fn clean_removes_only_derived_artifacts_and_preserves_local_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ReleasePaths::new(dir.path().to_path_buf());
+        let local_run = dir
+            .path()
+            .join(release_layout::RELEASE_LOCAL_RUNS_DIR)
+            .join("run-123");
+        fs::create_dir_all(&local_run).unwrap();
+        fs::write(local_run.join("snapshot.json"), b"{}").unwrap();
+
+        model::write_atomic_noclobber(&paths.notes_path(), b"notes").unwrap();
+        model::write_atomic_noclobber(&paths.tool_versions_path(), b"{}").unwrap();
+        model::write_atomic_noclobber(&paths.dist_dir().join("a.tar.gz"), b"abc").unwrap();
+
+        clean::run(&paths).unwrap();
+
+        assert!(!paths.dist_dir().exists());
+        assert!(!paths.notes_path().exists());
+        assert!(!paths.tool_versions_path().exists());
+        assert!(local_run.join("snapshot.json").is_file());
+
+        // Second clean is an idempotent no-op.
+        clean::run(&paths).unwrap();
+    }
+
+    #[test]
+    fn extracts_changelog_section_with_strict_and_unreleased_fallback_modes() {
+        let changelog = "\
+# Changelog
+
+## [Unreleased]
+
+### Added
+- Pending feature
+
+## [0.17.2] - 2026-12-11
+
+### Added
+- Shipped feature
+";
+        let (shipped, kind) = notes::extract_changelog_section(changelog, "0.17.2", false).unwrap();
+        assert_eq!(kind, "version");
+        assert!(shipped.contains("Shipped feature"));
+
+        let (unreleased, kind) =
+            notes::extract_changelog_section(changelog, "0.18.0", true).unwrap();
+        assert_eq!(kind, "Unreleased");
+        assert!(unreleased.contains("Pending feature"));
+
+        // Strict tagged release mode rejects missing explicit version section.
+        assert!(notes::extract_changelog_section(changelog, "0.18.0", false).is_err());
+    }
+
+    #[test]
+    fn checksums_verifies_sidecars_rejects_orphans_and_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ReleasePaths::new(dir.path().to_path_buf());
+        let dist = paths.dist_dir();
+        fs::create_dir_all(&dist).unwrap();
+
+        let archive_a = "kat0-pipeline-v0.18.0-aarch64-apple-darwin.tar.gz";
+        let archive_b = "kat0-pipeline-v0.18.0-x86_64-unknown-linux-gnu.tar.gz";
+        let bytes_a = b"archive-a-bytes";
+        let bytes_b = b"archive-b-bytes";
+        let hash_a = sha256::hex_prefix(bytes_a, 32);
+        let hash_b = sha256::hex_prefix(bytes_b, 32);
+
+        fs::write(dist.join(archive_b), bytes_b).unwrap();
+        fs::write(
+            dist.join(release_layout::release_digest_filename(archive_b)),
+            release_layout::format_checksum_line(&hash_b, archive_b),
+        )
+        .unwrap();
+        fs::write(dist.join(archive_a), bytes_a).unwrap();
+        fs::write(
+            dist.join(release_layout::release_digest_filename(archive_a)),
+            release_layout::format_checksum_line(&hash_a, archive_a),
+        )
+        .unwrap();
+
+        checksums::verify_and_write_sums(&paths, "v0.18.0").unwrap();
+        let sums = fs::read_to_string(paths.sha256sums_path()).unwrap();
+        assert_eq!(
+            sums,
+            format!("{hash_a}  {archive_a}\n{hash_b}  {archive_b}\n")
+        );
+
+        // Stale archive from older version is rejected fail-closed.
+        fs::remove_file(paths.sha256sums_path()).unwrap();
+        fs::write(
+            dist.join("kat0-pipeline-v0.17.2-x86_64-unknown-linux-gnu.tar.gz"),
+            b"old",
+        )
+        .unwrap();
+        assert!(checksums::verify_and_write_sums(&paths, "v0.18.0").is_err());
+
+        // Tampered archive digest is rejected.
+        fs::remove_file(dist.join("kat0-pipeline-v0.17.2-x86_64-unknown-linux-gnu.tar.gz"))
+            .unwrap();
+        fs::write(dist.join(archive_a), b"tampered").unwrap();
+        assert!(checksums::verify_and_write_sums(&paths, "v0.18.0").is_err());
+    }
+}
