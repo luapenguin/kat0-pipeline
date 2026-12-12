@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- `kat0-pipeline` CLI (`exec` / `check`):
+  - Added `--workspace-root <DIR>` to `exec` and `check` (defaulting to the workflow parent directory for backwards compatibility), validating containment and anti-symlink invariants via `std::fs::canonicalize` while storing `std::path::absolute(...)` as `runtime.workspace_root` (always absolute across Unix and Windows without Windows `\\?\` UNC verbatim prefixes).
+  - Resolved and passed the real repository-relative POSIX `root_rel_path` (e.g. `workflows/release-verify.toml` or `release.toml`) to `resolve_workflow` in both `--workspace-root` and default modes, preserving `.kat0/workflows.lock` parity and direct cycle detection with real filenames.
+
+### Changed
+
+- `kat0-pipeline` CLI (`exec`):
+  - **Windows behavior change:** `StepCommand::Argv` steps whose `program` is a relative path containing a path separator (`/` or `\`, e.g. `target/debug/xtask` or `./scripts/tool`) now deterministically resolve against the step's absolute `cwd` (`<workspace_root>/<working_dir>`) before spawning, matching Unix semantics instead of resolving relative to the parent process `cwd` when combined with `working_dir`. Bare executable names (`cargo`, `gh`, `git`) continue using `PATH` lookup unchanged.
+
 ## [0.17.2] - 2026-12-11
 
 ### Added

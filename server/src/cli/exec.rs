@@ -41,6 +41,7 @@ OPTIONS:
     --strict-digests            Require explicit SHA-256 `image_digest` on all sandbox profiles and service containers
     --json                      Emit compact pre-flight JSON summary to stdout (ideal for CI scripts and AI agents)
     --artifact-store <DIR>      Directory for the local content-addressed artifact store (CAS)
+    --workspace-root <DIR>      Repository/workspace root directory containing the workflow (defaults to workflow parent dir)
     --lockfile <FILE>           SHA-256 lockfile pinning reusable workflows (defaults to .kat0/workflows.lock if present)
     --history-db <PATH>         Persist run metrics/audit into SQLite history DB (e.g. .kat0/history.db; stateless if omitted)
     --vault <FILE>              Encrypted local secrets vault (ChaCha20-Poly1305; key via KAT0_PIPELINE_VAULT_KEY)
@@ -74,6 +75,7 @@ pub(super) struct ExecCommand {
     pub(super) strict_digests: bool,
     pub(super) json_output: bool,
     pub(super) artifact_store: Option<PathBuf>,
+    pub(super) workspace_root: Option<PathBuf>,
     pub(super) lockfile_path: Option<PathBuf>,
     pub(super) history_db: Option<PathBuf>,
     pub(super) vault_path: Option<PathBuf>,
@@ -103,6 +105,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
     let mut strict_digests = false;
     let mut json_output = false;
     let mut artifact_store: Option<PathBuf> = None;
+    let mut workspace_root: Option<PathBuf> = None;
     let mut lockfile_path: Option<PathBuf> = None;
     let mut history_db: Option<PathBuf> = None;
     let mut vault_path: Option<PathBuf> = None;
@@ -218,6 +221,13 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
                     .get(index + 1)
                     .ok_or_else(|| "Missing directory path for --artifact-store".to_owned())?;
                 artifact_store = Some(PathBuf::from(value));
+                index += 2;
+            }
+            Some("--workspace-root") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "Missing directory path for --workspace-root".to_owned())?;
+                workspace_root = Some(PathBuf::from(value));
                 index += 2;
             }
             Some("--lockfile") => {
@@ -396,6 +406,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
         strict_digests,
         json_output,
         artifact_store,
+        workspace_root,
         lockfile_path,
         history_db,
         vault_path,
@@ -428,6 +439,7 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
     options.strict_digests = parsed.strict_digests;
     options.json_output = parsed.json_output;
     options.artifact_store = parsed.artifact_store;
+    options.workspace_root = parsed.workspace_root;
     options.lockfile_path = parsed.lockfile_path;
     options.history_db = parsed.history_db;
     options.vault_path = parsed.vault_path;
@@ -536,9 +548,11 @@ mod tests {
             "origin/main",
             "--strict-digests",
             "--json",
+            "--workspace-root",
+            ".",
             "--output-dir",
             "/tmp/out",
-            "kat0-pipeline.toml",
+            "workflows/kat0-pipeline.toml",
         ]))
         .unwrap() else {
             panic!("expected exec command");
@@ -550,10 +564,15 @@ mod tests {
         assert_eq!(parsed.changed_since.as_deref(), Some("origin/main"));
         assert!(parsed.strict_digests);
         assert!(parsed.json_output);
+        assert_eq!(parsed.workspace_root, Some(PathBuf::from(".")));
         assert_eq!(parsed.vars.get("env").map(String::as_str), Some("staging"));
-        assert_eq!(parsed.workflow_path, PathBuf::from("kat0-pipeline.toml"));
+        assert_eq!(
+            parsed.workflow_path,
+            PathBuf::from("workflows/kat0-pipeline.toml")
+        );
 
         assert!(parse(&os(&[])).is_err());
+        assert!(parse(&os(&["--workspace-root"])).is_err());
         assert!(parse(&os(&["--workers", "0", "a.toml"])).is_err());
         assert!(parse(&os(&["--var", "noequals", "a.toml"])).is_err());
         assert!(parse(&os(&["--changed-since", "--upload-pack=evil", "a.toml"])).is_err());

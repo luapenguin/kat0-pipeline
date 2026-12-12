@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fs as std_fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
@@ -92,6 +92,18 @@ impl BoundedStderrBuffer {
     }
 }
 
+/// Resolves relative `program` paths containing a path separator against `cwd` so
+/// `Command::new(program).current_dir(cwd)` behaves deterministically across Unix and Windows.
+/// Bare executable names (`"cargo"`, `"gh"`) and already-absolute paths are returned unchanged.
+pub(super) fn resolve_argv_program(program: &str, cwd: &Path) -> PathBuf {
+    let path = Path::new(program);
+    if !path.is_absolute() && (program.contains('/') || program.contains('\\')) {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub(crate) fn build_shell_command(script: &str) -> Command {
     #[cfg(windows)]
     {
@@ -150,7 +162,8 @@ pub(super) async fn run_single_step(
                     }
                 };
             }
-            let mut command = Command::new(program);
+            let resolved_program = resolve_argv_program(program, cwd);
+            let mut command = Command::new(resolved_program);
             command.args(args);
             command
         }

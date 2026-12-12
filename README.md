@@ -57,6 +57,7 @@ kat0-pipeline init --template rust
 
 # Validate DAG, lockfile SHA-256, sandbox digests, and cross-platform shell portability
 kat0-pipeline check --strict-portable --strict-digests kat0-pipeline.toml
+kat0-pipeline check --workspace-root . workflows/release-verify.toml
 
 # Generate or verify a thin GitHub Actions / GitLab CI wrapper synced with kat0-pipeline.toml
 kat0-pipeline export-ci --github --shards 2
@@ -132,8 +133,11 @@ kat0-pipeline exec --strict-digests --history-db .kat0/history.db kat0-pipeline.
 kat0-pipeline exec --shard 1/2 --shard-strategy duration --shard-timings prev/snapshot.json kat0-pipeline.toml
 kat0-pipeline exec --rerun-failed prev/snapshot.json kat0-pipeline.toml
 kat0-pipeline exec --artifact-store target/cas --lockfile .kat0/workflows.lock kat0-pipeline.toml
+kat0-pipeline exec --workspace-root . workflows/release-verify.toml
 kat0-pipeline exec --history-db .kat0/history.db --vault .kat0/vault.enc --rerun-failed latest kat0-pipeline.toml
 ```
+
+Use `--workspace-root <DIR>` (on `exec` and `check`) when running a workflow stored in a subdirectory (such as `workflows/*.toml`) so step working directories (`cwd`), reusable `uses` confinement, `.kat0/workflows.lock`, workspace artifact handoffs, `--changed-since`, git metadata detection, and adapters all resolve against the repository root. Note that `--artifact-store <DIR>` remains relative to the invoking process `cwd` (or uses an ephemeral temporary directory when omitted).
 
 ### Inspect run history, flaky test stats, and encrypted local vault (`history`, `stats`, `vault`)
 
