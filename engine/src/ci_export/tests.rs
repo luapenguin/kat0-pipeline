@@ -716,7 +716,10 @@ native_smoke = true
     assert_eq!(release.crates_auth, ReleaseCratesAuth::Oidc);
     assert_eq!(release.targets.len(), 3);
     assert_eq!(release.workflows.verify, "workflows/release-verify.toml");
-    assert_eq!(release.workflows.promote, "workflows/release-promote.toml");
+    assert_eq!(
+        release.workflows.promote.as_deref(),
+        Some("workflows/release-promote.toml")
+    );
 
     // Unknown field under [ci.release] rejected (`deny_unknown_fields`).
     assert!(
@@ -859,4 +862,223 @@ archive = "tar.gz"
         release_layout::format_checksum_line(&sha256_digest, &archive),
         format!("{sha256_digest}  {archive}\n")
     );
+}
+
+#[test]
+fn export_release_yaml_covers_composable_channels_determinism_token_confinement_and_overrides() {
+    let base_targets = r#"
+[[ci.release.targets]]
+triple = "x86_64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+native_smoke = true
+
+[[ci.release.targets]]
+triple = "aarch64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+native_smoke = false
+cross_apt = ["gcc-aarch64-linux-gnu", "libc6-dev-arm64-cross"]
+
+[[ci.release.targets]]
+triple = "x86_64-pc-windows-msvc"
+os = "windows"
+archive = "zip"
+native_smoke = true
+"#;
+
+    let custom_checkout_sha = "1".repeat(40);
+    // 1. Both channels enabled (GitHub + crates.io OIDC) + action_pins override.
+    let both_toml = minimal_workflow_toml(&format!(
+        r#"
+[ci.github.triggers]
+push = {{ tags = ["v*.*.*"] }}
+workflow_dispatch = true
+
+[ci.github.action_pins]
+"actions/checkout" = "{custom_checkout_sha}"
+
+[ci.release]
+provider_environment = "release"
+kat0_from = "source"
+publish_github = true
+publish_crates = true
+crates_auth = "oidc"
+publish_on_tag_prefix = "v"
+
+[ci.release.workflows]
+verify = "workflows/release-verify.toml"
+build = "workflows/release-build.toml"
+gate = "workflows/release-gate.toml"
+publish_draft = "workflows/release-publish-draft.toml"
+publish_crates = "workflows/release-publish-crates.toml"
+promote = "workflows/release-promote.toml"
+{base_targets}
+"#
+    ));
+    let both_doc = WorkflowDoc::parse_toml(&both_toml).unwrap();
+    let opts = ReleaseExportOptions::new("release.toml", "0.21.0");
+    let gh_a = export_release_yaml(&both_doc, CiProvider::Github, &opts).unwrap();
+    let gh_b = export_release_yaml(&both_doc, CiProvider::Github, &opts).unwrap();
+    assert_eq!(
+        gh_a, gh_b,
+        "GitHub release export must be byte-deterministic"
+    );
+
+    assert!(gh_a.starts_with(GENERATED_RELEASE_CI_HEADER));
+    assert!(gh_a.contains("\npermissions: {}\n"));
+    assert!(gh_a.contains(&format!(
+        "actions/checkout@{custom_checkout_sha} # override"
+    )));
+    assert!(gh_a.contains(actions_pins::ACTION_CRATES_IO_AUTH_SHA));
+    assert!(gh_a.contains(actions_pins::ACTION_INSTALL_ACTION_SHA));
+    assert!(gh_a.contains("id-token: write"));
+    assert!(gh_a.contains("needs: [publish-draft, publish-crates]"));
+    assert!(gh_a.contains("target/kat0-release/reports/build-*/snapshot.json"));
+    assert!(gh_a.contains("--workspace-root ."));
+    assert_eq!(gh_a.matches("cargo build --locked -p xtask").count(), 3);
+    assert_eq!(
+        gh_a.matches("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
+            .count(),
+        3
+    );
+    assert!(!gh_a.contains("rust-cache"));
+    assert!(!gh_a.contains("shell: pwsh"));
+    assert!(!gh_a.contains("Compress-Archive"));
+
+    // Confirm tokens never appear in job-level env or before `cargo build --locked -p xtask`.
+    for (job_header, token_key) in [
+        ("\n  publish-draft:\n", "GH_TOKEN:"),
+        ("\n  publish-crates:\n", "CARGO_REGISTRY_TOKEN:"),
+        ("\n  promote:\n", "GH_TOKEN:"),
+    ] {
+        let start = gh_a.find(job_header).expect("missing publish job");
+        let slice = &gh_a[start..];
+        let build_idx = slice
+            .find("cargo build --locked -p xtask")
+            .expect("missing precompile step");
+        let token_idx = slice.find(token_key).expect("missing token env");
+        assert!(
+            build_idx < token_idx,
+            "xtask precompile must occur before {token_key} in {job_header}"
+        );
+    }
+
+    // 2. GitHub-only mode (`publish_github = true, publish_crates = false`, without publish_crates workflow).
+    let gh_only_toml = minimal_workflow_toml(&format!(
+        r#"
+[ci.release]
+publish_github = true
+publish_crates = false
+kat0_from = "source"
+
+[ci.release.workflows]
+verify = "workflows/release-verify.toml"
+build = "workflows/release-build.toml"
+gate = "workflows/release-gate.toml"
+publish_draft = "workflows/release-publish-draft.toml"
+promote = "workflows/release-promote.toml"
+{base_targets}
+"#
+    ));
+    let gh_only_doc = WorkflowDoc::parse_toml(&gh_only_toml).unwrap();
+    let gh_only = export_release_yaml(&gh_only_doc, CiProvider::Github, &opts).unwrap();
+    assert!(gh_only.contains("\n  publish-draft:\n"));
+    assert!(gh_only.contains("\n  promote:\n"));
+    assert!(gh_only.contains("needs: [publish-draft]\n"));
+    assert!(!gh_only.contains("\n  publish-crates:\n"));
+    assert!(!gh_only.contains("id-token: write"));
+    assert!(!gh_only.contains("crates-io-auth-action"));
+    assert_eq!(gh_only.matches("cargo build --locked -p xtask").count(), 2);
+
+    // 3. crates.io-only mode with static token (`publish_github = false, publish_crates = true, crates_auth = "token"`).
+    let crates_only_toml = minimal_workflow_toml(&format!(
+        r#"
+[ci.release]
+publish_github = false
+publish_crates = true
+crates_auth = "token"
+kat0_from = "release"
+
+[ci.release.kat0_digests]
+x86_64-unknown-linux-gnu = "{}"
+
+[ci.release.workflows]
+verify = "workflows/release-verify.toml"
+build = "workflows/release-build.toml"
+gate = "workflows/release-gate.toml"
+publish_crates = "workflows/release-publish-crates.toml"
+{base_targets}
+"#,
+        "a".repeat(64)
+    ));
+    let crates_only_doc = WorkflowDoc::parse_toml(&crates_only_toml).unwrap();
+    let crates_only = export_release_yaml(&crates_only_doc, CiProvider::Github, &opts).unwrap();
+    assert!(!crates_only.contains("\n  publish-draft:\n"));
+    assert!(!crates_only.contains("\n  promote:\n"));
+    assert!(crates_only.contains("\n  publish-crates:\n"));
+    assert!(crates_only.contains("needs: [verify, build, gate]\n"));
+    assert!(!crates_only.contains("id-token: write"));
+    assert!(!crates_only.contains("crates-io-auth-action"));
+    assert!(crates_only.contains("CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}"));
+    assert!(crates_only.contains(&"a".repeat(64)));
+    assert_eq!(
+        crates_only.matches("cargo build --locked -p xtask").count(),
+        1
+    );
+
+    // 4. Pre-release only (`publish_github = false, publish_crates = false`).
+    let pre_only_toml = minimal_workflow_toml(&format!(
+        r#"
+[ci.release]
+publish_github = false
+publish_crates = false
+
+[ci.release.workflows]
+verify = "workflows/release-verify.toml"
+build = "workflows/release-build.toml"
+gate = "workflows/release-gate.toml"
+{base_targets}
+"#
+    ));
+    let pre_only_doc = WorkflowDoc::parse_toml(&pre_only_toml).unwrap();
+    let pre_only = export_release_yaml(&pre_only_doc, CiProvider::Github, &opts).unwrap();
+    assert!(!pre_only.contains("\n  publish-draft:\n"));
+    assert!(!pre_only.contains("\n  publish-crates:\n"));
+    assert!(!pre_only.contains("\n  promote:\n"));
+
+    // 5. Missing required sub-workflow when channel is enabled is rejected.
+    let missing_crates_wf = WorkflowDoc::parse_toml(&minimal_workflow_toml(&format!(
+        r#"
+[ci.release]
+publish_github = false
+publish_crates = true
+[ci.release.workflows]
+verify = "workflows/release-verify.toml"
+build = "workflows/release-build.toml"
+gate = "workflows/release-gate.toml"
+{base_targets}
+"#
+    )))
+    .unwrap();
+    assert!(export_release_yaml(&missing_crates_wf, CiProvider::Github, &opts).is_err());
+
+    // 6. GitLab release export is deterministic and respects publish channels.
+    let gl_a = export_release_yaml(&both_doc, CiProvider::Gitlab, &opts).unwrap();
+    let gl_b = export_release_yaml(&both_doc, CiProvider::Gitlab, &opts).unwrap();
+    assert_eq!(gl_a, gl_b);
+    assert!(gl_a.starts_with(GENERATED_RELEASE_CI_HEADER));
+    assert!(gl_a.contains("release_publish_crates:"));
+    assert!(gl_a.contains("release_publish_provider:"));
+
+    let gl_gh_only = export_release_yaml(&gh_only_doc, CiProvider::Gitlab, &opts).unwrap();
+    assert!(!gl_gh_only.contains("release_publish_crates:"));
+    assert!(gl_gh_only.contains("release_publish_provider:"));
+
+    // 7. YAML injection in workflow title is safely double-quoted.
+    let mut injected = both_doc.clone();
+    injected.title = "Release\"\npermissions:\n  contents: write".to_owned();
+    let escaped_gh = export_release_yaml(&injected, CiProvider::Github, &opts).unwrap();
+    assert!(escaped_gh.contains("name: \"Release\\\" permissions:   contents: write\""));
+    assert!(escaped_gh.contains("\npermissions: {}\n"));
 }

@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use kat0_pipeline_engine::{ci_export::release_layout, validate_sha256_hex};
+use kat0_pipeline_engine::{WorkflowDoc, ci_export::release_layout, validate_sha256_hex};
 use serde::Deserialize;
 
 use crate::ci::PUBLISHABLE_CRATES;
@@ -194,37 +194,48 @@ pub(super) fn promote_with(
     let cwd = paths.workspace_root();
 
     let expected_assets = load_verified_expected_assets(paths)?;
+    let require_crates = resolve_require_crates_published(paths)?;
 
-    let crate_statuses =
-        sparse_index::query_workspace_crates(runner, cwd, version.as_str(), index_retry_delays)?;
-    let mut missing_crates: Vec<&str> = Vec::new();
-    let mut yanked_crates: Vec<&str> = Vec::new();
-    for crate_name in PUBLISHABLE_CRATES {
-        match crate_statuses.get(crate_name).copied() {
-            Some(CrateIndexStatus::Published) => {}
-            Some(CrateIndexStatus::Yanked) => yanked_crates.push(crate_name),
-            Some(CrateIndexStatus::Missing) | None => missing_crates.push(crate_name),
+    if require_crates {
+        let crate_statuses = sparse_index::query_workspace_crates(
+            runner,
+            cwd,
+            version.as_str(),
+            index_retry_delays,
+        )?;
+        let mut missing_crates: Vec<&str> = Vec::new();
+        let mut yanked_crates: Vec<&str> = Vec::new();
+        for crate_name in PUBLISHABLE_CRATES {
+            match crate_statuses.get(crate_name).copied() {
+                Some(CrateIndexStatus::Published) => {}
+                Some(CrateIndexStatus::Yanked) => yanked_crates.push(crate_name),
+                Some(CrateIndexStatus::Missing) | None => missing_crates.push(crate_name),
+            }
         }
-    }
-    if !yanked_crates.is_empty() {
-        return Err(format!(
-            "Refusing to promote GitHub release {}: crates.io version {} is YANKED for [{}]. \
-             Human decision required (do not promote an inconsistent release; cut a patch version instead).",
-            tag.as_str(),
-            version.as_str(),
-            yanked_crates.join(", ")
-        )
-        .into());
-    }
-    if !missing_crates.is_empty() {
-        return Err(format!(
-            "Refusing to promote GitHub release {}: crates.io version {} is still missing for [{}]. \
-             Re-run publish-crates before promoting.",
-            tag.as_str(),
-            version.as_str(),
-            missing_crates.join(", ")
-        )
-        .into());
+        if !yanked_crates.is_empty() {
+            return Err(format!(
+                "Refusing to promote GitHub release {}: crates.io version {} is YANKED for [{}]. \
+                 Human decision required (do not promote an inconsistent release; cut a patch version instead).",
+                tag.as_str(),
+                version.as_str(),
+                yanked_crates.join(", ")
+            )
+            .into());
+        }
+        if !missing_crates.is_empty() {
+            return Err(format!(
+                "Refusing to promote GitHub release {}: crates.io version {} is still missing for [{}]. \
+                 Re-run publish-crates before promoting.",
+                tag.as_str(),
+                version.as_str(),
+                missing_crates.join(", ")
+            )
+            .into());
+        }
+    } else {
+        println!(
+            "Skipping crates.io sparse-index check because [ci.release].publish_crates = false in release.toml."
+        );
     }
 
     let release = fetch_github_release(runner, cwd, tag.as_str())?.ok_or_else(|| {
@@ -238,7 +249,7 @@ pub(super) fn promote_with(
 
     if !release.is_draft {
         println!(
-            "GitHub release {} is already public with matching digests and all 6 crates published (no-op).",
+            "GitHub release {} is already public with matching digests (no-op).",
             tag.as_str()
         );
         return Ok(());
@@ -250,12 +261,52 @@ pub(super) fn promote_with(
         return Err(format_command_failure("gh", &edit_args, &output).into());
     }
 
-    println!(
-        "Promoted GitHub release {} to public after verifying all 6 crates and {} asset digest(s).",
-        tag.as_str(),
-        expected_assets.len()
-    );
+    if require_crates {
+        println!(
+            "Promoted GitHub release {} to public after verifying all 6 crates and {} asset digest(s).",
+            tag.as_str(),
+            expected_assets.len()
+        );
+    } else {
+        println!(
+            "Promoted GitHub release {} to public after verifying {} asset digest(s) (GitHub-only mode).",
+            tag.as_str(),
+            expected_assets.len()
+        );
+    }
     Ok(())
+}
+
+/// Reads `[ci.release].publish_crates` from `<workspace_root>/release.toml`.
+/// Defaults fail-closed to `true` when `release.toml` or `[ci.release]` is absent.
+fn resolve_require_crates_published(paths: &ReleasePaths) -> ReleaseResult<bool> {
+    let release_toml = paths.workspace_root().join("release.toml");
+    let meta = match fs::symlink_metadata(&release_toml) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(err) => {
+            return Err(format!("Failed to access {}: {err}", release_toml.display()).into());
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing symlink for release.toml: {}",
+            release_toml.display()
+        )
+        .into());
+    }
+    let raw = fs::read_to_string(&release_toml)
+        .map_err(|err| format!("Failed to read {}: {err}", release_toml.display()))?;
+    let doc = WorkflowDoc::parse_toml(&raw)
+        .map_err(|err| format!("Failed to parse {}: {err}", release_toml.display()))?;
+    if let Some(ci) = &doc.ci {
+        ci.validate()
+            .map_err(|err| format!("Invalid [ci] in {}: {err}", release_toml.display()))?;
+        if let Some(release_cfg) = &ci.release {
+            return Ok(release_cfg.publish_crates);
+        }
+    }
+    Ok(true)
 }
 
 /// Loads `dist/SHA256SUMS.txt`, validates every local file's SHA-256 digest on disk, and returns
@@ -869,5 +920,86 @@ mod tests {
             }
         });
         promote_with(&fx.paths, &already_public_runner, &[]).unwrap();
+    }
+
+    #[test]
+    fn promote_skips_crates_index_when_release_toml_disables_publish_crates_and_still_verifies_digests()
+     {
+        let fx = setup_fixture("0.21.0");
+        fs::write(
+            fx.paths.workspace_root().join("release.toml"),
+            r#"
+schema_version = 1
+title = "GitHub-Only Release"
+
+[ci.release]
+publish_github = true
+publish_crates = false
+
+[ci.release.workflows]
+verify = "workflows/release-verify.toml"
+build = "workflows/release-build.toml"
+gate = "workflows/release-gate.toml"
+publish_draft = "workflows/release-publish-draft.toml"
+promote = "workflows/release-promote.toml"
+
+[[ci.release.targets]]
+triple = "x86_64-unknown-linux-gnu"
+os = "linux"
+archive = "tar.gz"
+
+[jobs.noop]
+title = "Noop"
+steps = [{ id = "s1", title = "s1", command = ["echo", "ok"] }]
+"#,
+        )
+        .unwrap();
+
+        let archive_name = fx.archive_name.clone();
+        let archive_hex = fx.archive_hex.clone();
+        let sums_hex = fx.sums_hex.clone();
+        let ok_runner = MockRunner::new(move |program, args| {
+            assert_eq!(
+                program, "gh",
+                "curl must not be called when publish_crates = false"
+            );
+            match args {
+                ["release", "view", "v0.21.0", "--json", "isDraft,assets"] => {
+                    Ok(ok_stdout(format!(
+                        "{{\"isDraft\":true,\"assets\":[\
+                         {{\"name\":\"{archive_name}\",\"digest\":\"sha256:{archive_hex}\"}},\
+                         {{\"name\":\"SHA256SUMS.txt\",\"digest\":\"sha256:{sums_hex}\"}}\
+                         ]}}"
+                    )))
+                }
+                ["release", "edit", "v0.21.0", "--draft=false"] => Ok(ok_stdout("")),
+                other => Err(format!("unexpected gh call: {other:?}").into()),
+            }
+        });
+        promote_with(&fx.paths, &ok_runner, &[]).unwrap();
+        assert!(
+            ok_runner
+                .calls
+                .borrow()
+                .iter()
+                .any(|(prog, args)| prog == "gh"
+                    && args == &["release", "edit", "v0.21.0", "--draft=false"])
+        );
+
+        // Corrupted digest is still rejected even when publish_crates = false.
+        let archive_name2 = fx.archive_name.clone();
+        let sums_hex2 = fx.sums_hex.clone();
+        let bad_hex = "0".repeat(64);
+        let bad_runner = MockRunner::new(move |program, _| {
+            assert_eq!(program, "gh");
+            Ok(ok_stdout(format!(
+                "{{\"isDraft\":true,\"assets\":[\
+                 {{\"name\":\"{archive_name2}\",\"digest\":\"sha256:{bad_hex}\"}},\
+                 {{\"name\":\"SHA256SUMS.txt\",\"digest\":\"sha256:{sums_hex2}\"}}\
+                 ]}}"
+            )))
+        });
+        let err = promote_with(&fx.paths, &bad_runner, &[]).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
     }
 }

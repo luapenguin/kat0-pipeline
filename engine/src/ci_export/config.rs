@@ -590,6 +590,17 @@ impl ReleaseKat0Source {
             Self::Source => "source",
         }
     }
+
+    /// Parses a canonical `kat0_from` strategy string (`release` or `source`).
+    pub fn parse(raw: &str) -> Result<Self, EngineError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "release" => Ok(Self::Release),
+            "source" => Ok(Self::Source),
+            other => Err(EngineError::new(format!(
+                "Unknown kat0_from strategy {other:?}. Valid values: release, source"
+            ))),
+        }
+    }
 }
 
 /// Authentication mode for publishing workspace crates to crates.io.
@@ -645,7 +656,11 @@ impl ReleaseArchiveFormat {
     }
 }
 
-/// Repository-relative POSIX paths to the 6 reusable release sub-workflows (`[ci.release.workflows]`).
+/// Repository-relative POSIX paths to the reusable release sub-workflows (`[ci.release.workflows]`).
+///
+/// `verify`, `build`, and `gate` are always required. Publication sub-workflows (`publish_draft`,
+/// `promote`, and `publish_crates`) are required only when their corresponding publication channel
+/// (`publish_github` / `publish_crates`) is enabled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseWorkflowsConfig {
@@ -658,15 +673,15 @@ pub struct ReleaseWorkflowsConfig {
     /// Gate & checksum sub-workflow path (default: `"workflows/release-gate.toml"`).
     #[serde(default = "default_gate_workflow")]
     pub gate: String,
-    /// Provider draft publication sub-workflow path (default: `"workflows/release-publish-draft.toml"`).
-    #[serde(default = "default_publish_draft_workflow")]
-    pub publish_draft: String,
-    /// crates.io publication sub-workflow path (default: `"workflows/release-publish-crates.toml"`).
-    #[serde(default = "default_publish_crates_workflow")]
-    pub publish_crates: String,
-    /// Release promotion sub-workflow path (default: `"workflows/release-promote.toml"`).
-    #[serde(default = "default_promote_workflow")]
-    pub promote: String,
+    /// Provider draft publication sub-workflow path (required when `publish_github = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_draft: Option<String>,
+    /// crates.io publication sub-workflow path (required when `publish_crates = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_crates: Option<String>,
+    /// Release promotion sub-workflow path (required when `publish_github = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promote: Option<String>,
 }
 
 impl Default for ReleaseWorkflowsConfig {
@@ -675,29 +690,58 @@ impl Default for ReleaseWorkflowsConfig {
             verify: default_verify_workflow(),
             build: default_build_workflow(),
             gate: default_gate_workflow(),
-            publish_draft: default_publish_draft_workflow(),
-            publish_crates: default_publish_crates_workflow(),
-            promote: default_promote_workflow(),
+            publish_draft: Some(default_publish_draft_workflow()),
+            publish_crates: Some(default_publish_crates_workflow()),
+            promote: Some(default_promote_workflow()),
         }
     }
 }
 
 impl ReleaseWorkflowsConfig {
-    /// Returns all 6 configured sub-workflow `(role, path)` pairs in execution order.
-    pub fn all_entries(&self) -> [(&'static str, &str); 6] {
-        [
+    /// Returns all declared sub-workflow `(role, path)` pairs in canonical execution order.
+    pub fn declared_entries(&self) -> Vec<(&'static str, &str)> {
+        let mut entries = vec![
             ("verify", self.verify.as_str()),
             ("build", self.build.as_str()),
             ("gate", self.gate.as_str()),
-            ("publish_draft", self.publish_draft.as_str()),
-            ("publish_crates", self.publish_crates.as_str()),
-            ("promote", self.promote.as_str()),
-        ]
+        ];
+        if let Some(path) = self.publish_draft.as_deref() {
+            entries.push(("publish_draft", path));
+        }
+        if let Some(path) = self.publish_crates.as_deref() {
+            entries.push(("publish_crates", path));
+        }
+        if let Some(path) = self.promote.as_deref() {
+            entries.push(("promote", path));
+        }
+        entries
     }
 
-    /// Validates all 6 sub-workflow paths as safe, shell-free relative POSIX paths.
-    pub fn validate(&self) -> Result<(), EngineError> {
-        for (role, path) in self.all_entries() {
+    /// Validates all declared sub-workflow paths and verifies that required publication
+    /// sub-workflows are present for every enabled channel.
+    pub fn validate_for_channels(
+        &self,
+        publish_github: bool,
+        publish_crates: bool,
+    ) -> Result<(), EngineError> {
+        if publish_github {
+            if self.publish_draft.is_none() {
+                return Err(EngineError::new(
+                    "[ci.release.workflows].publish_draft is required when publish_github = true",
+                ));
+            }
+            if self.promote.is_none() {
+                return Err(EngineError::new(
+                    "[ci.release.workflows].promote is required when publish_github = true",
+                ));
+            }
+        }
+        if publish_crates && self.publish_crates.is_none() {
+            return Err(EngineError::new(
+                "[ci.release.workflows].publish_crates is required when publish_crates = true",
+            ));
+        }
+        for (role, path) in self.declared_entries() {
             let label = format!("ci.release.workflows.{role}");
             validate_safe_rel_path(path, &label)?;
             if has_disallowed_ci_path_chars(path) {
@@ -769,6 +813,13 @@ pub struct ReleaseCiConfig {
     /// Strategy for obtaining the `kat0-pipeline` binary inside CI (`release` or `source`).
     #[serde(default)]
     pub kat0_from: ReleaseKat0Source,
+    /// Whether to emit GitHub/provider release staging and promotion jobs (`publish-draft` +
+    /// `promote`; default: `true`).
+    #[serde(default = "default_true")]
+    pub publish_github: bool,
+    /// Whether to emit crates.io publication (`publish-crates`; default: `true`).
+    #[serde(default = "default_true")]
+    pub publish_crates: bool,
     /// Authentication strategy for publishing crates to crates.io (`oidc` or `token`).
     #[serde(default)]
     pub crates_auth: ReleaseCratesAuth,
@@ -779,7 +830,7 @@ pub struct ReleaseCiConfig {
     /// release archive when `kat0_from == ReleaseKat0Source::Release`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub kat0_digests: BTreeMap<String, String>,
-    /// Repository-relative POSIX paths to the 6 reusable release sub-workflows.
+    /// Repository-relative POSIX paths to the reusable release sub-workflows.
     #[serde(default)]
     pub workflows: ReleaseWorkflowsConfig,
     /// Build target matrix (`1..=MAX_RELEASE_TARGETS`, unique target triples).
@@ -791,7 +842,8 @@ impl ReleaseCiConfig {
     pub fn validate(&self) -> Result<(), EngineError> {
         validate_environment_name(&self.provider_environment)?;
         validate_tag_prefix(&self.publish_on_tag_prefix)?;
-        self.workflows.validate()?;
+        self.workflows
+            .validate_for_channels(self.publish_github, self.publish_crates)?;
 
         if self.kat0_digests.len() > MAX_RELEASE_KAT0_DIGESTS {
             return Err(EngineError::new(format!(

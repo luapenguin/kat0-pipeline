@@ -8,6 +8,8 @@ mod check;
 mod exec;
 mod export;
 mod export_ci;
+mod export_common;
+mod export_release;
 mod history;
 mod ingest;
 mod init;
@@ -38,7 +40,8 @@ COMMANDS:
     init      Generate a starter kat0-pipeline.toml workflow from a built-in template
     check     Validate a workflow (DAG, lockfile SHA-256, digests) and lint cross-platform portability
     output    Write validated KEY=VALUE job outputs to KAT0_PIPELINE_OUTPUT without shell syntax
-    export-ci Generate or verify a thin GitHub Actions or GitLab CI wrapper synced with kat0-pipeline.toml
+    export-ci      Generate or verify a thin GitHub Actions or GitLab CI wrapper synced with kat0-pipeline.toml
+    export-release Generate or verify a hardened release workflow synced with release.toml and [ci.release]
     ingest    Translate external test reports (nextest, JUnit XML, pytest, vitest/jest) into NDJSON v3 or HTML
     run       Orchestrate a command over NDJSON v3 IPC and render live/offline progress
     exec      Execute a declarative TOML or JSON workflow DAG with matrix, sharding, conditions, and retries
@@ -83,6 +86,7 @@ enum Action {
     Check(check::CheckCommand),
     Output(output::OutputCommand),
     ExportCi(Box<export_ci::ExportCiCommand>),
+    ExportRelease(Box<export_release::ExportReleaseCommand>),
     Ingest(Box<ingest::IngestCommand>),
     Run(Box<run::RunCommand>),
     Exec(Box<exec::ExecCommand>),
@@ -108,6 +112,7 @@ pub(crate) async fn dispatch() -> RunResult {
         Action::Check(command) => check::execute(command).await,
         Action::Output(command) => output::execute(command).await,
         Action::ExportCi(command) => export_ci::execute(*command).await,
+        Action::ExportRelease(command) => export_release::execute(*command).await,
         Action::Ingest(command) => ingest::execute(*command).await,
         Action::Run(command) => run::execute(*command).await,
         Action::Exec(command) => exec::execute(*command).await,
@@ -139,6 +144,7 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
             [sub] if sub == "check" => Ok(Action::Print(check::HELP)),
             [sub] if sub == "output" => Ok(Action::Print(output::HELP)),
             [sub] if sub == "export-ci" => Ok(Action::Print(export_ci::HELP)),
+            [sub] if sub == "export-release" => Ok(Action::Print(export_release::HELP)),
             [sub] if sub == "ingest" => Ok(Action::Print(ingest::HELP)),
             [sub] if sub == "run" => Ok(Action::Print(run::HELP)),
             [sub] if sub == "exec" => Ok(Action::Print(exec::HELP)),
@@ -168,6 +174,12 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         [cmd, rest @ ..] if cmd == "export-ci" => match export_ci::parse(rest)? {
             export_ci::ParsedExportCi::Help => Ok(Action::Print(export_ci::HELP)),
             export_ci::ParsedExportCi::Command(parsed) => Ok(Action::ExportCi(Box::new(parsed))),
+        },
+        [cmd, rest @ ..] if cmd == "export-release" => match export_release::parse(rest)? {
+            export_release::ParsedExportRelease::Help => Ok(Action::Print(export_release::HELP)),
+            export_release::ParsedExportRelease::Command(parsed) => {
+                Ok(Action::ExportRelease(Box::new(parsed)))
+            }
         },
         [cmd, rest @ ..] if cmd == "ingest" => match ingest::parse(rest)? {
             ingest::ParsedIngest::Help => Ok(Action::Print(ingest::HELP)),
@@ -257,6 +269,14 @@ mod tests {
         assert_eq!(
             parse(&os(&["export-ci", "--help"])),
             Ok(Action::Print(export_ci::HELP))
+        );
+        assert_eq!(
+            parse(&os(&["help", "export-release"])),
+            Ok(Action::Print(export_release::HELP))
+        );
+        assert_eq!(
+            parse(&os(&["export-release", "--help"])),
+            Ok(Action::Print(export_release::HELP))
         );
         assert_eq!(
             parse(&os(&["help", "ingest"])),

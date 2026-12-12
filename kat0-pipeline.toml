@@ -27,12 +27,13 @@ steps = [
 ]
 
 [jobs.policy]
-title = "Policy and panel manifest"
+title = "Policy, panel manifest, and release sync"
 stage = "Quality"
-paths = ["Cargo.toml", "Cargo.lock", "**/*.rs", "server/assets/**"]
+paths = ["Cargo.toml", "Cargo.lock", "release.toml", "workflows/**", ".github/workflows/release.yml", "**/*.rs", "server/assets/**"]
 steps = [
   { id = "check-policy", title = "Verify SPDX headers and crate layer boundaries", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "check-policy"] },
   { id = "verify-manifest", title = "Verify embedded panel asset manifest", command = ["cargo", "run", "--locked", "-p", "xtask", "--", "verify-panel", "--manifest-only"] },
+  { id = "check-release-sync", title = "Verify .github/workflows/release.yml sync", command = ["cargo", "run", "--locked", "-p", "kat0-pipeline", "--", "export-release", "--github", "--check"] },
 ]
 
 [jobs.test-core]

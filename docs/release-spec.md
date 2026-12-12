@@ -82,9 +82,10 @@ Todo `struct` deserializable nuevo lleva `#[serde(deny_unknown_fields)]`:
 - **`GithubPushTrigger` (`engine/src/ci_export/config.rs`):** añadir `tags: Vec<String>`, validado y emitido inmediatamente en `render_github_triggers` para `export-ci` y `export-release`.
 - **`WorkflowCiConfig`:** añadir `release: Option<ReleaseCiConfig>` y `action_pins: Option<ActionPinsConfig>` bajo `[ci.github]`.
 - **Validaciones obligatorias:**
+  - `publish_github` / `publish_crates`: booleanos ortogonales (ambos `true` por defecto para 100 % retrocompatibilidad), permitiendo habilitar **solo GitHub Releases**, **solo crates.io**, **ambos a la vez** o solo pre-release (`false`/`false`).
   - `cross_apt`: Debian Policy §5.6.1 (`^[a-z0-9][a-z0-9+.-]+$`, longitud `2..=64` bytes).
   - `kat0_digests`: 64 hex minúsculas (`validate_sha256_hex`).
-  - `workflows`: rutas POSIX relativas seguras (`validate_safe_rel_path`).
+  - `workflows`: rutas POSIX relativas seguras (`validate_safe_rel_path`); `publish_draft` y `promote` son obligatorios solo cuando `publish_github = true`, y `publish_crates` solo cuando `publish_crates = true`.
   - `targets`: no vacío, triples únicos y válidos, `archive` en `tar.gz | zip`, `os` en `linux | macos | windows`.
   - `action_pins`: SHA-1 completo de 40 hex minúsculas.
 
@@ -127,7 +128,9 @@ cancel_in_progress = false            # nunca cancelar un release en curso
 [ci.release]
 provider_environment = "release"
 kat0_from = "source"                  # "release" (default general) | "source" (dogfooding)
-crates_auth = "oidc"                  # "oidc" (recomendado) | "token" (fallback)
+publish_github = true                 # true (default) | false — habilita publish-draft + promote en GitHub
+publish_crates = true                 # true (default) | false — habilita publish-crates en crates.io
+crates_auth = "oidc"                  # "oidc" (recomendado) | "token" (fallback; usado si publish_crates = true)
 publish_on_tag_prefix = "v"
 
 # Recomendado/exigible fuera del dogfooding cuando `kat0_from = "release"`
@@ -462,7 +465,12 @@ jobs:
 
 ### 6.3 Reglas del generador
 
-- **Actions fijadas por SHA-1 completo (40 hex)** con comentario de versión (`# v5`) en `engine/src/ci_export/actions_pins.rs` (compartidas con `export-ci`) + overrides validados bajo `[ci.github.action_pins]`.
+- **Canales de publicación componibles (`publish_github` / `publish_crates`):**
+  - `publish_github = true, publish_crates = false` → emite `publish-draft → promote` (sin `publish-crates` ni `id-token: write`).
+  - `publish_github = false, publish_crates = true` → emite `publish-crates` tras `gate` (sin `publish-draft`/`promote` ni `contents: write`), usando `rust-lang/crates-io-auth-action@<sha>` en modo `oidc` o `secrets.CARGO_REGISTRY_TOKEN` en modo `token`.
+  - `publish_github = true, publish_crates = true` → emite la cadena completa `publish-draft → publish-crates → promote`.
+  - `publish_github = false, publish_crates = false` → emite solo `verify → build → gate`.
+- **Actions fijadas por SHA-1 completo (40 hex)** con comentario de versión (`# v5`) en `engine/src/ci_export/actions_pins.rs` (incluyendo `taiki-e/install-action` para `cargo-deny`, compartidas con `export-ci`) + overrides validados bajo `[ci.github.action_pins]`.
 - **`--workspace-root .`** en toda invocación a sub-workflows bajo `workflows/`.
 - **Tokens confinados al `env:` del step `exec`** tras compilar `xtask` en un paso previo sin secretos.
 - **Sin cachés compartidas con PRs** ni cachés en publicación; los re-runs consumen únicamente artifacts del mismo run.
@@ -498,10 +506,10 @@ jobs:
   2. Subir únicamente los assets faltantes de `dist/` (`archives` + `SHA256SUMS.txt`).
   3. Verificar todos los assets del draft contra `SHA256SUMS.txt` usando el campo `digest` (`sha256:...`) si está disponible, o descargando a `tempfile::tempdir()` con `gh release download` + `engine::sha256`. **No** promover a público.
 - **`xtask release promote`:**
-  1. Verificar `sparse_index.rs` para los 6 crates de `PUBLISHABLE_CRATES`: error si alguno es `Missing`; error claro exigiendo decisión humana si alguno es `Yanked`; continuar solo si los 6 son `Published`.
+  1. Cuando `publish_crates = true` en `release.toml` (comportamiento por defecto): verificar `sparse_index.rs` para los 6 crates de `PUBLISHABLE_CRATES` (error si alguno es `Missing`; error claro exigiendo decisión humana si alguno es `Yanked`; continuar solo si los 6 son `Published`). Cuando `publish_crates = false`: omitir la consulta al sparse index de crates.io.
   2. Si el release ya es público con digests idénticos → no-op idempotente.
-  3. Re-verificar digests del draft contra `SHA256SUMS.txt`.
-  4. Promover con `gh release edit <tag> --draft=false` (con *GitHub Immutable Releases* activo desde Fase 3).
+  3. Re-verificar siempre todos los digests del draft contra `SHA256SUMS.txt`.
+  4. Promover con `gh release edit <tag> --draft=false` (con *GitHub Immutable Releases* activo).
 - **GitLab (Fase 4+ vía `glab`):** subir archives y `SHA256SUMS.txt` al **Generic Package Registry**, verificar SHA-256 y crear el release con enlaces permanentes solo tras verificar los 6 crates `Published`.
 
 ### 7.3 crates.io (`publish-crates`)

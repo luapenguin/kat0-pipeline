@@ -79,12 +79,13 @@ pub use artifact::{
 };
 pub use ci_export::{
     CiExportOptions, CiProvider, CiTargetOs, DEFAULT_GITHUB_CONCURRENCY_GROUP,
-    DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER, GITHUB_PULL_REQUEST_ACTIVITY_TYPES, GithubCiConfig,
-    GithubConcurrencyConfig, GithubPullRequestTrigger, GithubPushTrigger, GithubTriggersConfig,
-    InitTemplate, ReleaseArchiveFormat, ReleaseCiConfig, ReleaseCratesAuth, ReleaseKat0Source,
-    ReleaseTargetSpec, ReleaseWorkflowsConfig, WorkflowCiConfig, export_ci_yaml,
-    render_init_template, validate_debian_package_name, validate_target_triple,
-    workflow_has_pinned_digests,
+    DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER, GENERATED_RELEASE_CI_HEADER,
+    GITHUB_PULL_REQUEST_ACTIVITY_TYPES, GithubCiConfig, GithubConcurrencyConfig,
+    GithubPullRequestTrigger, GithubPushTrigger, GithubTriggersConfig, InitTemplate,
+    ReleaseArchiveFormat, ReleaseCiConfig, ReleaseCratesAuth, ReleaseExportOptions,
+    ReleaseKat0Source, ReleaseTargetSpec, ReleaseWorkflowsConfig, WorkflowCiConfig, actions_pins,
+    export_ci_yaml, export_release_yaml, render_init_template, validate_debian_package_name,
+    validate_target_triple, workflow_has_pinned_digests,
 };
 pub use dag::{
     DagJobSpec, DagPlan, DagScheduler, DynamicExpansionOutcome, JobOutcome, ScheduleAction,
