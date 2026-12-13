@@ -15,7 +15,7 @@
 use std::{
     ffi::OsStr,
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::Duration,
@@ -24,7 +24,7 @@ use std::{
 use kat0_pipeline_engine::{
     CONTAINER_ARTIFACTS_DIR, CONTAINER_OUTPUT_FILE, ExternalSandboxDriverConfig,
     SandboxDriverAction, SandboxDriverManifest, SandboxDriverRequest, SandboxDriverResponse,
-    SandboxMountRequest, SandboxNetwork, SandboxSpec, sha256::ct_eq, validate_safe_rel_path,
+    SandboxMountRequest, SandboxNetwork, SandboxSpec, sha256::ct_eq,
 };
 use kat0_pipeline_protocol::{
     limits::MAX_SANDBOX_DRIVER_MANIFEST_BYTES,
@@ -38,13 +38,12 @@ use tokio::{
 };
 
 use crate::{
+    confined::{decode_sha256_hex, resolve_confined_regular_file, verify_file_sha256},
     exec::{StepRunOutcome, pump_redacted_stream_with_capture, terminate_child},
     signal,
 };
 
-use super::{
-    CLEANUP_TIMEOUT, SandboxExecContext, decode_sha256_hex, sha256_file, store_captured_stderr,
-};
+use super::{CLEANUP_TIMEOUT, SandboxExecContext, store_captured_stderr};
 
 /// Resolves an external sandbox driver executable (and optional [`SandboxDriverManifest`])
 /// confined inside `workspace_root`, rejecting symlinks and traversal and verifying streaming
@@ -60,41 +59,27 @@ pub(crate) fn verify_pinned_sandbox_driver(
         .validate(driver_name)
         .map_err(|err| format!("Invalid external sandbox driver {driver_name:?}: {err}"))?;
 
-    let canonical_root = fs::canonicalize(workspace_root).map_err(|err| {
-        format!(
-            "Failed to canonicalize workspace root {}: {err}",
-            workspace_root.display()
-        )
-    })?;
+    let canonical_bin = resolve_confined_regular_file(
+        workspace_root,
+        &config.path,
+        "External sandbox driver",
+        None,
+    )?;
 
-    let canonical_bin =
-        resolve_confined_regular_file(workspace_root, &canonical_root, &config.path, "driver")?;
-
-    let expected_bytes = decode_sha256_hex(&config.sha256)
-        .ok_or_else(|| format!("Invalid expected SHA-256 hex digest {:?}", config.sha256))?;
-    let actual_bytes = sha256_file(&canonical_bin)?;
-    if !ct_eq(&actual_bytes, &expected_bytes) {
-        return Err(format!(
-            "External sandbox driver {driver_name:?} ({:?}) SHA-256 digest mismatch",
-            config.path
-        ));
-    }
+    let expected_bytes = verify_file_sha256(
+        &canonical_bin,
+        &config.sha256,
+        &format!("External sandbox driver {driver_name:?}"),
+        &config.path,
+    )?;
 
     if let Some(manifest_rel) = config.manifest_path.as_deref() {
         let canonical_manifest = resolve_confined_regular_file(
             workspace_root,
-            &canonical_root,
             manifest_rel,
-            "driver manifest",
+            "External sandbox driver manifest",
+            Some(MAX_SANDBOX_DRIVER_MANIFEST_BYTES as u64),
         )?;
-        let meta = fs::symlink_metadata(&canonical_manifest).map_err(|err| {
-            format!("Failed to inspect sandbox driver manifest {manifest_rel:?}: {err}")
-        })?;
-        if meta.len() > MAX_SANDBOX_DRIVER_MANIFEST_BYTES as u64 {
-            return Err(format!(
-                "Sandbox driver manifest {manifest_rel:?} exceeds maximum of {MAX_SANDBOX_DRIVER_MANIFEST_BYTES} bytes"
-            ));
-        }
         let raw = fs::read_to_string(&canonical_manifest).map_err(|err| {
             format!("Failed to read sandbox driver manifest {manifest_rel:?}: {err}")
         })?;
@@ -380,56 +365,6 @@ async fn run_external_cleanup(
         }
         let _ = timeout(CLEANUP_TIMEOUT, child.wait()).await;
     }
-}
-
-fn resolve_confined_regular_file(
-    workspace_root: &Path,
-    canonical_root: &Path,
-    rel_path: &str,
-    label: &str,
-) -> Result<PathBuf, String> {
-    validate_safe_rel_path(rel_path, label)
-        .map_err(|err| format!("Invalid external sandbox {label} path {rel_path:?}: {err}"))?;
-
-    let mut current = workspace_root.to_path_buf();
-    for component in Path::new(rel_path).components() {
-        match component {
-            Component::Normal(part) => {
-                current.push(part);
-                let meta = fs::symlink_metadata(&current).map_err(|err| {
-                    format!("External sandbox {label} {rel_path:?} is not accessible: {err}")
-                })?;
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "External sandbox {label} {rel_path:?} must not traverse or point to a symlink"
-                    ));
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "External sandbox {label} {rel_path:?} contains disallowed path component"
-                ));
-            }
-        }
-    }
-
-    let meta = fs::symlink_metadata(&current)
-        .map_err(|err| format!("Failed to inspect external sandbox {label} {rel_path:?}: {err}"))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "External sandbox {label} {rel_path:?} must be a regular file"
-        ));
-    }
-
-    let canonical_file = fs::canonicalize(&current).map_err(|err| {
-        format!("Failed to canonicalize external sandbox {label} {rel_path:?}: {err}")
-    })?;
-    if !canonical_file.starts_with(canonical_root) {
-        return Err(format!(
-            "External sandbox {label} {rel_path:?} escapes workspace root"
-        ));
-    }
-    Ok(canonical_file)
 }
 
 #[cfg(test)]

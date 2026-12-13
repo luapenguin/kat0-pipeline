@@ -180,36 +180,9 @@ impl Sha256 {
 
 /// Computes the 32-byte SHA-256 digest of `data`.
 pub fn digest(data: &[u8]) -> [u8; 32] {
-    let mut state = INITIAL_HASH;
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-
-    let (blocks, remainder) = data.as_chunks::<64>();
-    for block in blocks {
-        compress(&mut state, block);
-    }
-
-    let mut tail = [0u8; 128];
-    if let Some(dst) = tail.get_mut(..remainder.len()) {
-        dst.copy_from_slice(remainder);
-    }
-    if let Some(marker) = tail.get_mut(remainder.len()) {
-        *marker = 0x80;
-    }
-    let padded_len = if remainder.len() < 56 { 64 } else { 128 };
-    if let Some(len_slot) = tail.get_mut(padded_len - 8..padded_len) {
-        len_slot.copy_from_slice(&bit_len.to_be_bytes());
-    }
-    if let Some(padded) = tail.get(..padded_len) {
-        for block in padded.as_chunks::<64>().0 {
-            compress(&mut state, block);
-        }
-    }
-
-    let mut out = [0u8; 32];
-    for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        *slot = word.to_be_bytes();
-    }
-    out
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize()
 }
 
 /// Returns the first `byte_count` bytes (`<= 32`) of the SHA-256 digest formatted as lowercase hex.
@@ -242,23 +215,20 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
         *op ^= kb;
     }
 
-    let mut inner_input = Vec::with_capacity(64 + data.len());
-    inner_input.extend_from_slice(&ipad);
-    inner_input.extend_from_slice(data);
-    let mut inner_hash = digest(&inner_input);
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(data);
+    let mut inner_hash = inner.finalize();
 
-    let mut outer_input = [0u8; 96];
-    let (outer_pad, outer_hash) = outer_input.split_at_mut(64);
-    outer_pad.copy_from_slice(&opad);
-    outer_hash.copy_from_slice(&inner_hash);
-    let result = digest(&outer_input);
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    let result = outer.finalize();
 
     key_block.zeroize();
     ipad.zeroize();
     opad.zeroize();
-    inner_input.zeroize();
     inner_hash.zeroize();
-    outer_input.zeroize();
     result
 }
 
@@ -406,5 +376,12 @@ mod tests {
             }
             assert_eq!(hasher.finalize(), digest(payload));
         }
+
+        // NIST FIPS 180-4 long message vector: 1,000,000 repetitions of 'a'.
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            to_hex(&digest(&million_a)),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
     }
 }

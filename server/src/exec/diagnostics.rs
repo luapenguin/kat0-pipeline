@@ -45,9 +45,8 @@ pub(super) fn record_step_error_note(
     if bounded.trim().is_empty() {
         return;
     }
-    if let Ok(mut guard) = notes.lock() {
-        guard.insert((job_id.to_owned(), step_id.map(str::to_owned)), bounded);
-    }
+    let mut guard = lock_recover(notes);
+    guard.insert((job_id.to_owned(), step_id.map(str::to_owned)), bounded);
 }
 
 pub(super) fn truncate_tail_utf8(text: &str, max_bytes: usize) -> String {
@@ -77,10 +76,7 @@ pub(super) fn build_exec_diagnostic_context(
         .into_iter()
         .map(|issue| ((issue.job_id.clone(), issue.step_id.clone()), issue))
         .collect();
-    let captured_notes = step_error_notes
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
+    let captured_notes = lock_recover(step_error_notes).clone();
 
     let mut step_meta = BTreeMap::new();
     for job in workflow.jobs.values() {

@@ -24,7 +24,7 @@ use crate::{
     validate::{self, Failure, FailureKind, FailureSite},
 };
 
-use super::diagnostics::{build_redacted_preflight_json, scrub_with_redactor};
+use super::diagnostics::{build_redacted_preflight_json, lock_recover, scrub_with_redactor};
 
 pub(super) struct PublishContext<'a> {
     pub(super) state: RunState,
@@ -104,14 +104,8 @@ pub(super) async fn publish_run_outputs(ctx: PublishContext<'_>) -> RunResult {
             cause: error,
         });
     } else if let Some(store) = history_store {
-        let artifacts_snapshot = recorded_artifacts
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        let audits_snapshot = secret_audits
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
+        let artifacts_snapshot = lock_recover(recorded_artifacts).clone();
+        let audits_snapshot = lock_recover(secret_audits).clone();
         let meta = RunMetadata {
             run_id,
             started_at_ms: run_started_unix_ms,

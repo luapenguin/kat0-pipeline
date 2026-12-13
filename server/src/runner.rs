@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::{ExitStatus, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -44,6 +47,14 @@ pub(crate) const FAIL_FAST_ENV: &str = "KAT0_PIPELINE_FAIL_FAST";
 pub(crate) const SHARD_ENV: &str = "KAT0_PIPELINE_SHARD";
 /// Environment variable set when `kat0-pipeline run --rerun-failed <SNAPSHOT>` is passed.
 pub(crate) const SELECTION_FILE_ENV: &str = "KAT0_PIPELINE_SELECTION_FILE";
+
+static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a collision-free run identifier using only `std` (`run-<ms>-<pid>-<seq>`).
+pub(crate) fn next_run_id(started_unix_ms: u64) -> String {
+    let seq = RUN_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("run-{started_unix_ms}-{}-{seq}", std::process::id())
+}
 
 pub(crate) struct RunOptions {
     pub(crate) command: OsString,
@@ -322,7 +333,7 @@ pub(crate) async fn execute(options: RunOptions) -> RunResult {
     } else if let Some(store) = &history_store {
         let store_owned = store.clone();
         let meta = RunMetadata {
-            run_id: format!("run-{run_started_unix_ms}"),
+            run_id: next_run_id(run_started_unix_ms),
             started_at_ms: run_started_unix_ms,
             git_sha: None,
             git_branch: None,
@@ -1039,5 +1050,15 @@ mod tests {
                 "expected [REDACTED] marker in {name}"
             );
         }
+    }
+
+    #[test]
+    fn next_run_id_is_unique_within_same_millisecond() {
+        let a = next_run_id(1_700_000_000_000);
+        let b = next_run_id(1_700_000_000_000);
+        assert_ne!(a, b);
+        let pid_segment = format!("-{}-", std::process::id());
+        assert!(a.contains(&pid_segment), "missing pid in {a}");
+        assert!(b.contains(&pid_segment), "missing pid in {b}");
     }
 }

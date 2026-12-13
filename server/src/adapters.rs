@@ -13,7 +13,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs, io,
+    io,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -21,7 +21,7 @@ use std::{
 
 use kat0_pipeline_engine::{
     ADAPTER_PROTOCOL_SCHEMA_VERSION, AdapterRequest, AdapterResponse, ExternalAdapterConfig,
-    MAX_ADAPTER_MESSAGE_BYTES, sha256, validate_safe_rel_path,
+    MAX_ADAPTER_MESSAGE_BYTES,
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_ARTIFACT_BYTES, MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES},
@@ -38,6 +38,7 @@ use tokio::{
 };
 
 use crate::{
+    confined::{resolve_confined_regular_file, verify_file_sha256},
     exec::{JOB_OUTPUT_ENV, StepRunOutcome, build_shell_command, terminate_child},
     signal,
     transport::ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
@@ -281,8 +282,13 @@ async fn run_builtin_http(
         let mut stream = TcpStream::connect(&parsed.connect_addr)
             .await
             .map_err(|_| ProtocolFailureKind::Execution)?;
+        let extra_headers = if method == "POST" {
+            "Content-Length: 0\r\n"
+        } else {
+            ""
+        };
         let request = format!(
-            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: kat0-pipeline-http-adapter\r\nConnection: close\r\n\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: kat0-pipeline-http-adapter\r\n{extra_headers}Connection: close\r\n\r\n",
             parsed.path_and_query, parsed.host_header
         );
         stream
@@ -308,9 +314,10 @@ async fn run_builtin_http(
         let response_text = String::from_utf8_lossy(&buf);
         let status_code =
             parse_http_status_line(&response_text).ok_or(ProtocolFailureKind::Execution)?;
+        let safe_url = sanitize_url_for_log(url);
         if status_code != expect_status {
             eprintln!(
-                "[kat0-pipeline] HTTP adapter probe {url} returned status {status_code}, expected {expect_status}"
+                "[kat0-pipeline] HTTP adapter probe {safe_url} returned status {status_code}, expected {expect_status}"
             );
             return Err(ProtocolFailureKind::Assertion);
         }
@@ -321,7 +328,7 @@ async fn run_builtin_http(
                 .unwrap_or("");
             if !body.contains(needle) {
                 eprintln!(
-                    "[kat0-pipeline] HTTP adapter probe {url} body did not contain expected substring"
+                    "[kat0-pipeline] HTTP adapter probe {safe_url} body did not contain expected substring"
                 );
                 return Err(ProtocolFailureKind::Assertion);
             }
@@ -353,6 +360,12 @@ fn parse_http_status_line(response: &str) -> Option<u16> {
         return None;
     }
     parts.next()?.parse::<u16>().ok()
+}
+
+/// Strips any query string (`?...`) or fragment (`#...`) from an HTTP probe URL before logging
+/// so query-borne API tokens cannot leak into terminal or diagnostic logs.
+fn sanitize_url_for_log(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
 }
 
 async fn run_external_adapter(
@@ -517,52 +530,18 @@ fn verify_pinned_adapter_binary(
     workspace_root: &Path,
     config: &ExternalAdapterConfig,
 ) -> Result<PathBuf, String> {
-    validate_safe_rel_path(&config.path, "external adapter path").map_err(|err| err.to_string())?;
-    let canonical_root = fs::canonicalize(workspace_root)
-        .map_err(|err| format!("Failed to canonicalize workspace root: {err}"))?;
-    let mut current = canonical_root.clone();
-    for segment in config.path.split('/') {
-        current.push(segment);
-        let meta = fs::symlink_metadata(&current)
-            .map_err(|err| format!("Adapter binary {:?} not accessible: {err}", config.path))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "Adapter binary {:?} must not traverse a symlink",
-                config.path
-            ));
-        }
-    }
-    let meta = fs::symlink_metadata(&current)
-        .map_err(|err| format!("Failed to inspect adapter binary: {err}"))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "Adapter binary {:?} must be a regular file",
-            config.path
-        ));
-    }
-    if meta.len() > MAX_ARTIFACT_BYTES {
-        return Err(format!(
-            "Adapter binary {:?} exceeds maximum size ({MAX_ARTIFACT_BYTES} bytes)",
-            config.path
-        ));
-    }
-    let canonical_bin = fs::canonicalize(&current)
-        .map_err(|err| format!("Failed to canonicalize adapter binary: {err}"))?;
-    if !canonical_bin.starts_with(&canonical_root) {
-        return Err(format!(
-            "Adapter binary {:?} escapes workspace root",
-            config.path
-        ));
-    }
-    let bytes = fs::read(&canonical_bin)
-        .map_err(|err| format!("Failed to read adapter binary for SHA-256 verification: {err}"))?;
-    let actual_sha = sha256::hex_prefix(&bytes, 32);
-    if actual_sha != config.sha256 {
-        return Err(format!(
-            "SHA-256 mismatch for external adapter {:?}: expected {}, got {actual_sha}",
-            config.path, config.sha256
-        ));
-    }
+    let canonical_bin = resolve_confined_regular_file(
+        workspace_root,
+        &config.path,
+        "External adapter binary",
+        Some(MAX_ARTIFACT_BYTES),
+    )?;
+    verify_file_sha256(
+        &canonical_bin,
+        &config.sha256,
+        "External adapter",
+        &config.path,
+    )?;
     Ok(strip_windows_verbatim_prefix(canonical_bin))
 }
 
@@ -790,6 +769,63 @@ mod tests {
             started_hang.elapsed() < Duration::from_secs(3),
             "stalled adapter exceeded timeout window ({:?})",
             started_hang.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_post_probe_emits_content_length_zero_and_sanitizes_logged_url() {
+        assert_eq!(
+            sanitize_url_for_log("http://127.0.0.1:8080/hook?token=secret123#frag"),
+            "http://127.0.0.1:8080/hook"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 2048];
+            let n = stream.read(&mut req_buf).await.unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            req
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let output_path = dir.path().join("output.env");
+        let env = BTreeMap::new();
+        let adapters = BTreeMap::new();
+        let ctx = AdapterRunContext {
+            job_id: "j1",
+            step_id: "s1",
+            cwd: dir.path(),
+            workspace_root: dir.path(),
+            output_path: &output_path,
+            env: &env,
+            timeout_ms: Some(3_000),
+            shutdown_grace: Duration::from_millis(100),
+            external_adapters: &adapters,
+        };
+        let mut inputs = BTreeMap::new();
+        inputs.insert("url".to_owned(), format!("http://{addr}/notify?key=secret"));
+        inputs.insert("method".to_owned(), "POST".to_owned());
+        inputs.insert("expect_status".to_owned(), "200".to_owned());
+        inputs.insert("expect_body_contains".to_owned(), "ok".to_owned());
+
+        let (_tx, mut cancel_rx) = watch::channel(false);
+        let outcome = run_adapter_step("http", &inputs, &ctx, &mut cancel_rx).await;
+        assert!(matches!(outcome, StepRunOutcome::Passed));
+
+        let received = server_task.await.unwrap();
+        assert!(
+            received.contains("POST /notify?key=secret HTTP/1.1\r\n"),
+            "unexpected HTTP request line: {received:?}"
+        );
+        assert!(
+            received.contains("Content-Length: 0\r\n"),
+            "POST probe must emit Content-Length: 0 header: {received:?}"
         );
     }
 }

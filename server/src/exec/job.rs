@@ -13,7 +13,7 @@ use std::{
 
 use kat0_pipeline_engine::{
     ArtifactDescriptor, CompiledJob, EvalContext, ExternalAdapterConfig,
-    ExternalSandboxDriverConfig, JobOutcome, SecretAuditRecord, SecretRedactor,
+    ExternalSandboxDriverConfig, JobOutcome, SecretAuditRecord, SecretRedactor, SecretString,
     validate_safe_rel_path,
 };
 use kat0_pipeline_protocol::{
@@ -131,7 +131,7 @@ async fn run_compiled_job(
         return JobOutcome::failed(kind);
     }
 
-    let mut job_secret_env = BTreeMap::new();
+    let mut job_secret_env: BTreeMap<String, SecretString> = BTreeMap::new();
     if !job.allowed_secrets.is_empty() {
         let now_ms = current_unix_ms();
         match runtime
@@ -145,12 +145,8 @@ async fn run_compiled_job(
                         guard.register(secret);
                     }
                 }
-                if let Ok(mut audit_guard) = runtime.secret_audits.lock() {
-                    audit_guard.extend(audits);
-                }
-                for (name, secret) in resolved {
-                    job_secret_env.insert(name, secret.expose_secret().to_owned());
-                }
+                lock_recover(&runtime.secret_audits).extend(audits);
+                job_secret_env.extend(resolved);
             }
             Err(err) => {
                 let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());

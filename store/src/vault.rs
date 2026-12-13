@@ -453,17 +453,25 @@ pub fn decrypt_envelope_json(
     let parsed_res: Result<BTreeMap<String, String>, _> = serde_json::from_slice(&plaintext);
     plaintext.zeroize();
 
-    let parsed = parsed_res
+    let mut parsed = parsed_res
         .map_err(|err| EngineError::new(format!("Corrupt decrypted vault payload: {err}")))?;
     if parsed.len() > MAX_VAULT_SECRETS {
+        for value in parsed.values_mut() {
+            value.zeroize();
+        }
         return Err(EngineError::new(format!(
             "Vault exceeds maximum of {MAX_VAULT_SECRETS} secrets"
         )));
     }
     let mut entries = BTreeMap::new();
-    for (name, value) in parsed {
-        validate_secret_name(&name)?;
-        validate_secret_value(&value)?;
+    while let Some((name, mut value)) = parsed.pop_first() {
+        if let Err(err) = validate_secret_name(&name).and_then(|()| validate_secret_value(&value)) {
+            value.zeroize();
+            for remaining in parsed.values_mut() {
+                remaining.zeroize();
+            }
+            return Err(err);
+        }
         entries.insert(name, SecretString::new(value));
     }
     Ok(entries)
@@ -637,6 +645,38 @@ mod tests {
         let rustcrypto =
             pbkdf2_hmac_array::<Sha256, 32>(b"compat-passphrase", b"0123456789abcdef", 10_000);
         assert_eq!(legacy, rustcrypto);
+    }
+
+    #[test]
+    fn engine_sha256_and_hmac_match_rustcrypto_oracle_differentially() {
+        use pbkdf2::hmac::{Hmac, KeyInit as _, Mac as _};
+        use pbkdf2::sha2::Digest as _;
+
+        let sizes = [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 129, 130 * 1024];
+        for size in sizes {
+            let data: Vec<u8> = (0..size)
+                .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+                .collect();
+            let expected: [u8; 32] = Sha256::digest(&data).into();
+            assert_eq!(kat0_pipeline_engine::sha256::digest(&data), expected);
+
+            let mut streaming = kat0_pipeline_engine::sha256::Sha256::new();
+            for chunk in data.chunks(1009) {
+                streaming.update(chunk);
+            }
+            assert_eq!(streaming.finalize(), expected);
+
+            for key_len in [0usize, 16, 64, 100] {
+                let key: Vec<u8> = (0..key_len).map(|i| (i ^ 0x5a) as u8).collect();
+                let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+                mac.update(&data);
+                let expected_hmac: [u8; 32] = mac.finalize().into_bytes().into();
+                assert_eq!(
+                    kat0_pipeline_engine::sha256::hmac_sha256(&key, &data),
+                    expected_hmac
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -17,19 +17,25 @@ use kat0_pipeline_engine::{
 };
 use kat0_pipeline_protocol::model::FailureKind as ProtocolFailureKind;
 use tokio::{
+    io::{AsyncRead, AsyncReadExt as _},
     net::TcpStream,
     process::Command,
     sync::watch,
     time::{sleep, timeout},
 };
 
-use crate::{exec::scrub_with_redactor, signal};
+use crate::{
+    exec::{scrub_with_redactor, terminate_child},
+    signal,
+};
 
 use super::CLEANUP_TIMEOUT;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const EXEC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_OCI_CMD_OUTPUT_BYTES: usize = 64 * 1024;
+const DROP_TEARDOWN_BUDGET: Duration = Duration::from_secs(3);
 
 /// Typed error returned when starting or waiting for a job's ephemeral service containers fails.
 #[derive(Debug)]
@@ -123,7 +129,8 @@ impl Drop for ActiveJobServices {
             return;
         }
         // Synchronous safety-net teardown when an async task is aborted or dropped before
-        // `shutdown().await` ran, guaranteeing zero orphan containers or networks.
+        // `shutdown().await` ran, bounded by `DROP_TEARDOWN_BUDGET` per command so a stuck OCI
+        // daemon can never hang `Drop` indefinitely.
         for cmd_plan in self.teardown_commands.iter().rev() {
             let program = self.resolve_program(&cmd_plan.program);
             if cmd_plan.args.len() == 3 && cmd_plan.args[0] == "rm" && cmd_plan.args[1] == "-f" {
@@ -134,7 +141,7 @@ impl Drop for ActiveJobServices {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 signal::scrub_std_child_env(&mut kill_cmd);
-                let _ = kill_cmd.status();
+                run_bounded_sync_teardown(&mut kill_cmd, DROP_TEARDOWN_BUDGET);
             }
             let mut teardown_cmd = std::process::Command::new(&program);
             teardown_cmd
@@ -144,9 +151,29 @@ impl Drop for ActiveJobServices {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             signal::scrub_std_child_env(&mut teardown_cmd);
-            let _ = teardown_cmd.status();
+            run_bounded_sync_teardown(&mut teardown_cmd, DROP_TEARDOWN_BUDGET);
         }
         self.cleaned_up = true;
+    }
+}
+
+fn run_bounded_sync_teardown(cmd: &mut std::process::Command, budget: Duration) {
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let deadline = Instant::now() + budget;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
 }
 
@@ -510,28 +537,74 @@ async fn run_oci_command(
         .kill_on_drop(true);
     signal::configure_child_command(&mut cmd);
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|err| CmdExecError::Spawn(format!("{}: {err}", program.display())))?;
 
-    tokio::select! {
-        biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                return Err(CmdExecError::Cancelled);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let outcome = {
+        let wait_fut = async {
+            let stdout_fut = async {
+                match stdout_pipe {
+                    Some(stream) => read_bounded_oci_stream(stream, MAX_OCI_CMD_OUTPUT_BYTES).await,
+                    None => Vec::new(),
+                }
+            };
+            let stderr_fut = async {
+                match stderr_pipe {
+                    Some(stream) => read_bounded_oci_stream(stream, MAX_OCI_CMD_OUTPUT_BYTES).await,
+                    None => Vec::new(),
+                }
+            };
+            let (status_res, stdout_bytes, stderr_bytes) =
+                tokio::join!(child.wait(), stdout_fut, stderr_fut);
+            status_res.map(|status| CmdOutput {
+                success: status.success(),
+                stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            })
+        };
+
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    Err(CmdExecError::Cancelled)
+                } else {
+                    Err(CmdExecError::Spawn("cancellation channel closed".to_owned()))
+                }
             }
-            Err(CmdExecError::Spawn("cancellation channel closed".to_owned()))
+            res = timeout(limit, wait_fut) => match res {
+                Ok(Ok(output)) => Ok(output),
+                Ok(Err(err)) => Err(CmdExecError::Spawn(err.to_string())),
+                Err(_) => Err(CmdExecError::Timeout),
+            }
         }
-        res = timeout(limit, child.wait_with_output()) => match res {
-            Ok(Ok(output)) => Ok(CmdOutput {
-                success: output.status.success(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            }),
-            Ok(Err(err)) => Err(CmdExecError::Spawn(err.to_string())),
-            Err(_) => Err(CmdExecError::Timeout),
+    };
+
+    if outcome.is_err() {
+        terminate_child(&mut child, Duration::from_secs(2)).await;
+    }
+    outcome
+}
+
+async fn read_bounded_oci_stream<R: AsyncRead + Unpin>(mut stream: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let keep = (max_bytes - out.len()).min(n);
+                    out.extend_from_slice(&buf[..keep]);
+                }
+            }
         }
     }
+    out
 }
 
 /// Parses `<host>:<port>` output returned by `docker port` / `podman port` (e.g.

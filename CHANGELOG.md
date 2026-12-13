@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Fixed
+
+- `kat0-pipeline` (`server`):
+  - Generated collision-free `run_id` values using timestamp, PID, and a monotonic sequence counter (`next_run_id`), paired with fail-fast `INSERT INTO runs` in SQLite history.
+  - Recovered poisoned mutexes uniformly via `lock_recover` across remaining diagnostic, artifact, secret-audit, and stderr-capture slots (`exec/{diagnostics,job,artifacts,report,step}.rs`, `sandbox/mod.rs`).
+  - Consolidated workspace-confined anti-symlink resolution and streaming 64 KiB SHA-256 verification into `server/src/confined.rs`, eliminating full-file `fs::read` in `verify_pinned_adapter_binary` and duplicated path-walk code across `adapters.rs`, `sandbox/mod.rs`, and `sandbox/external.rs`.
+  - Bounded `run_oci_command` stdout/stderr capture to 64 KiB with `terminate_child` on cancel/timeout, bounded synchronous `ActiveJobServices::drop` teardown per command, and made `ipc::read_bounded_line` return `LineRead::TooLong` immediately without draining non-newline streams.
+  - Emitted `Content-Length: 0` on built-in HTTP `POST` probes, stripped query/fragment strings from HTTP probe error logs, and kept per-job secret env maps wrapped in zeroizing `SecretString` values.
+- `kat0-pipeline-store`:
+  - Reused a single persistent WAL-configured `rusqlite::Connection` inside `HistoryStore` (preserving `Clone + Debug`), used `prepare_cached` for `record_run` loops and repeated queries, changed `runs` inserts to fail-fast `INSERT INTO runs`, and ran `PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE)` after pruning deleted runs.
+  - Streamed CAS `upload_from_workspace` and `download_to_workspace` in 64 KiB chunks ($O(1)$ RAM) while preserving strict verify-before-publish (`sync_all()` + SHA-256 verification before `persist_noclobber`).
+  - Zeroized decrypted vault values on all validation/quota error paths in `EncryptedVaultProvider`.
+- `kat0-pipeline-engine`:
+  - Deduplicated `sha256::digest` onto streaming `Sha256`, eliminated the temporary heap `Vec` in `sha256::hmac_sha256`, and added NIST `1_000_000 × 'a'` plus differential RustCrypto verification tests.
+- `kat0-pipeline-reporter`:
+  - Stored registered literal secrets inside `Redactor` as zeroizing `SecretString` values.
+
 ## [0.21.2] - 2026-12-13
 
 ### Fixed

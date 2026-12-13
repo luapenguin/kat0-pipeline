@@ -456,3 +456,35 @@ fn history_open_preserves_preexisting_parent_mode_and_rejects_symlink_db() {
         "target file permissions must remain untouched when symlink is rejected"
     );
 }
+
+#[test]
+fn record_run_rejects_duplicate_run_id_fail_fast() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+
+    let meta = RunMetadata {
+        run_id: "run-dup-1".into(),
+        started_at_ms: 1_000,
+        git_sha: Some("aaaa1111".into()),
+        git_branch: Some("main".into()),
+        trigger: "exec".into(),
+        snapshot_path: None,
+        parent_run_id: None,
+    };
+    let snap_pass = sample_snapshot(Status::Passed, 10);
+    let snap_fail = sample_snapshot(Status::Failed, 20);
+
+    store.record_run(&meta, &snap_pass, &[], &[]).unwrap();
+    let err = store
+        .record_run(&meta, &snap_fail, &[], &[])
+        .expect_err("duplicate run_id must fail fast instead of overwriting");
+    assert!(
+        err.to_string().contains("Failed to insert run record"),
+        "unexpected duplicate error: {err}"
+    );
+
+    // Original row and child rows must remain intact.
+    let detail = store.get_run("run-dup-1").unwrap().unwrap();
+    assert_eq!(detail.run.status, Status::Passed);
+    assert_eq!(detail.jobs.len(), 1);
+}

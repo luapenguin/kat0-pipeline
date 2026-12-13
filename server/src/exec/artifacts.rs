@@ -13,7 +13,7 @@ use crate::RunResult;
 
 use super::{
     JobRuntimeContext, current_unix_ms,
-    diagnostics::{record_step_error_note, scrub_with_redactor},
+    diagnostics::{lock_recover, record_step_error_note, scrub_with_redactor},
 };
 
 pub(super) fn init_artifact_store(
@@ -240,9 +240,7 @@ fn upload_job_artifacts_sync(
             upload_root,
         ) {
             Ok(descriptor) => {
-                if let Ok(mut guard) = runtime.recorded_artifacts.lock() {
-                    guard.push(descriptor);
-                }
+                lock_recover(&runtime.recorded_artifacts).push(descriptor);
             }
             Err(err) => {
                 let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());

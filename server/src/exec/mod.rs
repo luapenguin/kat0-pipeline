@@ -60,14 +60,14 @@ use crate::{
 
 use self::{
     artifacts::init_artifact_store,
-    diagnostics::{StepErrorNotes, build_exec_diagnostic_context, lock_recover},
+    diagnostics::{StepErrorNotes, build_exec_diagnostic_context},
     job::{JobRuntimeContext, spawn_job_attempt},
     report::{PublishContext, detect_git_metadata, publish_run_outputs},
     workflow::{resolve_changed_paths, resolve_rerun_selection, resolve_shard_exclusions},
 };
 
 pub(crate) use self::{
-    diagnostics::scrub_with_redactor,
+    diagnostics::{lock_recover, scrub_with_redactor},
     step::{
         StepRunOutcome, build_shell_command, pump_redacted_stream,
         pump_redacted_stream_with_capture, terminate_child,
@@ -252,7 +252,7 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
     let step_error_notes = Arc::new(Mutex::new(StepErrorNotes::new()));
 
     let run_started_unix_ms = current_unix_ms();
-    let run_id = format!("run-{run_started_unix_ms}");
+    let run_id = crate::runner::next_run_id(run_started_unix_ms);
     let external_adapters = Arc::new(workflow.adapters.clone());
     let external_sandbox_drivers = Arc::new(workflow.sandbox_drivers.clone());
     let (parent_run_id, mut selected_jobs) =

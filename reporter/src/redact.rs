@@ -4,6 +4,8 @@
 
 use std::{fmt, sync::Arc};
 
+use kat0_pipeline_engine::SecretString;
+
 pub(crate) type RedactorFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 /// Placeholder substituted whenever a registered secret or credential is masked.
@@ -11,12 +13,12 @@ pub const REDACTED: &str = "[REDACTED]";
 
 /// Thread-safe, clonable secret redactor with opaque [`fmt::Debug`] formatting.
 ///
-/// Exact secrets are matched longest-first so shorter substrings cannot leak fragments of
-/// longer credentials, followed by any caller-supplied transformation closures in registration
-/// order.
+/// Exact secrets are stored as zeroizing [`SecretString`] values and matched longest-first so
+/// shorter substrings cannot leak fragments of longer credentials, followed by any
+/// caller-supplied transformation closures in registration order.
 #[derive(Clone, Default)]
 pub struct Redactor {
-    secrets: Arc<Vec<String>>,
+    secrets: Arc<Vec<SecretString>>,
     transforms: Arc<Vec<RedactorFn>>,
 }
 
@@ -26,8 +28,9 @@ impl Redactor {
         secrets.retain(|secret| !secret.is_empty());
         secrets.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
         secrets.dedup();
+        let zeroizing: Vec<SecretString> = secrets.into_iter().map(SecretString::new).collect();
         Self {
-            secrets: Arc::new(secrets),
+            secrets: Arc::new(zeroizing),
             transforms: Arc::new(transforms),
         }
     }
@@ -44,8 +47,9 @@ impl Redactor {
         }
         let mut out = input.to_owned();
         for secret in self.secrets.iter() {
-            if out.contains(secret.as_str()) {
-                out = out.replace(secret.as_str(), REDACTED);
+            let needle = secret.expose_secret();
+            if out.contains(needle) {
+                out = out.replace(needle, REDACTED);
             }
         }
         for transform in self.transforms.iter() {
