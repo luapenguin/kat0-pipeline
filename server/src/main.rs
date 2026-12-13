@@ -7,6 +7,7 @@ use std::process::ExitCode;
 mod adapters;
 mod bundle;
 mod cli;
+mod confined;
 mod exec;
 mod import;
 mod junit;

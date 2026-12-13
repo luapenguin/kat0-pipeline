@@ -15,31 +15,28 @@ pub(crate) use self::{
 use std::{
     fs,
     future::Future,
-    io::{self, Read as _},
-    path::{Component, Path, PathBuf},
+    io,
+    path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use kat0_pipeline_engine::{
-    SandboxInvocationPlan, SecretRedactor,
-    sha256::{Sha256, ct_eq},
-};
+use kat0_pipeline_engine::{SandboxInvocationPlan, SecretRedactor};
 use kat0_pipeline_protocol::model::FailureKind as ProtocolFailureKind;
 use tokio::{process::Command, sync::watch, time::timeout};
 
 use crate::{
+    confined::{resolve_confined_regular_file, verify_file_sha256},
     exec::{
-        StepRunOutcome, pump_redacted_stream, pump_redacted_stream_with_capture,
+        StepRunOutcome, lock_recover, pump_redacted_stream, pump_redacted_stream_with_capture,
         scrub_with_redactor, terminate_child,
     },
     signal,
 };
 
 pub(super) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
-const SIF_HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Runtime context supplied to [`SandboxRunner::run_step`].
 pub(crate) struct SandboxExecContext<'a> {
@@ -229,9 +226,8 @@ impl SandboxRunner for ProcessSandboxRunner {
             if !matches!(outcome, StepRunOutcome::Passed)
                 && !captured_stderr.trim().is_empty()
                 && let Some(slot) = ctx.stderr_capture
-                && let Ok(mut guard) = slot.lock()
             {
-                *guard = Some(captured_stderr);
+                *lock_recover(slot) = Some(captured_stderr);
             }
 
             // Guarantee zero leftover containers/microVMs on failure, timeout, or cancellation.
@@ -260,9 +256,7 @@ pub(super) fn store_captured_stderr(
         return;
     }
     let scrubbed = scrub_with_redactor(redactor, trimmed);
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(scrubbed);
-    }
+    *lock_recover(slot) = Some(scrubbed);
 }
 
 async fn run_forced_cleanup(program: &Path, args: &[String]) {
@@ -332,109 +326,12 @@ pub(crate) fn verify_and_resolve_sif(
     rel_sif_path: &str,
     expected_hex: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let canonical_root = fs::canonicalize(workspace_root).map_err(|err| {
-        format!(
-            "Failed to canonicalize workspace root {}: {err}",
-            workspace_root.display()
-        )
-    })?;
-
-    let mut current = workspace_root.to_path_buf();
-    for component in Path::new(rel_sif_path).components() {
-        match component {
-            Component::Normal(part) => {
-                current.push(part);
-                let meta = fs::symlink_metadata(&current).map_err(|err| {
-                    format!("Apptainer image {rel_sif_path:?} is not accessible: {err}")
-                })?;
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "Apptainer image {rel_sif_path:?} must not traverse or point to a symlink"
-                    ));
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "Apptainer image {rel_sif_path:?} contains disallowed path component"
-                ));
-            }
-        }
-    }
-
-    let meta = fs::symlink_metadata(&current)
-        .map_err(|err| format!("Failed to inspect Apptainer image {rel_sif_path:?}: {err}"))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "Apptainer image {rel_sif_path:?} must be a regular file"
-        ));
-    }
-
-    let canonical_sif = fs::canonicalize(&current)
-        .map_err(|err| format!("Failed to canonicalize Apptainer image {rel_sif_path:?}: {err}"))?;
-    if !canonical_sif.starts_with(&canonical_root) {
-        return Err(format!(
-            "Apptainer image {rel_sif_path:?} escapes workspace root"
-        ));
-    }
-
+    let canonical_sif =
+        resolve_confined_regular_file(workspace_root, rel_sif_path, "Apptainer image", None)?;
     if let Some(expected) = expected_hex {
-        let actual = sha256_file(&canonical_sif)?;
-        let expected_bytes = decode_sha256_hex(expected)
-            .ok_or_else(|| format!("Invalid expected SHA-256 hex digest {expected:?}"))?;
-        if !ct_eq(&actual, &expected_bytes) {
-            return Err(format!(
-                "Apptainer image {rel_sif_path:?} SHA-256 mismatch (expected {expected})"
-            ));
-        }
+        verify_file_sha256(&canonical_sif, expected, "Apptainer image", rel_sif_path)?;
     }
-
     Ok(canonical_sif)
-}
-
-pub(super) fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
-    let mut file = fs::File::open(path).map_err(|err| {
-        format!(
-            "Failed to open {} for SHA-256 verification: {err}",
-            path.display()
-        )
-    })?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; SIF_HASH_CHUNK_BYTES];
-    loop {
-        let read = file.read(&mut buf).map_err(|err| {
-            format!(
-                "Failed reading {} for SHA-256 verification: {err}",
-                path.display()
-            )
-        })?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
-    Ok(hasher.finalize())
-}
-
-pub(super) fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
-    }
-    let bytes = hex.as_bytes();
-    let mut out = [0u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(bytes[idx * 2])?;
-        let lo = hex_nibble(bytes[idx * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
 }
 
 /// Builds a sanitized deterministic container/microVM name (`<= 64` ASCII bytes, no leading `-`).

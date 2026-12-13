@@ -15,8 +15,8 @@ use std::{
 };
 
 use kat0_pipeline_engine::{
-    CompiledStep, SandboxBackend, SandboxMountRequest, SandboxSpec, SecretRedactor, StepCommand,
-    builtin_sandbox_driver,
+    CompiledStep, SandboxBackend, SandboxMountRequest, SandboxSpec, SecretRedactor, SecretString,
+    StepCommand, builtin_sandbox_driver,
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_STEP_STDERR_EXCERPT_BYTES},
@@ -121,13 +121,15 @@ pub(super) async fn run_single_step(
     step: &CompiledStep,
     cwd: &Path,
     output_path: &Path,
-    job_secret_env: &BTreeMap<String, String>,
+    job_secret_env: &BTreeMap<String, SecretString>,
     service_env: &BTreeMap<String, String>,
     runtime: &JobRuntimeContext,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
     let mut merged_env = service_env.clone();
-    merged_env.extend(job_secret_env.clone());
+    for (key, secret) in job_secret_env {
+        merged_env.insert(key.clone(), secret.expose_secret().to_owned());
+    }
     merged_env.extend(step.env.clone());
 
     let mut cmd = match &step.command {
@@ -281,7 +283,7 @@ pub(super) async fn run_sandboxed_step(
     attempt: u16,
     output_host_dir: &Path,
     artifacts_host_dir: &Path,
-    job_secret_env: &BTreeMap<String, String>,
+    job_secret_env: &BTreeMap<String, SecretString>,
     service_env: &BTreeMap<String, String>,
     service_network: Option<&str>,
     runtime: &JobRuntimeContext,
@@ -339,7 +341,9 @@ pub(super) async fn run_sandboxed_step(
     };
 
     let mut merged_env = service_env.clone();
-    merged_env.extend(job_secret_env.clone());
+    for (key, secret) in job_secret_env {
+        merged_env.insert(key.clone(), secret.expose_secret().to_owned());
+    }
     merged_env.extend(step.env.clone());
 
     let mount_req = SandboxMountRequest {
@@ -359,7 +363,7 @@ pub(super) async fn run_sandboxed_step(
         workspace_root: &canonical_ws,
         timeout_ms: step.timeout_ms,
         shutdown_grace: runtime.shutdown_grace,
-        scrub_stdio: !job_secret_env.is_empty(),
+        scrub_stdio: !job_secret_env.is_empty() || !lock_recover(&runtime.redactor).is_empty(),
         route_stdout_to_stderr: runtime.json_output,
         redactor: &runtime.redactor,
         stderr_capture: Some(&stderr_capture),
@@ -441,8 +445,7 @@ pub(super) async fn run_sandboxed_step(
             .await
     };
     if !matches!(outcome, StepRunOutcome::Passed)
-        && let Ok(mut guard) = stderr_capture.lock()
-        && let Some(excerpt) = guard.take()
+        && let Some(excerpt) = lock_recover(&stderr_capture).take()
         && !excerpt.trim().is_empty()
     {
         record_step_error_note(

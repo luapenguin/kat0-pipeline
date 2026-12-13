@@ -130,6 +130,8 @@ enum LineRead {
 }
 
 /// Reads a single `\n`-delimited line without ever allocating more than `max_bytes`.
+/// Returns [`LineRead::TooLong`] immediately once `max_bytes` is exceeded instead of draining
+/// potentially unbounded non-newline bytes from a misbehaving peer.
 #[cfg(any(unix, windows))]
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
@@ -137,13 +139,10 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     max_bytes: usize,
 ) -> io::Result<LineRead> {
     out.clear();
-    let mut exceeded = false;
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
-            return if exceeded {
-                Ok(LineRead::TooLong)
-            } else if out.is_empty() {
+            return if out.is_empty() {
                 Ok(LineRead::Eof)
             } else {
                 Ok(LineRead::Line)
@@ -151,21 +150,15 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         }
         let newline_pos = available.iter().position(|&byte| byte == b'\n');
         let take = newline_pos.map_or(available.len(), |index| index + 1);
-        if !exceeded {
-            if out.len() + take > max_bytes {
-                exceeded = true;
-                out.clear();
-            } else {
-                out.extend_from_slice(&available[..take]);
-            }
+        if out.len().saturating_add(take) > max_bytes {
+            out.clear();
+            reader.consume(take);
+            return Ok(LineRead::TooLong);
         }
+        out.extend_from_slice(&available[..take]);
         reader.consume(take);
         if newline_pos.is_some() {
-            return Ok(if exceeded {
-                LineRead::TooLong
-            } else {
-                LineRead::Line
-            });
+            return Ok(LineRead::Line);
         }
     }
 }
@@ -599,6 +592,30 @@ mod transport {
 
             socket.close().await;
         }
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod bounded_line_tests {
+    use std::time::Duration;
+
+    use tokio::io::BufReader;
+
+    use super::{LineRead, read_bounded_line};
+
+    #[tokio::test]
+    async fn read_bounded_line_returns_too_long_immediately_on_infinite_non_newline_stream() {
+        let mut reader = BufReader::new(tokio::io::repeat(b'x'));
+        let mut buf = Vec::new();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_bounded_line(&mut reader, &mut buf, 1024),
+        )
+        .await
+        .expect("read_bounded_line must not drain an infinite non-newline stream")
+        .unwrap();
+        assert_eq!(res, LineRead::TooLong);
+        assert!(buf.is_empty());
     }
 }
 
