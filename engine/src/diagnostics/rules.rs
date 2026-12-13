@@ -11,17 +11,30 @@ use super::{
     location::{normalize_git_sha, short_sha},
 };
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ClassifyRuleInput<'a> {
+    pub(super) label: &'a str,
+    pub(super) kind: FailureKind,
+    pub(super) meta: Option<&'a StepFailureMetadata>,
+    pub(super) history: Option<&'a DiagnosticHistoryItem>,
+    pub(super) excerpt_lower: &'a str,
+    pub(super) snapshot: &'a Snapshot,
+    pub(super) job_id: &'a str,
+    pub(super) current_git_sha: Option<&'a str>,
+}
+
 pub(super) fn classify_rule(
-    label: &str,
-    kind: FailureKind,
-    meta: Option<&StepFailureMetadata>,
-    history: Option<&DiagnosticHistoryItem>,
-    excerpt_lower: &str,
-    snapshot: &Snapshot,
-    job_id: &str,
-    current_git_sha: Option<&str>,
+    input: &ClassifyRuleInput<'_>,
 ) -> (&'static str, FailureOrigin, String, String, Vec<String>) {
+    let ClassifyRuleInput {
+        label,
+        kind,
+        meta,
+        history,
+        excerpt_lower,
+        snapshot,
+        job_id,
+        current_git_sha,
+    } = *input;
     // 1. Port / address already in use.
     if contains_any(
         excerpt_lower,

@@ -31,7 +31,8 @@ mod execution;
 
 pub use args::HarnessArgs;
 use execution::{
-    apply_timeout, expand_matrix_needs, load_rerun_selection, resolve_shard_cases, run_dag_jobs,
+    DagExecutionConfig, apply_timeout, expand_matrix_needs, load_rerun_selection,
+    resolve_shard_cases, run_dag_jobs,
 };
 
 /// Sendable, heap-allocated future used to prevent debug-build stack overflows across large suites.
@@ -695,14 +696,16 @@ impl<Ctx: Send + Sync + 'static> PipelineHarness<Ctx> {
                     &reporter,
                     &shared_ctx,
                     jobs,
-                    args,
-                    workers,
-                    step_timeout,
-                    &default_case_retry,
-                    retry_budget,
-                    vars,
-                    rerun_selection.clone(),
-                    shard_owned_cases.clone(),
+                    DagExecutionConfig {
+                        args,
+                        workers,
+                        step_timeout,
+                        default_case_retry: &default_case_retry,
+                        retry_budget,
+                        vars,
+                        rerun_selection: rerun_selection.clone(),
+                        shard_owned_cases: shard_owned_cases.clone(),
+                    },
                 )
                 .await;
 

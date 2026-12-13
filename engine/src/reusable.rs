@@ -303,200 +303,41 @@ fn resolve_recursive(
             continue;
         };
 
-        if !job.steps.is_empty() {
-            return Err(EngineError::new(format!(
-                "Job {caller_job_id:?} cannot specify both `uses` and inline `steps`"
-            )));
-        }
-        if let Some(matrix) = &job.matrix
-            && (!matrix.is_dynamic() || !matrix.axes.is_empty() || !matrix.include.is_empty())
-        {
-            return Err(EngineError::new(format!(
-                "Job {caller_job_id:?} cannot combine `uses` with static `matrix`; use `matrix.from_output` or declare matrix inside the reusable workflow"
-            )));
-        }
-        if job.secrets.len() > MAX_WORKFLOW_SECRETS {
-            return Err(EngineError::new(format!(
-                "Job {caller_job_id:?} exceeds maximum of {MAX_WORKFLOW_SECRETS} passed secrets"
-            )));
-        }
-
-        let target_path = normalize_workflow_ref(caller_dir, uses_ref)?;
-        if include_stack.iter().any(|visited| visited == &target_path) {
-            let mut cycle = include_stack.clone();
-            cycle.push(target_path);
-            return Err(EngineError::new(format!(
-                "Reusable workflow inclusion cycle detected: {}",
-                cycle.join(" -> ")
-            )));
-        }
-        if depth + 1 > MAX_WORKFLOW_INCLUDE_DEPTH {
-            return Err(EngineError::new(format!(
-                "Reusable workflow inclusion depth exceeds maximum of {MAX_WORKFLOW_INCLUDE_DEPTH} while including {target_path:?}"
-            )));
-        }
-
-        let raw = source.load(&target_path)?;
-        if let Some(lock) = lockfile {
-            lock.verify(&target_path, &raw)?;
-        }
-        let ext = target_path.rsplit_once('.').map(|(_, ext)| ext);
-        let format = WorkflowDoc::format_from_extension(ext)?;
-        let callee_raw = WorkflowDoc::parse(format, &raw)?;
-
-        include_stack.push(target_path.clone());
-        let callee_resolved = resolve_recursive(
-            &callee_raw,
-            &target_path,
-            source,
-            lockfile,
-            include_stack,
-            depth + 1,
-        )?;
-        include_stack.pop();
+        validate_caller_uses_job(caller_job_id, job)?;
+        let (target_path, callee_resolved) =
+            load_and_resolve_callee(caller_dir, uses_ref, source, lockfile, include_stack, depth)?;
 
         // Validate typed inputs and explicit secret contract (zero implicit secret inheritance!).
         let resolved_inputs = resolve_callee_inputs(&callee_resolved, caller_job_id, &job.with)?;
         validate_explicit_secrets(&callee_resolved, caller_job_id, &job.secrets)?;
 
-        // Merge any external adapters declared by the callee without silent SHA-256 overwrite.
-        for (adapter_name, adapter_cfg) in &callee_resolved.adapters {
-            if let Some(existing) = merged_adapters.get(adapter_name) {
-                if existing != adapter_cfg {
-                    return Err(EngineError::new(format!(
-                        "Conflicting external adapter definition {adapter_name:?} imported from {target_path:?}"
-                    )));
-                }
-            } else {
-                merged_adapters.insert(adapter_name.clone(), adapter_cfg.clone());
-            }
-        }
+        // Merge external adapters and sandbox drivers without silent SHA-256 overwrite.
+        merge_callee_definitions(
+            &target_path,
+            "external adapter",
+            &mut merged_adapters,
+            &callee_resolved.adapters,
+        )?;
+        merge_callee_definitions(
+            &target_path,
+            "external sandbox driver",
+            &mut merged_sandbox_drivers,
+            &callee_resolved.sandbox_drivers,
+        )?;
 
-        // Merge any external sandbox drivers declared by the callee without silent SHA-256 overwrite.
-        for (driver_name, driver_cfg) in &callee_resolved.sandbox_drivers {
-            if let Some(existing) = merged_sandbox_drivers.get(driver_name) {
-                if existing != driver_cfg {
-                    return Err(EngineError::new(format!(
-                        "Conflicting external sandbox driver definition {driver_name:?} imported from {target_path:?}"
-                    )));
-                }
-            } else {
-                merged_sandbox_drivers.insert(driver_name.clone(), driver_cfg.clone());
-            }
-        }
-
-        // Map callee local job IDs -> deterministic unique prefixed IDs.
-        let mut id_map: BTreeMap<String, String> = BTreeMap::new();
-        let mut mapped_jobs: Vec<(String, &WorkflowJob)> =
-            Vec::with_capacity(callee_resolved.jobs.len());
-        for (local_id, callee_job) in &callee_resolved.jobs {
-            let prefixed = build_prefixed_job_id(caller_job_id, local_id, &mut used_ids);
-            id_map.insert(local_id.clone(), prefixed.clone());
-            mapped_jobs.push((prefixed, callee_job));
-        }
-
-        // Determine callee terminal leaf jobs (jobs not depended on by another callee job).
-        let mut depended_internally: BTreeSet<&str> = BTreeSet::new();
-        for callee_job in callee_resolved.jobs.values() {
-            for dep in &callee_job.needs {
-                depended_internally.insert(dep.as_str());
-            }
-        }
-        let mut leaves = Vec::new();
-        for local_id in callee_resolved.jobs.keys() {
-            if !depended_internally.contains(local_id.as_str())
-                && let Some(mapped) = id_map.get(local_id)
-            {
-                leaves.push(mapped.clone());
-            }
-        }
-        if leaves.is_empty() {
-            leaves.extend(id_map.values().cloned());
-        }
+        let (id_map, mapped_jobs, leaves) =
+            map_callee_jobs_and_leaves(caller_job_id, &callee_resolved, &mut used_ids);
         expanded_leaves.insert(caller_job_id.clone(), leaves);
 
-        // Materialize each callee job into the parent workflow.
+        let materialize_ctx = CalleeMaterializeCtx {
+            caller_job_id,
+            caller_job: job,
+            callee_resolved: &callee_resolved,
+            resolved_inputs: &resolved_inputs,
+            id_map: &id_map,
+        };
         for (mapped_id, callee_job) in mapped_jobs {
-            let mut materialized =
-                interpolate_job_inputs(callee_job, &resolved_inputs, &callee_resolved.env);
-
-            // Rewrite internal `needs` to prefixed IDs; root callee jobs inherit caller's `needs`.
-            if materialized.needs.is_empty() {
-                materialized.needs = job.needs.clone();
-            } else {
-                materialized.needs = materialized
-                    .needs
-                    .iter()
-                    .map(|dep| id_map.get(dep).cloned().unwrap_or_else(|| dep.clone()))
-                    .collect();
-            }
-
-            // Rewrite internal `artifacts.download.from_job` references to prefixed IDs.
-            for dl in &mut materialized.artifacts.download {
-                if let Some(mapped_from) = id_map.get(&dl.from_job) {
-                    dl.from_job = mapped_from.clone();
-                }
-            }
-
-            // Combine caller's outer condition with callee's job condition if present.
-            if let Some(caller_if) = &job.if_expr {
-                materialized.if_expr = match &materialized.if_expr {
-                    Some(callee_if) => Some(format!("({caller_if}) && ({callee_if})")),
-                    None => Some(caller_if.clone()),
-                };
-            }
-
-            // Merge caller's env (lower precedence than callee step-specific env, higher than callee workflow env).
-            for (k, v) in &job.env {
-                materialized
-                    .env
-                    .entry(k.clone())
-                    .or_insert_with(|| v.clone());
-            }
-
-            // Restrict secrets strictly to the intersection of explicitly passed secrets and callee job secrets.
-            let passed: BTreeSet<&str> = job.secrets.iter().map(String::as_str).collect();
-            if materialized.secrets.is_empty() {
-                materialized.secrets = job.secrets.clone();
-            } else {
-                materialized.secrets.retain(|s| passed.contains(s.as_str()));
-            }
-
-            if materialized.stage.is_none() {
-                materialized.stage = job.stage.clone();
-            }
-            if materialized.paths.is_empty() && !job.paths.is_empty() {
-                materialized.paths = job.paths.clone();
-            }
-            if !job.paths_ignore.is_empty() {
-                materialized
-                    .paths_ignore
-                    .extend(job.paths_ignore.iter().cloned());
-            }
-            if materialized.sandbox.is_none() {
-                materialized.sandbox = job
-                    .sandbox
-                    .clone()
-                    .or_else(|| callee_resolved.sandbox.clone());
-            }
-
-            // Propagate dynamic `matrix.from_output` from caller `uses` job onto root callee jobs
-            // (enforcing depth = 1: callee cannot already declare its own matrix).
-            if let Some(caller_matrix) = &job.matrix {
-                if materialized.matrix.is_some() {
-                    return Err(EngineError::new(format!(
-                        "Dynamic child workflow job {mapped_id:?} cannot nest a second `matrix` (maximum expansion depth is 1)"
-                    )));
-                }
-                if callee_job.needs.is_empty() {
-                    materialized.matrix = Some(caller_matrix.clone());
-                } else {
-                    return Err(EngineError::new(format!(
-                        "Dynamic child workflow job {caller_job_id:?} with `matrix.from_output` supports single-stage root callee jobs only (found internal `needs` on {mapped_id:?})"
-                    )));
-                }
-            }
-
+            let materialized = materialize_callee_job(&mapped_id, callee_job, &materialize_ctx)?;
             expanded_jobs.insert(mapped_id, materialized);
             if expanded_jobs.len() > MAX_JOBS {
                 return Err(EngineError::new(format!(
@@ -506,20 +347,7 @@ fn resolve_recursive(
         }
     }
 
-    // Rewrite any remaining `needs` and `artifacts.download.from_job` referencing expanded `uses` jobs.
-    if !expanded_leaves.is_empty() {
-        for job in expanded_jobs.values_mut() {
-            let mut new_needs = Vec::with_capacity(job.needs.len());
-            for dep in &job.needs {
-                if let Some(leaves) = expanded_leaves.get(dep) {
-                    new_needs.extend(leaves.iter().cloned());
-                } else {
-                    new_needs.push(dep.clone());
-                }
-            }
-            job.needs = new_needs;
-        }
-    }
+    rewrite_expanded_needs(&mut expanded_jobs, &expanded_leaves);
 
     Ok(WorkflowDoc {
         schema_version: doc.schema_version,
@@ -540,6 +368,250 @@ fn resolve_recursive(
         ci: doc.ci.clone(),
         jobs: expanded_jobs,
     })
+}
+
+fn validate_caller_uses_job(caller_job_id: &str, job: &WorkflowJob) -> Result<(), EngineError> {
+    if !job.steps.is_empty() {
+        return Err(EngineError::new(format!(
+            "Job {caller_job_id:?} cannot specify both `uses` and inline `steps`"
+        )));
+    }
+    if let Some(matrix) = &job.matrix
+        && (!matrix.is_dynamic() || !matrix.axes.is_empty() || !matrix.include.is_empty())
+    {
+        return Err(EngineError::new(format!(
+            "Job {caller_job_id:?} cannot combine `uses` with static `matrix`; use `matrix.from_output` or declare matrix inside the reusable workflow"
+        )));
+    }
+    if job.secrets.len() > MAX_WORKFLOW_SECRETS {
+        return Err(EngineError::new(format!(
+            "Job {caller_job_id:?} exceeds maximum of {MAX_WORKFLOW_SECRETS} passed secrets"
+        )));
+    }
+    Ok(())
+}
+
+fn load_and_resolve_callee(
+    caller_dir: &str,
+    uses_ref: &str,
+    source: &dyn WorkflowSource,
+    lockfile: Option<&WorkflowLockfile>,
+    include_stack: &mut Vec<String>,
+    depth: usize,
+) -> Result<(String, WorkflowDoc), EngineError> {
+    let target_path = normalize_workflow_ref(caller_dir, uses_ref)?;
+    if include_stack.iter().any(|visited| visited == &target_path) {
+        let mut cycle = include_stack.clone();
+        cycle.push(target_path);
+        return Err(EngineError::new(format!(
+            "Reusable workflow inclusion cycle detected: {}",
+            cycle.join(" -> ")
+        )));
+    }
+    if depth + 1 > MAX_WORKFLOW_INCLUDE_DEPTH {
+        return Err(EngineError::new(format!(
+            "Reusable workflow inclusion depth exceeds maximum of {MAX_WORKFLOW_INCLUDE_DEPTH} while including {target_path:?}"
+        )));
+    }
+
+    let raw = source.load(&target_path)?;
+    if let Some(lock) = lockfile {
+        lock.verify(&target_path, &raw)?;
+    }
+    let ext = target_path.rsplit_once('.').map(|(_, ext)| ext);
+    let format = WorkflowDoc::format_from_extension(ext)?;
+    let callee_raw = WorkflowDoc::parse(format, &raw)?;
+
+    include_stack.push(target_path.clone());
+    let callee_resolved = resolve_recursive(
+        &callee_raw,
+        &target_path,
+        source,
+        lockfile,
+        include_stack,
+        depth + 1,
+    )?;
+    include_stack.pop();
+    Ok((target_path, callee_resolved))
+}
+
+fn merge_callee_definitions<T: PartialEq + Clone>(
+    target_path: &str,
+    kind_label: &str,
+    merged: &mut BTreeMap<String, T>,
+    incoming: &BTreeMap<String, T>,
+) -> Result<(), EngineError> {
+    for (name, cfg) in incoming {
+        if let Some(existing) = merged.get(name) {
+            if existing != cfg {
+                return Err(EngineError::new(format!(
+                    "Conflicting {kind_label} definition {name:?} imported from {target_path:?}"
+                )));
+            }
+        } else {
+            merged.insert(name.clone(), cfg.clone());
+        }
+    }
+    Ok(())
+}
+
+type MappedCalleeJobs<'a> = (
+    BTreeMap<String, String>,
+    Vec<(String, &'a WorkflowJob)>,
+    Vec<String>,
+);
+
+fn map_callee_jobs_and_leaves<'a>(
+    caller_job_id: &str,
+    callee_resolved: &'a WorkflowDoc,
+    used_ids: &mut BTreeSet<String>,
+) -> MappedCalleeJobs<'a> {
+    let mut id_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut mapped_jobs: Vec<(String, &'a WorkflowJob)> =
+        Vec::with_capacity(callee_resolved.jobs.len());
+    for (local_id, callee_job) in &callee_resolved.jobs {
+        let prefixed = build_prefixed_job_id(caller_job_id, local_id, used_ids);
+        id_map.insert(local_id.clone(), prefixed.clone());
+        mapped_jobs.push((prefixed, callee_job));
+    }
+
+    // Determine callee terminal leaf jobs (jobs not depended on by another callee job).
+    let mut depended_internally: BTreeSet<&str> = BTreeSet::new();
+    for callee_job in callee_resolved.jobs.values() {
+        for dep in &callee_job.needs {
+            depended_internally.insert(dep.as_str());
+        }
+    }
+    let mut leaves = Vec::new();
+    for local_id in callee_resolved.jobs.keys() {
+        if !depended_internally.contains(local_id.as_str())
+            && let Some(mapped) = id_map.get(local_id)
+        {
+            leaves.push(mapped.clone());
+        }
+    }
+    if leaves.is_empty() {
+        leaves.extend(id_map.values().cloned());
+    }
+    (id_map, mapped_jobs, leaves)
+}
+
+struct CalleeMaterializeCtx<'a> {
+    caller_job_id: &'a str,
+    caller_job: &'a WorkflowJob,
+    callee_resolved: &'a WorkflowDoc,
+    resolved_inputs: &'a BTreeMap<String, String>,
+    id_map: &'a BTreeMap<String, String>,
+}
+
+fn materialize_callee_job(
+    mapped_id: &str,
+    callee_job: &WorkflowJob,
+    ctx: &CalleeMaterializeCtx<'_>,
+) -> Result<WorkflowJob, EngineError> {
+    let job = ctx.caller_job;
+    let mut materialized =
+        interpolate_job_inputs(callee_job, ctx.resolved_inputs, &ctx.callee_resolved.env);
+
+    // Rewrite internal `needs` to prefixed IDs; root callee jobs inherit caller's `needs`.
+    if materialized.needs.is_empty() {
+        materialized.needs = job.needs.clone();
+    } else {
+        materialized.needs = materialized
+            .needs
+            .iter()
+            .map(|dep| ctx.id_map.get(dep).cloned().unwrap_or_else(|| dep.clone()))
+            .collect();
+    }
+
+    // Rewrite internal `artifacts.download.from_job` references to prefixed IDs.
+    for dl in &mut materialized.artifacts.download {
+        if let Some(mapped_from) = ctx.id_map.get(&dl.from_job) {
+            dl.from_job = mapped_from.clone();
+        }
+    }
+
+    // Combine caller's outer condition with callee's job condition if present.
+    if let Some(caller_if) = &job.if_expr {
+        materialized.if_expr = match &materialized.if_expr {
+            Some(callee_if) => Some(format!("({caller_if}) && ({callee_if})")),
+            None => Some(caller_if.clone()),
+        };
+    }
+
+    // Merge caller's env (lower precedence than callee step-specific env, higher than callee workflow env).
+    for (k, v) in &job.env {
+        materialized
+            .env
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+
+    // Restrict secrets strictly to the intersection of explicitly passed secrets and callee job secrets.
+    let passed: BTreeSet<&str> = job.secrets.iter().map(String::as_str).collect();
+    if materialized.secrets.is_empty() {
+        materialized.secrets = job.secrets.clone();
+    } else {
+        materialized.secrets.retain(|s| passed.contains(s.as_str()));
+    }
+
+    if materialized.stage.is_none() {
+        materialized.stage = job.stage.clone();
+    }
+    if materialized.paths.is_empty() && !job.paths.is_empty() {
+        materialized.paths = job.paths.clone();
+    }
+    if !job.paths_ignore.is_empty() {
+        materialized
+            .paths_ignore
+            .extend(job.paths_ignore.iter().cloned());
+    }
+    if materialized.sandbox.is_none() {
+        materialized.sandbox = job
+            .sandbox
+            .clone()
+            .or_else(|| ctx.callee_resolved.sandbox.clone());
+    }
+
+    // Propagate dynamic `matrix.from_output` from caller `uses` job onto root callee jobs
+    // (enforcing depth = 1: callee cannot already declare its own matrix).
+    if let Some(caller_matrix) = &job.matrix {
+        if materialized.matrix.is_some() {
+            return Err(EngineError::new(format!(
+                "Dynamic child workflow job {mapped_id:?} cannot nest a second `matrix` (maximum expansion depth is 1)"
+            )));
+        }
+        if callee_job.needs.is_empty() {
+            materialized.matrix = Some(caller_matrix.clone());
+        } else {
+            return Err(EngineError::new(format!(
+                "Dynamic child workflow job {:?} with `matrix.from_output` supports single-stage root callee jobs only (found internal `needs` on {mapped_id:?})",
+                ctx.caller_job_id
+            )));
+        }
+    }
+
+    Ok(materialized)
+}
+
+fn rewrite_expanded_needs(
+    expanded_jobs: &mut BTreeMap<String, WorkflowJob>,
+    expanded_leaves: &BTreeMap<String, Vec<String>>,
+) {
+    if expanded_leaves.is_empty() {
+        return;
+    }
+    for job in expanded_jobs.values_mut() {
+        let mut new_needs = Vec::with_capacity(job.needs.len());
+        for dep in &job.needs {
+            if let Some(leaves) = expanded_leaves.get(dep) {
+                new_needs.extend(leaves.iter().cloned());
+            } else {
+                new_needs.push(dep.clone());
+            }
+        }
+        job.needs = new_needs;
+    }
 }
 
 fn validate_workflow_interface(doc: &WorkflowDoc, path: &str) -> Result<(), EngineError> {

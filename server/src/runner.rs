@@ -108,57 +108,21 @@ impl RunOptions {
 
 /// Orchestrates an external test command connected over a private local IPC endpoint,
 /// streaming NDJSON v3 events into the selected UI presenter(s) and publishing final artifacts.
-pub(crate) async fn execute(options: RunOptions) -> RunResult {
-    if let OutputTarget::FlatDir(dir) = &options.output {
-        validate_flat_output_dir(dir).await?;
-    }
-    if let Some(junit_path) = &options.junit_path {
-        junit::validate_target(junit_path).await?;
-    }
-    let mut bundle = match options.bundle {
+pub(crate) async fn execute(mut options: RunOptions) -> RunResult {
+    validate_run_targets(&options).await?;
+    let mut bundle = match options.bundle.take() {
         Some(prebuilt) => Some(prebuilt),
         None if options.ui.uses_browser() => Some(Arc::new(Bundle::embedded()?)),
         None => None,
     };
+    let history_store = options
+        .history_db
+        .as_deref()
+        .map(HistoryStore::open)
+        .transpose()?;
 
-    let history_store = match &options.history_db {
-        Some(path) => Some(HistoryStore::open(path)?),
-        None => None,
-    };
-
-    // Validate --rerun-failed upfront (supports `<SNAPSHOT>` or `latest` with --history-db)
-    // and stage a private selection JSON file for the child.
-    let (parent_run_id, selection_guard) = match &options.rerun_failed {
-        Some(target) => {
-            let (parent_id, snapshot_path) = if target.as_os_str() == "latest" {
-                let store = history_store.as_ref().ok_or(
-                    "--rerun-failed latest requires --history-db <PATH> to resolve the latest run",
-                )?;
-                let latest = store.latest_run()?.ok_or(
-                    "No previous runs recorded in history database for --rerun-failed latest",
-                )?;
-                let snap_str = latest.snapshot_path.ok_or_else(|| {
-                    format!(
-                        "Latest run {:?} has no persisted snapshot_path for --rerun-failed latest",
-                        latest.run_id
-                    )
-                })?;
-                (Some(latest.run_id), PathBuf::from(snap_str))
-            } else {
-                (None, target.clone())
-            };
-            let previous = wire::read(&snapshot_path).await?;
-            let selection = compute_rerun_plan(&previous, previous.definition())?;
-            let bytes = selection.encode_json()?;
-            let dir = tempfile::Builder::new()
-                .prefix("kat0-selection-")
-                .tempdir()?;
-            let file_path = dir.path().join("selection.json");
-            tokio::fs::write(&file_path, bytes).await?;
-            (parent_id, Some((dir, file_path)))
-        }
-        None => (None, None),
-    };
+    let (parent_run_id, selection_guard) =
+        stage_rerun_selection(options.rerun_failed.as_deref(), history_store.as_ref()).await?;
     let run_started_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -166,32 +130,8 @@ pub(crate) async fn execute(options: RunOptions) -> RunResult {
 
     let (socket, mut rx) = EventSocket::bind()?;
     let started_at = Instant::now();
-
-    let mut command = Command::new(&options.command);
-    command
-        .args(&options.args)
-        .env(EVENTS_SOCK_ENV, socket.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    if options.fail_fast {
-        command.env(FAIL_FAST_ENV, "1");
-    }
-    if let Some(shard) = options.shard {
-        command.env(SHARD_ENV, shard.to_string());
-    }
-    if let Some((_, selection_path)) = &selection_guard {
-        command.env(SELECTION_FILE_ENV, selection_path);
-    }
-    signal::configure_child_command(&mut command);
-
-    let mut child = command.spawn().map_err(|error| {
-        format!(
-            "Failed to start {}: {error}",
-            Path::new(&options.command).display()
-        )
-    })?;
+    let selection_path = selection_guard.as_ref().map(|(_, path)| path.as_path());
+    let mut child = spawn_producer_child(&options, socket.path(), selection_path)?;
 
     let mut session = RunSession {
         state: None,
@@ -204,51 +144,8 @@ pub(crate) async fn execute(options: RunOptions) -> RunResult {
         uses_browser: options.ui.uses_browser(),
         open_browser: options.open_browser,
     };
-    let mut interrupted = false;
-    let mut shutdown_deadline: Option<Pin<Box<Sleep>>> = None;
-
-    let child_status: Option<ExitStatus> = loop {
-        tokio::select! {
-            biased;
-            () = signal::next_shutdown_signal() => {
-                if !interrupted {
-                    interrupted = true;
-                    if !options.shutdown_grace.is_zero() && signal::send_graceful_terminate(&child) {
-                        eprintln!(
-                            "[kat0-pipeline] Cancellation requested; waiting up to {}ms for child cleanup (send signal again to force kill).",
-                            options.shutdown_grace.as_millis()
-                        );
-                        shutdown_deadline = Some(Box::pin(tokio::time::sleep(options.shutdown_grace)));
-                        continue;
-                    }
-                }
-                signal::force_kill_tree(&mut child).await;
-                let status = child.wait().await.ok();
-                break status;
-            }
-            () = async {
-                if let Some(deadline) = shutdown_deadline.as_mut() {
-                    deadline.await;
-                }
-            }, if shutdown_deadline.is_some() => {
-                eprintln!(
-                    "[kat0-pipeline] Child did not finish cleanup within {}ms; terminating process tree.",
-                    options.shutdown_grace.as_millis()
-                );
-                signal::force_kill_tree(&mut child).await;
-                let status = child.wait().await.ok();
-                break status;
-            }
-            message = rx.recv() => {
-                if let Some(message) = message {
-                    session.handle(message);
-                }
-            }
-            waited = child.wait() => {
-                break waited.ok();
-            }
-        }
-    };
+    let (child_status, interrupted) =
+        drive_producer_loop(&mut child, &mut rx, &mut session, options.shutdown_grace).await;
 
     // Stop accepting new IPC clients, drain in-flight writers, and process remaining buffered events.
     socket.close().await;
@@ -273,6 +170,183 @@ pub(crate) async fn execute(options: RunOptions) -> RunResult {
         .into());
     };
 
+    finalize_run_state(
+        &mut state,
+        started_at,
+        interrupted,
+        history_store.as_ref(),
+        browser.as_ref(),
+    );
+    let failures = collect_failures(&state, child_status, interrupted);
+
+    let (html_target, snapshot_path) = match reserve_run_paths(&options.output).await {
+        Ok(paths) => paths,
+        Err(error) => {
+            if let Some(terminal) = &mut terminal {
+                terminal.on_finish(&state, None);
+            }
+            if let Some(browser) = browser {
+                let _ = browser.close(Duration::ZERO).await;
+            }
+            return Err(error);
+        }
+    };
+
+    publish_run_artifacts(RunnerPublishContext {
+        options: &options,
+        state: &state,
+        failures,
+        bundle: &mut bundle,
+        terminal: &mut terminal,
+        browser,
+        html_target,
+        snapshot_path,
+        history_store: history_store.as_ref(),
+        run_started_unix_ms,
+        parent_run_id,
+    })
+    .await
+}
+
+async fn validate_run_targets(options: &RunOptions) -> RunResult {
+    if let OutputTarget::FlatDir(dir) = &options.output {
+        validate_flat_output_dir(dir).await?;
+    }
+    if let Some(junit_path) = &options.junit_path {
+        junit::validate_target(junit_path).await?;
+    }
+    Ok(())
+}
+
+type RerunSelectionStage = (Option<String>, Option<(tempfile::TempDir, PathBuf)>);
+
+async fn stage_rerun_selection(
+    rerun_failed: Option<&Path>,
+    history_store: Option<&HistoryStore>,
+) -> Result<RerunSelectionStage, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(target) = rerun_failed else {
+        return Ok((None, None));
+    };
+    let (parent_id, snapshot_path) = if target.as_os_str() == "latest" {
+        let store = history_store.ok_or(
+            "--rerun-failed latest requires --history-db <PATH> to resolve the latest run",
+        )?;
+        let latest = store
+            .latest_run()?
+            .ok_or("No previous runs recorded in history database for --rerun-failed latest")?;
+        let snap_str = latest.snapshot_path.ok_or_else(|| {
+            format!(
+                "Latest run {:?} has no persisted snapshot_path for --rerun-failed latest",
+                latest.run_id
+            )
+        })?;
+        (Some(latest.run_id), PathBuf::from(snap_str))
+    } else {
+        (None, target.to_path_buf())
+    };
+    let previous = wire::read(&snapshot_path).await?;
+    let selection = compute_rerun_plan(&previous, previous.definition())?;
+    let bytes = selection.encode_json()?;
+    let dir = tempfile::Builder::new()
+        .prefix("kat0-selection-")
+        .tempdir()?;
+    let file_path = dir.path().join("selection.json");
+    tokio::fs::write(&file_path, bytes).await?;
+    Ok((parent_id, Some((dir, file_path))))
+}
+
+fn spawn_producer_child(
+    options: &RunOptions,
+    socket_path: &Path,
+    selection_path: Option<&Path>,
+) -> Result<tokio::process::Child, Box<dyn std::error::Error + Send + Sync>> {
+    let mut command = Command::new(&options.command);
+    command
+        .args(&options.args)
+        .env(EVENTS_SOCK_ENV, socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    if options.fail_fast {
+        command.env(FAIL_FAST_ENV, "1");
+    }
+    if let Some(shard) = options.shard {
+        command.env(SHARD_ENV, shard.to_string());
+    }
+    if let Some(path) = selection_path {
+        command.env(SELECTION_FILE_ENV, path);
+    }
+    signal::configure_child_command(&mut command);
+
+    command.spawn().map_err(|error| {
+        format!(
+            "Failed to start {}: {error}",
+            Path::new(&options.command).display()
+        )
+        .into()
+    })
+}
+
+async fn drive_producer_loop(
+    child: &mut tokio::process::Child,
+    rx: &mut mpsc::Receiver<IncomingMessage>,
+    session: &mut RunSession,
+    shutdown_grace: Duration,
+) -> (Option<ExitStatus>, bool) {
+    let mut interrupted = false;
+    let mut shutdown_deadline: Option<Pin<Box<Sleep>>> = None;
+
+    let status = loop {
+        tokio::select! {
+            biased;
+            () = signal::next_shutdown_signal() => {
+                if !interrupted {
+                    interrupted = true;
+                    if !shutdown_grace.is_zero() && signal::send_graceful_terminate(child) {
+                        eprintln!(
+                            "[kat0-pipeline] Cancellation requested; waiting up to {}ms for child cleanup (send signal again to force kill).",
+                            shutdown_grace.as_millis()
+                        );
+                        shutdown_deadline = Some(Box::pin(tokio::time::sleep(shutdown_grace)));
+                        continue;
+                    }
+                }
+                signal::force_kill_tree(child).await;
+                break child.wait().await.ok();
+            }
+            () = async {
+                if let Some(deadline) = shutdown_deadline.as_mut() {
+                    deadline.await;
+                }
+            }, if shutdown_deadline.is_some() => {
+                eprintln!(
+                    "[kat0-pipeline] Child did not finish cleanup within {}ms; terminating process tree.",
+                    shutdown_grace.as_millis()
+                );
+                signal::force_kill_tree(child).await;
+                break child.wait().await.ok();
+            }
+            message = rx.recv() => {
+                if let Some(message) = message {
+                    session.handle(message);
+                }
+            }
+            waited = child.wait() => {
+                break waited.ok();
+            }
+        }
+    };
+    (status, interrupted)
+}
+
+fn finalize_run_state(
+    state: &mut RunState,
+    started_at: Instant,
+    interrupted: bool,
+    history_store: Option<&HistoryStore>,
+    browser: Option<&BrowserSession>,
+) {
     let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     if !state.is_finished() {
         if interrupted {
@@ -283,7 +357,6 @@ pub(crate) async fn execute(options: RunOptions) -> RunResult {
     }
     if state.snapshot().status != Status::Passed && state.snapshot().diagnostics().is_empty() {
         let history = history_store
-            .as_ref()
             .and_then(|store| store.recent_diagnostic_context(20).ok())
             .unwrap_or_default();
         let diag_ctx = DiagnosticContext {
@@ -294,72 +367,57 @@ pub(crate) async fn execute(options: RunOptions) -> RunResult {
         let redacted_hints = redact_diagnostics(&raw_hints, &SecretRedactor::new());
         let _ = state.attach_diagnostics(redacted_hints);
     }
-    if let Some(browser) = &browser {
+    if let Some(browser) = browser {
         browser.publish(Arc::new(state.snapshot().clone()));
     }
+}
 
-    let mut failures = collect_failures(&state, child_status, interrupted);
+async fn reserve_run_paths(
+    output: &OutputTarget,
+) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error + Send + Sync>> {
+    let html_target = prepare_output(output).await?;
+    let Some(parent) = html_target.parent() else {
+        return Err("Reserved report path is missing a parent directory".into());
+    };
+    let snapshot_path = parent.join("snapshot.json");
+    Ok((html_target, snapshot_path))
+}
 
-    let html_target = match prepare_output(&options.output).await {
-        Ok(path) => path,
-        Err(error) => {
-            if let Some(terminal) = &mut terminal {
-                terminal.on_finish(&state, None);
-            }
-            if let Some(browser) = browser {
-                let _ = browser.close(Duration::ZERO).await;
-            }
-            return Err(error.into());
-        }
-    };
-    let snapshot_path = match html_target.parent() {
-        Some(parent) => parent.join("snapshot.json"),
-        None => {
-            if let Some(terminal) = &mut terminal {
-                terminal.on_finish(&state, None);
-            }
-            if let Some(browser) = browser {
-                let _ = browser.close(Duration::ZERO).await;
-            }
-            return Err("Reserved report path is missing a parent directory".into());
-        }
-    };
-    if let Err(error) = write_snapshot_atomic(&snapshot_path, state.snapshot()).await {
-        failures.push(Failure {
+struct RunnerPublishContext<'a> {
+    options: &'a RunOptions,
+    state: &'a RunState,
+    failures: Vec<Failure>,
+    bundle: &'a mut Option<Arc<Bundle>>,
+    terminal: &'a mut Option<TerminalPresenter>,
+    browser: Option<BrowserSession>,
+    html_target: PathBuf,
+    snapshot_path: PathBuf,
+    history_store: Option<&'a HistoryStore>,
+    run_started_unix_ms: u64,
+    parent_run_id: Option<String>,
+}
+
+async fn publish_run_artifacts(mut ctx: RunnerPublishContext<'_>) -> RunResult {
+    if let Err(error) = write_snapshot_atomic(&ctx.snapshot_path, ctx.state.snapshot()).await {
+        ctx.failures.push(Failure {
             kind: FailureKind::ReportWrite,
-            site: FailureSite::Report(snapshot_path.clone()),
+            site: FailureSite::Report(ctx.snapshot_path.clone()),
             cause: error,
         });
-    } else if let Some(store) = &history_store {
-        let store_owned = store.clone();
-        let meta = RunMetadata {
-            run_id: next_run_id(run_started_unix_ms),
-            started_at_ms: run_started_unix_ms,
-            git_sha: None,
-            git_branch: None,
-            trigger: "run".to_owned(),
-            snapshot_path: Some(snapshot_path.display().to_string()),
-            parent_run_id,
-        };
-        let snapshot_owned = state.snapshot().clone();
-        match tokio::task::spawn_blocking(move || {
-            store_owned.record_run(&meta, &snapshot_owned, &[], &[])
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                eprintln!("[kat0-pipeline] Failed to record run into history DB: {err}");
-            }
-            Err(err) => {
-                eprintln!("[kat0-pipeline] History DB recording task failed: {err}");
-            }
-        }
+    } else if let Some(store) = ctx.history_store {
+        record_run_history(
+            store,
+            ctx.state.snapshot(),
+            &ctx.snapshot_path,
+            ctx.run_started_unix_ms,
+            ctx.parent_run_id,
+        )
+        .await;
     }
-    if let Some(junit_path) = &options.junit_path {
-        let xml = junit::render(state.snapshot(), state.failures());
+    if let Some(junit_path) = &ctx.options.junit_path {
+        let xml = junit::render(ctx.state.snapshot(), ctx.state.failures());
         if let Err(error) = junit::write_atomic(junit_path, &xml).await {
-            failures.push(Failure {
+            ctx.failures.push(Failure {
                 kind: FailureKind::ReportWrite,
                 site: FailureSite::Report(junit_path.clone()),
                 cause: error,
@@ -368,27 +426,27 @@ pub(crate) async fn execute(options: RunOptions) -> RunResult {
     }
 
     let mut published_html: Option<PathBuf> = None;
-
-    let report_validation = if options.write_html {
+    let report_validation = if ctx.options.write_html {
         let saved = async {
-            let bundle = match bundle.take() {
+            let bundle = match ctx.bundle.take() {
                 Some(existing) => existing,
                 None => Arc::new(Bundle::embedded()?),
             };
-            bundle.save(state.snapshot(), &html_target).await
+            bundle.save(ctx.state.snapshot(), &ctx.html_target).await
         }
         .await;
-        let validation = validate::run(failures, &html_target, saved).await;
+        let validation = validate::run(ctx.failures, &ctx.html_target, saved).await;
         if let Some(path) = validation.report_path {
             published_html = Some(path.to_owned());
         }
         validation
             .result
             .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
-    } else if failures.is_empty() {
+    } else if ctx.failures.is_empty() {
         Ok(())
     } else {
-        let combined = failures
+        let combined = ctx
+            .failures
             .drain(..)
             .map(|failure| failure.to_string())
             .collect::<Vec<_>>()
@@ -396,18 +454,51 @@ pub(crate) async fn execute(options: RunOptions) -> RunResult {
         Err(combined.into())
     };
 
-    if let Some(terminal) = &mut terminal {
-        terminal.on_finish(&state, published_html.as_deref());
+    if let Some(terminal) = ctx.terminal.as_mut() {
+        terminal.on_finish(ctx.state, published_html.as_deref());
     } else if let Some(path) = &published_html {
         println!("Report: {}", path.display());
     }
 
-    if let Some(browser) = browser {
-        let _ = browser.close(options.browser_grace).await;
+    if let Some(browser) = ctx.browser {
+        let _ = browser.close(ctx.options.browser_grace).await;
     }
 
     report_validation?;
     Ok(())
+}
+
+async fn record_run_history(
+    store: &HistoryStore,
+    snapshot: &Snapshot,
+    snapshot_path: &Path,
+    run_started_unix_ms: u64,
+    parent_run_id: Option<String>,
+) {
+    let store_owned = store.clone();
+    let meta = RunMetadata {
+        run_id: next_run_id(run_started_unix_ms),
+        started_at_ms: run_started_unix_ms,
+        git_sha: None,
+        git_branch: None,
+        trigger: "run".to_owned(),
+        snapshot_path: Some(snapshot_path.display().to_string()),
+        parent_run_id,
+    };
+    let snapshot_owned = snapshot.clone();
+    match tokio::task::spawn_blocking(move || {
+        store_owned.record_run(&meta, &snapshot_owned, &[], &[])
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            eprintln!("[kat0-pipeline] Failed to record run into history DB: {err}");
+        }
+        Err(err) => {
+            eprintln!("[kat0-pipeline] History DB recording task failed: {err}");
+        }
+    }
 }
 
 struct RunSession {

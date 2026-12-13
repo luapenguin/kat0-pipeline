@@ -13,6 +13,72 @@ use crate::ci_export::{
     release_layout, verify_release_sync_hint, yaml_double_quoted,
 };
 
+struct GithubReleasePins {
+    checkout: String,
+    upload: String,
+    download: String,
+    toolchain: String,
+    install_action: String,
+    crates_auth: String,
+    attest_provenance: String,
+    cosign: String,
+}
+
+impl GithubReleasePins {
+    fn resolve(pin_overrides: Option<&BTreeMap<String, String>>) -> Self {
+        Self {
+            checkout: actions_pins::resolve_action_uses(
+                actions_pins::ACTION_CHECKOUT,
+                actions_pins::ACTION_CHECKOUT_SHA,
+                actions_pins::ACTION_CHECKOUT_VERSION,
+                pin_overrides,
+            ),
+            upload: actions_pins::resolve_action_uses(
+                actions_pins::ACTION_UPLOAD_ARTIFACT,
+                actions_pins::ACTION_UPLOAD_ARTIFACT_SHA,
+                actions_pins::ACTION_UPLOAD_ARTIFACT_VERSION,
+                pin_overrides,
+            ),
+            download: actions_pins::resolve_action_uses(
+                actions_pins::ACTION_DOWNLOAD_ARTIFACT,
+                actions_pins::ACTION_DOWNLOAD_ARTIFACT_SHA,
+                actions_pins::ACTION_DOWNLOAD_ARTIFACT_VERSION,
+                pin_overrides,
+            ),
+            toolchain: actions_pins::resolve_action_uses(
+                actions_pins::ACTION_RUST_TOOLCHAIN,
+                actions_pins::ACTION_RUST_TOOLCHAIN_SHA,
+                actions_pins::ACTION_RUST_TOOLCHAIN_VERSION,
+                pin_overrides,
+            ),
+            install_action: actions_pins::resolve_action_uses(
+                actions_pins::ACTION_INSTALL_ACTION,
+                actions_pins::ACTION_INSTALL_ACTION_SHA,
+                actions_pins::ACTION_INSTALL_ACTION_VERSION,
+                pin_overrides,
+            ),
+            crates_auth: actions_pins::resolve_action_uses(
+                actions_pins::ACTION_CRATES_IO_AUTH,
+                actions_pins::ACTION_CRATES_IO_AUTH_SHA,
+                actions_pins::ACTION_CRATES_IO_AUTH_VERSION,
+                pin_overrides,
+            ),
+            attest_provenance: actions_pins::resolve_action_uses(
+                actions_pins::ACTION_ATTEST_BUILD_PROVENANCE,
+                actions_pins::ACTION_ATTEST_BUILD_PROVENANCE_SHA,
+                actions_pins::ACTION_ATTEST_BUILD_PROVENANCE_VERSION,
+                pin_overrides,
+            ),
+            cosign: actions_pins::resolve_action_uses(
+                actions_pins::ACTION_COSIGN_INSTALLER,
+                actions_pins::ACTION_COSIGN_INSTALLER_SHA,
+                actions_pins::ACTION_COSIGN_INSTALLER_VERSION,
+                pin_overrides,
+            ),
+        }
+    }
+}
+
 pub(crate) fn render_github_release(
     workflow: &WorkflowDoc,
     release: &ReleaseCiConfig,
@@ -21,57 +87,43 @@ pub(crate) fn render_github_release(
 ) -> String {
     let mut yaml = String::with_capacity(8192);
     let github_cfg = workflow.ci.as_ref().and_then(|ci| ci.github.as_ref());
-    let pin_overrides = github_cfg.map(|cfg| &cfg.action_pins);
+    let pins = GithubReleasePins::resolve(github_cfg.map(|cfg| &cfg.action_pins));
 
-    let checkout_uses = actions_pins::resolve_action_uses(
-        actions_pins::ACTION_CHECKOUT,
-        actions_pins::ACTION_CHECKOUT_SHA,
-        actions_pins::ACTION_CHECKOUT_VERSION,
-        pin_overrides,
+    render_release_header(&mut yaml, workflow, release, options, kat0_from);
+    render_verify_job(&mut yaml, release, kat0_from, &pins);
+    render_build_job(&mut yaml, release, kat0_from, &pins);
+    render_gate_job(&mut yaml, release, &pins);
+
+    let tag_guard = format!(
+        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/{}')",
+        release.publish_on_tag_prefix
     );
-    let upload_uses = actions_pins::resolve_action_uses(
-        actions_pins::ACTION_UPLOAD_ARTIFACT,
-        actions_pins::ACTION_UPLOAD_ARTIFACT_SHA,
-        actions_pins::ACTION_UPLOAD_ARTIFACT_VERSION,
-        pin_overrides,
-    );
-    let download_uses = actions_pins::resolve_action_uses(
-        actions_pins::ACTION_DOWNLOAD_ARTIFACT,
-        actions_pins::ACTION_DOWNLOAD_ARTIFACT_SHA,
-        actions_pins::ACTION_DOWNLOAD_ARTIFACT_VERSION,
-        pin_overrides,
-    );
-    let toolchain_uses = actions_pins::resolve_action_uses(
-        actions_pins::ACTION_RUST_TOOLCHAIN,
-        actions_pins::ACTION_RUST_TOOLCHAIN_SHA,
-        actions_pins::ACTION_RUST_TOOLCHAIN_VERSION,
-        pin_overrides,
-    );
-    let install_action_uses = actions_pins::resolve_action_uses(
-        actions_pins::ACTION_INSTALL_ACTION,
-        actions_pins::ACTION_INSTALL_ACTION_SHA,
-        actions_pins::ACTION_INSTALL_ACTION_VERSION,
-        pin_overrides,
-    );
-    let crates_auth_uses = actions_pins::resolve_action_uses(
-        actions_pins::ACTION_CRATES_IO_AUTH,
-        actions_pins::ACTION_CRATES_IO_AUTH_SHA,
-        actions_pins::ACTION_CRATES_IO_AUTH_VERSION,
-        pin_overrides,
-    );
-    let attest_provenance_uses = actions_pins::resolve_action_uses(
-        actions_pins::ACTION_ATTEST_BUILD_PROVENANCE,
-        actions_pins::ACTION_ATTEST_BUILD_PROVENANCE_SHA,
-        actions_pins::ACTION_ATTEST_BUILD_PROVENANCE_VERSION,
-        pin_overrides,
-    );
-    let cosign_uses = actions_pins::resolve_action_uses(
-        actions_pins::ACTION_COSIGN_INSTALLER,
-        actions_pins::ACTION_COSIGN_INSTALLER_SHA,
-        actions_pins::ACTION_COSIGN_INSTALLER_VERSION,
-        pin_overrides,
+    let safe_env = yaml_double_quoted(&release.provider_environment);
+    let has_attest_job = release.supply_chain.needs_github_attest_job();
+
+    if has_attest_job {
+        render_attest_job(&mut yaml, release, &pins, &tag_guard, &safe_env);
+    }
+    render_publish_jobs(
+        &mut yaml,
+        release,
+        &pins,
+        &tag_guard,
+        &safe_env,
+        has_attest_job,
     );
 
+    yaml
+}
+
+fn render_release_header(
+    yaml: &mut String,
+    workflow: &WorkflowDoc,
+    release: &ReleaseCiConfig,
+    options: &ReleaseExportOptions,
+    kat0_from: ReleaseKat0Source,
+) {
+    let github_cfg = workflow.ci.as_ref().and_then(|ci| ci.github.as_ref());
     let _ = writeln!(yaml, "{GENERATED_RELEASE_CI_HEADER}");
     let _ = writeln!(
         yaml,
@@ -82,7 +134,7 @@ pub(crate) fn render_github_release(
     let _ = writeln!(yaml, "name: {}", yaml_double_quoted(&workflow.title));
 
     if let Some(triggers) = github_cfg.and_then(|cfg| cfg.triggers.as_ref()) {
-        config::render_github_triggers(Some(triggers), &mut yaml);
+        config::render_github_triggers(Some(triggers), yaml);
     } else {
         let default_tag = format!("{}*.*.*", release.publish_on_tag_prefix);
         let _ = writeln!(
@@ -95,7 +147,7 @@ pub(crate) fn render_github_release(
     yaml.push_str("\npermissions: {}\n");
 
     if let Some(concurrency) = github_cfg.and_then(|cfg| cfg.concurrency.as_ref()) {
-        config::render_github_concurrency(Some(concurrency), &mut yaml);
+        config::render_github_concurrency(Some(concurrency), yaml);
     } else {
         yaml.push_str(
             "\nconcurrency:\n  group: \"release-${{ github.ref }}\"\n  cancel-in-progress: false\n",
@@ -107,16 +159,23 @@ pub(crate) fn render_github_release(
         let _ = writeln!(yaml, "  KAT0_VERSION: \"{}\"", options.kat0_version);
         let _ = writeln!(yaml, "  KAT0_REPO: \"{}\"", options.release_repo);
     }
+}
 
+fn render_verify_job(
+    yaml: &mut String,
+    release: &ReleaseCiConfig,
+    kat0_from: ReleaseKat0Source,
+    pins: &GithubReleasePins,
+) {
     let verify_wf = &release.workflows.verify;
     let verify_report_dir = release_layout::RELEASE_VERIFY_REPORT_DIR;
     let notes_path = release_layout::RELEASE_NOTES_PATH;
     let tools_path = release_layout::RELEASE_TOOL_VERSIONS_PATH;
     let root_dir = release_layout::RELEASE_ROOT_DIR;
-    let dist_dir = release_layout::RELEASE_DIST_DIR;
-    let reports_dir = release_layout::RELEASE_REPORTS_DIR;
-    let gate_report_dir = release_layout::RELEASE_GATE_EXEC_REPORT_DIR;
-    let merged_report_dir = release_layout::RELEASE_MERGED_REPORT_DIR;
+    let checkout_uses = &pins.checkout;
+    let toolchain_uses = &pins.toolchain;
+    let install_action_uses = &pins.install_action;
+    let upload_uses = &pins.upload;
 
     let _ = write!(
         yaml,
@@ -124,7 +183,7 @@ pub(crate) fn render_github_release(
     );
 
     render_prepare_linux_orchestrator(
-        &mut yaml,
+        yaml,
         kat0_from,
         release.kat0_verify,
         release.kat0_digests.get("x86_64-unknown-linux-gnu"),
@@ -134,9 +193,14 @@ pub(crate) fn render_github_release(
         yaml,
         "      - name: Run {verify_wf}\n        shell: bash\n        run: >\n          ./{root_dir}/bin/kat0-pipeline exec\n          --workspace-root .\n          --ui terminal\n          --output-dir {verify_report_dir}\n          {verify_wf}\n\n      - name: Upload kat0-pipeline Linux orchestrator binary\n        uses: {upload_uses}\n        with:\n          name: kat0-pipeline-linux-bin\n          path: |\n            {root_dir}/bin/kat0-pipeline\n            {root_dir}/bin/kat0-pipeline.sha256\n          if-no-files-found: error\n\n      - name: Upload verify notes and report artifacts\n        uses: {upload_uses}\n        with:\n          name: release-verify-outputs\n          path: |\n            {notes_path}\n            {tools_path}\n            {verify_report_dir}/\n          if-no-files-found: error\n"
     );
+}
 
-    // ---- Job 2: build ----
-    let build_wf = &release.workflows.build;
+fn render_build_job(
+    yaml: &mut String,
+    release: &ReleaseCiConfig,
+    kat0_from: ReleaseKat0Source,
+    pins: &GithubReleasePins,
+) {
     let has_linux = release
         .targets
         .iter()
@@ -154,12 +218,18 @@ pub(crate) fn render_github_release(
         .iter()
         .any(|target| !target.cross_apt.is_empty());
 
+    let checkout_uses = &pins.checkout;
+    let toolchain_uses = &pins.toolchain;
+    let upload_uses = &pins.upload;
+    let dist_dir = release_layout::RELEASE_DIST_DIR;
+    let reports_dir = release_layout::RELEASE_REPORTS_DIR;
+
     yaml.push_str(
         "\n  build:\n    name: Build (${{ matrix.target }})\n    needs: [verify]\n    runs-on: ${{ matrix.os }}\n    permissions:\n      contents: read\n    strategy:\n      fail-fast: false\n      matrix:\n        include:\n",
     );
     for target in &release.targets {
         render_target_matrix_entry(
-            &mut yaml,
+            yaml,
             target,
             &release.kat0_digests,
             kat0_from,
@@ -178,6 +248,36 @@ pub(crate) fn render_github_release(
         );
     }
 
+    render_build_orchestrator_steps(
+        yaml,
+        release,
+        kat0_from,
+        pins,
+        (has_linux, has_macos, has_windows),
+    );
+    render_build_exec_steps(
+        yaml,
+        &release.workflows.build,
+        kat0_from,
+        (has_linux, has_macos, has_windows),
+    );
+
+    let _ = write!(
+        yaml,
+        "      - name: Upload packaged archive, sidecar digest, and build report\n        uses: {upload_uses}\n        with:\n          name: release-build-${{{{ matrix.target }}}}\n          path: |\n            {dist_dir}/\n            {reports_dir}/build-${{{{ matrix.target }}}}/\n          if-no-files-found: error\n"
+    );
+}
+
+fn render_build_orchestrator_steps(
+    yaml: &mut String,
+    release: &ReleaseCiConfig,
+    kat0_from: ReleaseKat0Source,
+    pins: &GithubReleasePins,
+    (has_linux, has_macos, has_windows): (bool, bool, bool),
+) {
+    let root_dir = release_layout::RELEASE_ROOT_DIR;
+    let download_uses = &pins.download;
+
     if has_linux {
         let linux_if = if has_macos || has_windows {
             "        if: runner.os == 'Linux'\n"
@@ -190,39 +290,51 @@ pub(crate) fn render_github_release(
         );
     }
 
-    if has_macos || has_windows {
-        match kat0_from {
-            ReleaseKat0Source::Source => {
-                let non_linux_if = if has_linux {
-                    "        if: runner.os != 'Linux'\n"
+    if !has_macos && !has_windows {
+        return;
+    }
+
+    match kat0_from {
+        ReleaseKat0Source::Source => {
+            let non_linux_if = if has_linux {
+                "        if: runner.os != 'Linux'\n"
+            } else {
+                ""
+            };
+            let _ = write!(
+                yaml,
+                "      - name: Build host kat0-pipeline orchestrator (non-Linux)\n{non_linux_if}        run: cargo build --locked -p kat0-pipeline --bin kat0-pipeline\n\n"
+            );
+        }
+        ReleaseKat0Source::Release => {
+            if has_macos {
+                let macos_if = if has_linux || has_windows {
+                    "        if: runner.os == 'macOS'\n"
                 } else {
                     ""
                 };
-                let _ = write!(
-                    yaml,
-                    "      - name: Build host kat0-pipeline orchestrator (non-Linux)\n{non_linux_if}        run: cargo build --locked -p kat0-pipeline --bin kat0-pipeline\n\n"
-                );
+                render_download_macos_orchestrator(yaml, macos_if, release.kat0_verify);
             }
-            ReleaseKat0Source::Release => {
-                if has_macos {
-                    let macos_if = if has_linux || has_windows {
-                        "        if: runner.os == 'macOS'\n"
-                    } else {
-                        ""
-                    };
-                    render_download_macos_orchestrator(&mut yaml, macos_if, release.kat0_verify);
-                }
-                if has_windows {
-                    let win_if = if has_linux || has_macos {
-                        "        if: runner.os == 'Windows'\n"
-                    } else {
-                        ""
-                    };
-                    render_download_windows_orchestrator(&mut yaml, win_if, release.kat0_verify);
-                }
+            if has_windows {
+                let win_if = if has_linux || has_macos {
+                    "        if: runner.os == 'Windows'\n"
+                } else {
+                    ""
+                };
+                render_download_windows_orchestrator(yaml, win_if, release.kat0_verify);
             }
         }
     }
+}
+
+fn render_build_exec_steps(
+    yaml: &mut String,
+    build_wf: &str,
+    kat0_from: ReleaseKat0Source,
+    (has_linux, has_macos, has_windows): (bool, bool, bool),
+) {
+    let root_dir = release_layout::RELEASE_ROOT_DIR;
+    let reports_dir = release_layout::RELEASE_REPORTS_DIR;
 
     if has_linux {
         let linux_if = if has_macos || has_windows {
@@ -269,62 +381,90 @@ pub(crate) fn render_github_release(
             "      - name: Run {build_wf} (Windows)\n{win_if}        shell: cmd\n        env:\n          KAT0_RELEASE_TARGET: ${{{{ matrix.target }}}}\n          KAT0_RELEASE_ARCHIVE: ${{{{ matrix.archive }}}}\n          KAT0_RELEASE_NATIVE_SMOKE: ${{{{ matrix.native_smoke }}}}\n        run: >\n          {win_bin} exec\n          --workspace-root .\n          --ui terminal\n          --output-dir {reports_dir}/build-${{{{ matrix.target }}}}\n          {build_wf}\n\n"
         );
     }
+}
 
-    let _ = write!(
-        yaml,
-        "      - name: Upload packaged archive, sidecar digest, and build report\n        uses: {upload_uses}\n        with:\n          name: release-build-${{{{ matrix.target }}}}\n          path: |\n            {dist_dir}/\n            {reports_dir}/build-${{{{ matrix.target }}}}/\n          if-no-files-found: error\n"
-    );
-
-    // ---- Job 3: gate ----
+fn render_gate_job(yaml: &mut String, release: &ReleaseCiConfig, pins: &GithubReleasePins) {
     let gate_wf = &release.workflows.gate;
+    let checkout_uses = &pins.checkout;
+    let toolchain_uses = &pins.toolchain;
+    let download_uses = &pins.download;
+    let upload_uses = &pins.upload;
+    let root_dir = release_layout::RELEASE_ROOT_DIR;
+    let dist_dir = release_layout::RELEASE_DIST_DIR;
+    let notes_path = release_layout::RELEASE_NOTES_PATH;
+    let reports_dir = release_layout::RELEASE_REPORTS_DIR;
+    let gate_report_dir = release_layout::RELEASE_GATE_EXEC_REPORT_DIR;
+    let merged_report_dir = release_layout::RELEASE_MERGED_REPORT_DIR;
+
     let _ = write!(
         yaml,
         "\n  gate:\n    name: Verify archive digests, write SHA256SUMS.txt, and merge reports\n    needs: [verify, build]\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n      - uses: {checkout_uses}\n\n      - uses: {toolchain_uses}\n\n      - name: Download kat0-pipeline Linux orchestrator binary\n        uses: {download_uses}\n        with:\n          name: kat0-pipeline-linux-bin\n          path: {root_dir}/bin\n\n      - name: Verify kat0-pipeline Linux orchestrator SHA-256\n        shell: bash\n        run: |\n          set -euo pipefail\n          chmod +x {root_dir}/bin/kat0-pipeline\n          (cd {root_dir}/bin && sha256sum -c kat0-pipeline.sha256)\n\n      - name: Download verify outputs\n        uses: {download_uses}\n        with:\n          name: release-verify-outputs\n          path: {root_dir}\n\n      - name: Download all target build archives and reports\n        uses: {download_uses}\n        with:\n          pattern: release-build-*\n          merge-multiple: true\n          path: {root_dir}\n\n      - name: Run {gate_wf}\n        shell: bash\n        run: >\n          ./{root_dir}/bin/kat0-pipeline exec\n          --workspace-root .\n          --ui terminal\n          --output-dir {gate_report_dir}\n          {gate_wf}\n\n      - name: Merge target build snapshots into unified offline report and JUnit XML\n        shell: bash\n        run: >\n          ./{root_dir}/bin/kat0-pipeline merge\n          --output-dir {merged_report_dir}\n          --junit {merged_report_dir}/junit.xml\n          {reports_dir}/build-*/snapshot.json\n\n      - name: Upload verified release bundle (dist + SHA256SUMS.txt + release-notes.md)\n        uses: {upload_uses}\n        with:\n          name: release-bundle\n          path: |\n            {dist_dir}/\n            {notes_path}\n          if-no-files-found: error\n\n      - name: Upload consolidated kat0-pipeline release reports\n        if: always()\n        uses: {upload_uses}\n        with:\n          name: kat0-report\n          path: {reports_dir}/\n          if-no-files-found: warn\n"
     );
+}
 
-    // ---- Optional Token-Isolated Supply-Chain Job (attest_provenance / cosign) ----
-    let tag_guard = format!(
-        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/{}')",
-        release.publish_on_tag_prefix
+fn render_attest_job(
+    yaml: &mut String,
+    release: &ReleaseCiConfig,
+    pins: &GithubReleasePins,
+    tag_guard: &str,
+    safe_env: &str,
+) {
+    let download_uses = &pins.download;
+    let upload_uses = &pins.upload;
+    let attest_provenance_uses = &pins.attest_provenance;
+    let cosign_uses = &pins.cosign;
+    let root_dir = release_layout::RELEASE_ROOT_DIR;
+    let dist_dir = release_layout::RELEASE_DIST_DIR;
+
+    let mut attest_perms = String::from("      contents: read\n      id-token: write\n");
+    if release.supply_chain.attest_provenance {
+        attest_perms.push_str("      attestations: write\n");
+    }
+    let _ = write!(
+        yaml,
+        "\n  attest:\n    name: Attest build provenance and sign release manifest\n    needs: [verify, build, gate]\n    if: {tag_guard}\n    runs-on: ubuntu-latest\n    environment: {safe_env}\n    permissions:\n{attest_perms}    steps:\n      - name: Download verified release bundle\n        uses: {download_uses}\n        with:\n          name: release-bundle\n          path: {root_dir}\n\n      - name: Verify SHA256SUMS.txt before attestation or signing\n        shell: bash\n        run: |\n          set -euo pipefail\n          (cd {dist_dir} && sha256sum -c {})\n",
+        release_layout::RELEASE_SHA256SUMS_FILE,
     );
-    let safe_env = yaml_double_quoted(&release.provider_environment);
-    let has_attest_job = release.supply_chain.needs_github_attest_job();
 
-    if has_attest_job {
-        let mut attest_perms = String::from("      contents: read\n      id-token: write\n");
-        if release.supply_chain.attest_provenance {
-            attest_perms.push_str("      attestations: write\n");
-        }
+    if release.supply_chain.attest_provenance {
+        let sbom_subject = if release.supply_chain.sbom {
+            format!("            {}\n", release_layout::RELEASE_SBOM_PATH)
+        } else {
+            String::new()
+        };
         let _ = write!(
             yaml,
-            "\n  attest:\n    name: Attest build provenance and sign release manifest\n    needs: [verify, build, gate]\n    if: {tag_guard}\n    runs-on: ubuntu-latest\n    environment: {safe_env}\n    permissions:\n{attest_perms}    steps:\n      - name: Download verified release bundle\n        uses: {download_uses}\n        with:\n          name: release-bundle\n          path: {root_dir}\n\n      - name: Verify SHA256SUMS.txt before attestation or signing\n        shell: bash\n        run: |\n          set -euo pipefail\n          (cd {dist_dir} && sha256sum -c {})\n",
-            release_layout::RELEASE_SHA256SUMS_FILE,
+            "\n      - name: Attest build provenance for release artifacts\n        uses: {attest_provenance_uses}\n        with:\n          subject-path: |\n            {dist_dir}/*.tar.gz\n            {dist_dir}/*.zip\n            {}\n{sbom_subject}",
+            release_layout::RELEASE_SHA256SUMS_PATH,
         );
-
-        if release.supply_chain.attest_provenance {
-            let sbom_subject = if release.supply_chain.sbom {
-                format!("            {}\n", release_layout::RELEASE_SBOM_PATH)
-            } else {
-                String::new()
-            };
-            let _ = write!(
-                yaml,
-                "\n      - name: Attest build provenance for release artifacts\n        uses: {attest_provenance_uses}\n        with:\n          subject-path: |\n            {dist_dir}/*.tar.gz\n            {dist_dir}/*.zip\n            {}\n{sbom_subject}",
-                release_layout::RELEASE_SHA256SUMS_PATH,
-            );
-        }
-
-        if release.supply_chain.cosign {
-            let bundle_path = release_layout::RELEASE_SHA256SUMS_BUNDLE_PATH;
-            let sums_path = release_layout::RELEASE_SHA256SUMS_PATH;
-            let _ = write!(
-                yaml,
-                "\n      - name: Install Cosign (Sigstore)\n        uses: {cosign_uses}\n\n      - name: Sign SHA256SUMS.txt with keyless Cosign (Sigstore)\n        shell: bash\n        run: >\n          cosign sign-blob --yes\n          --bundle {bundle_path}\n          {sums_path}\n\n      - name: Upload Cosign Sigstore signature bundle\n        uses: {upload_uses}\n        with:\n          name: release-signatures\n          path: {bundle_path}\n          if-no-files-found: error\n"
-            );
-        }
     }
 
-    // ---- Optional Publication Jobs (independent publish_github / publish_crates) ----
+    if release.supply_chain.cosign {
+        let bundle_path = release_layout::RELEASE_SHA256SUMS_BUNDLE_PATH;
+        let sums_path = release_layout::RELEASE_SHA256SUMS_PATH;
+        let _ = write!(
+            yaml,
+            "\n      - name: Install Cosign (Sigstore)\n        uses: {cosign_uses}\n\n      - name: Sign SHA256SUMS.txt with keyless Cosign (Sigstore)\n        shell: bash\n        run: >\n          cosign sign-blob --yes\n          --bundle {bundle_path}\n          {sums_path}\n\n      - name: Upload Cosign Sigstore signature bundle\n        uses: {upload_uses}\n        with:\n          name: release-signatures\n          path: {bundle_path}\n          if-no-files-found: error\n"
+        );
+    }
+}
+
+fn render_publish_jobs(
+    yaml: &mut String,
+    release: &ReleaseCiConfig,
+    pins: &GithubReleasePins,
+    tag_guard: &str,
+    safe_env: &str,
+    has_attest_job: bool,
+) {
+    let checkout_uses = &pins.checkout;
+    let toolchain_uses = &pins.toolchain;
+    let download_uses = &pins.download;
+    let crates_auth_uses = &pins.crates_auth;
+    let root_dir = release_layout::RELEASE_ROOT_DIR;
+    let dist_dir = release_layout::RELEASE_DIST_DIR;
+    let reports_dir = release_layout::RELEASE_REPORTS_DIR;
+
     let download_signatures_step = if release.supply_chain.cosign {
         format!(
             "      - name: Download Cosign Sigstore signature bundle\n        uses: {download_uses}\n        with:\n          name: release-signatures\n          path: {dist_dir}\n\n"
@@ -396,8 +536,6 @@ pub(crate) fn render_github_release(
             "\n  promote:\n    name: Promote verified draft GitHub Release to public\n    needs: {promote_needs}\n    if: {tag_guard}\n    runs-on: ubuntu-latest\n    environment: {safe_env}\n    permissions:\n      contents: write\n    steps:\n      - uses: {checkout_uses}\n\n      - uses: {toolchain_uses}\n\n      - name: Download kat0-pipeline Linux orchestrator binary\n        uses: {download_uses}\n        with:\n          name: kat0-pipeline-linux-bin\n          path: {root_dir}/bin\n\n      - name: Verify kat0-pipeline Linux orchestrator SHA-256\n        shell: bash\n        run: |\n          set -euo pipefail\n          chmod +x {root_dir}/bin/kat0-pipeline\n          (cd {root_dir}/bin && sha256sum -c kat0-pipeline.sha256)\n\n      - name: Download verified release bundle\n        uses: {download_uses}\n        with:\n          name: release-bundle\n          path: {root_dir}\n\n{download_signatures_step}      - name: Precompile xtask without tokens\n        shell: bash\n        run: cargo build --locked -p xtask\n\n      - name: Run {promote_wf}\n        shell: bash\n        env:\n          GH_TOKEN: ${{{{ github.token }}}}\n        run: >\n          ./{root_dir}/bin/kat0-pipeline exec\n          --workspace-root .\n          --ui terminal\n          --shutdown-grace-ms 60000\n          --output-dir {reports_dir}/promote\n          {promote_wf}\n"
         );
     }
-
-    yaml
 }
 
 fn render_prepare_linux_orchestrator(

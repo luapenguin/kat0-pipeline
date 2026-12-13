@@ -91,336 +91,331 @@ pub(super) struct ExecCommand {
     pub(super) workflow_path: PathBuf,
 }
 
-pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
-    let mut ui = UiMode::Terminal;
-    let mut write_html = true;
-    let mut no_open = false;
-    let mut fail_fast = false;
-    let mut workers: Option<u16> = None;
-    let mut shard: Option<ShardSpec> = None;
-    let mut shard_strategy = ShardStrategy::ConsistentHash;
-    let mut shard_timings: Option<PathBuf> = None;
-    let mut rerun_failed: Option<PathBuf> = None;
-    let mut changed_since: Option<String> = None;
-    let mut strict_digests = false;
-    let mut json_output = false;
-    let mut artifact_store: Option<PathBuf> = None;
-    let mut workspace_root: Option<PathBuf> = None;
-    let mut lockfile_path: Option<PathBuf> = None;
-    let mut history_db: Option<PathBuf> = None;
-    let mut vault_path: Option<PathBuf> = None;
-    let mut vars = BTreeMap::new();
-    let mut event = BTreeMap::new();
-    let mut event_file: Option<PathBuf> = None;
-    let mut trigger_name = "exec".to_owned();
-    let mut verbose = false;
-    let mut grace = DEFAULT_GRACE_PERIOD;
-    let mut shutdown_grace = DEFAULT_SHUTDOWN_GRACE;
-    let mut root: Option<PathBuf> = None;
-    let mut flat_dir: Option<PathBuf> = None;
-    let mut junit_path: Option<PathBuf> = None;
-    let mut workflow_path: Option<PathBuf> = None;
-    let mut index = 0;
+struct ExecParseState {
+    ui: UiMode,
+    write_html: bool,
+    no_open: bool,
+    fail_fast: bool,
+    workers: Option<u16>,
+    shard: Option<ShardSpec>,
+    shard_strategy: ShardStrategy,
+    shard_timings: Option<PathBuf>,
+    rerun_failed: Option<PathBuf>,
+    changed_since: Option<String>,
+    strict_digests: bool,
+    json_output: bool,
+    artifact_store: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    lockfile_path: Option<PathBuf>,
+    history_db: Option<PathBuf>,
+    vault_path: Option<PathBuf>,
+    vars: BTreeMap<String, String>,
+    event: BTreeMap<String, String>,
+    event_file: Option<PathBuf>,
+    trigger_name: String,
+    verbose: bool,
+    grace: Duration,
+    shutdown_grace: Duration,
+    root: Option<PathBuf>,
+    flat_dir: Option<PathBuf>,
+    junit_path: Option<PathBuf>,
+    workflow_path: Option<PathBuf>,
+}
 
-    while index < args.len() {
-        let flag = &args[index];
-        match flag.to_str() {
-            Some("-h" | "--help") => return Ok(ParsedExec::Help),
-            Some("--ui") => {
-                let value = args
-                    .get(index + 1)
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| {
-                        "Missing value for --ui (expected terminal, browser, or both)".to_owned()
-                    })?;
-                ui = UiMode::parse(value)?;
-                index += 2;
+impl ExecParseState {
+    fn new() -> Self {
+        Self {
+            ui: UiMode::Terminal,
+            write_html: true,
+            no_open: false,
+            fail_fast: false,
+            workers: None,
+            shard: None,
+            shard_strategy: ShardStrategy::ConsistentHash,
+            shard_timings: None,
+            rerun_failed: None,
+            changed_since: None,
+            strict_digests: false,
+            json_output: false,
+            artifact_store: None,
+            workspace_root: None,
+            lockfile_path: None,
+            history_db: None,
+            vault_path: None,
+            vars: BTreeMap::new(),
+            event: BTreeMap::new(),
+            event_file: None,
+            trigger_name: "exec".to_owned(),
+            verbose: false,
+            grace: DEFAULT_GRACE_PERIOD,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            root: None,
+            flat_dir: None,
+            junit_path: None,
+            workflow_path: None,
+        }
+    }
+
+    fn try_parse_toggle(&mut self, flag: &str) -> bool {
+        match flag {
+            "--no-html" => self.write_html = false,
+            "--no-open" => self.no_open = true,
+            "--fail-fast" => self.fail_fast = true,
+            "--verbose" => self.verbose = true,
+            "--strict-digests" => self.strict_digests = true,
+            "--json" => self.json_output = true,
+            _ => return false,
+        }
+        true
+    }
+
+    fn try_parse_path_flag(
+        &mut self,
+        flag: &str,
+        args: &[OsString],
+        index: usize,
+    ) -> Result<bool, String> {
+        let (slot, missing_msg): (&mut Option<PathBuf>, &str) = match flag {
+            "--shard-timings" => (
+                &mut self.shard_timings,
+                "Missing snapshot path for --shard-timings",
+            ),
+            "--rerun-failed" => (
+                &mut self.rerun_failed,
+                "Missing snapshot path for --rerun-failed",
+            ),
+            "--artifact-store" => (
+                &mut self.artifact_store,
+                "Missing directory path for --artifact-store",
+            ),
+            "--workspace-root" => (
+                &mut self.workspace_root,
+                "Missing directory path for --workspace-root",
+            ),
+            "--lockfile" => (&mut self.lockfile_path, "Missing path for --lockfile"),
+            "--history-db" => (&mut self.history_db, "Missing path for --history-db"),
+            "--vault" => (&mut self.vault_path, "Missing path for --vault"),
+            "--event-file" => (&mut self.event_file, "Missing path for --event-file"),
+            "--report-dir" => (&mut self.root, "Missing path for --report-dir"),
+            "--output-dir" => (&mut self.flat_dir, "Missing path for --output-dir"),
+            "--junit" => (&mut self.junit_path, "Missing path for --junit"),
+            _ => return Ok(false),
+        };
+        let value = args.get(index + 1).ok_or_else(|| missing_msg.to_owned())?;
+        *slot = Some(PathBuf::from(value));
+        Ok(true)
+    }
+
+    fn try_parse_value_flag(
+        &mut self,
+        flag: &str,
+        args: &[OsString],
+        index: usize,
+    ) -> Result<bool, String> {
+        match flag {
+            "--ui" => {
+                let raw = next_str(
+                    args,
+                    index,
+                    "Missing value for --ui (expected terminal, browser, or both)",
+                )?;
+                self.ui = UiMode::parse(raw)?;
             }
-            Some("--no-html") => {
-                write_html = false;
-                index += 1;
-            }
-            Some("--no-open") => {
-                no_open = true;
-                index += 1;
-            }
-            Some("--fail-fast") => {
-                fail_fast = true;
-                index += 1;
-            }
-            Some("--verbose") => {
-                verbose = true;
-                index += 1;
-            }
-            Some("--workers") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| "Missing integer value for --workers".to_owned())?;
+            "--workers" => {
+                let raw = next_str(args, index, "Missing integer value for --workers")?;
                 let parsed: u16 = raw
                     .parse()
                     .map_err(|_| format!("Invalid --workers value: {raw:?}"))?;
                 if parsed == 0 {
                     return Err("--workers must be at least 1".to_owned());
                 }
-                workers = Some(parsed);
-                index += 2;
+                self.workers = Some(parsed);
             }
-            Some("--shard") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| "Missing <index>/<total> for --shard".to_owned())?;
-                shard = Some(ShardSpec::parse(raw).map_err(|error| error.to_string())?);
-                index += 2;
+            "--shard" => {
+                let raw = next_str(args, index, "Missing <index>/<total> for --shard")?;
+                self.shard = Some(ShardSpec::parse(raw).map_err(|error| error.to_string())?);
             }
-            Some("--shard-strategy") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| {
-                        "Missing strategy for --shard-strategy (round-robin, hash, duration)"
-                            .to_owned()
-                    })?;
-                shard_strategy = ShardStrategy::parse(raw).map_err(|error| error.to_string())?;
-                index += 2;
+            "--shard-strategy" => {
+                let raw = next_str(
+                    args,
+                    index,
+                    "Missing strategy for --shard-strategy (round-robin, hash, duration)",
+                )?;
+                self.shard_strategy =
+                    ShardStrategy::parse(raw).map_err(|error| error.to_string())?;
             }
-            Some("--shard-timings") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing snapshot path for --shard-timings".to_owned())?;
-                shard_timings = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--rerun-failed") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing snapshot path for --rerun-failed".to_owned())?;
-                rerun_failed = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--changed-since") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| "Missing Git ref after --changed-since".to_owned())?;
+            "--changed-since" => {
+                let raw = next_str(args, index, "Missing Git ref after --changed-since")?;
                 validate_git_ref(raw)?;
-                changed_since = Some(raw.to_owned());
-                index += 2;
+                self.changed_since = Some(raw.to_owned());
             }
-            Some("--strict-digests") => {
-                strict_digests = true;
-                index += 1;
+            "--var" => self.parse_var(args, index)?,
+            "--event" => self.parse_event_kv(args, index)?,
+            "--trigger" => self.parse_trigger(args, index)?,
+            "--grace-ms" => {
+                self.grace = parse_bounded_ms(args, index, "--grace-ms", MAX_GRACE_MS)?;
             }
-            Some("--json") => {
-                json_output = true;
-                index += 1;
+            "--shutdown-grace-ms" => {
+                self.shutdown_grace =
+                    parse_bounded_ms(args, index, "--shutdown-grace-ms", MAX_SHUTDOWN_GRACE_MS)?;
             }
-            Some("--artifact-store") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing directory path for --artifact-store".to_owned())?;
-                artifact_store = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--workspace-root") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing directory path for --workspace-root".to_owned())?;
-                workspace_root = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--lockfile") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path for --lockfile".to_owned())?;
-                lockfile_path = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--history-db") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path for --history-db".to_owned())?;
-                history_db = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--vault") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path for --vault".to_owned())?;
-                vault_path = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--var") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| "Missing KEY=VALUE after --var".to_owned())?;
-                let Some((key, value)) = raw.split_once('=') else {
-                    return Err(format!("Invalid --var {raw:?}; expected KEY=VALUE"));
-                };
-                if key.is_empty() {
-                    return Err("Empty variable name in --var".to_owned());
-                }
-                vars.insert(key.to_owned(), value.to_owned());
-                index += 2;
-            }
-            Some("--event") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| "Missing KEY=VALUE after --event".to_owned())?;
-                let Some((key, value)) = raw.split_once('=') else {
-                    return Err(format!("Invalid --event {raw:?}; expected KEY=VALUE"));
-                };
-                validate_event_kv(key, value)?;
-                if event.len() >= MAX_EVENT_FIELDS && !event.contains_key(key) {
-                    return Err(format!(
-                        "--event exceeds maximum of {MAX_EVENT_FIELDS} fields"
-                    ));
-                }
-                event.insert(key.to_owned(), value.to_owned());
-                index += 2;
-            }
-            Some("--event-file") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path for --event-file".to_owned())?;
-                event_file = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--trigger") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| "Missing name for --trigger".to_owned())?;
-                if raw.is_empty()
-                    || raw.len() > 64
-                    || !raw
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                {
-                    return Err(format!("Invalid --trigger value {raw:?}"));
-                }
-                trigger_name = raw.to_owned();
-                index += 2;
-            }
-            Some("--report-dir") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path for --report-dir".to_owned())?;
-                root = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--output-dir") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path for --output-dir".to_owned())?;
-                flat_dir = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--junit") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path for --junit".to_owned())?;
-                junit_path = Some(PathBuf::from(value));
-                index += 2;
-            }
-            Some("--grace-ms") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| "Missing integer value for --grace-ms".to_owned())?;
-                let ms: u64 = raw
-                    .parse()
-                    .map_err(|_| format!("Invalid --grace-ms value: {raw:?}"))?;
-                if ms > MAX_GRACE_MS {
-                    return Err(format!(
-                        "--grace-ms must be at most {MAX_GRACE_MS} ms (got {ms})"
-                    ));
-                }
-                grace = Duration::from_millis(ms);
-                index += 2;
-            }
-            Some("--shutdown-grace-ms") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|value| value.to_str())
-                    .ok_or_else(|| "Missing integer value for --shutdown-grace-ms".to_owned())?;
-                let ms: u64 = raw
-                    .parse()
-                    .map_err(|_| format!("Invalid --shutdown-grace-ms value: {raw:?}"))?;
-                if ms > MAX_SHUTDOWN_GRACE_MS {
-                    return Err(format!(
-                        "--shutdown-grace-ms must be at most {MAX_SHUTDOWN_GRACE_MS} ms (got {ms})"
-                    ));
-                }
-                shutdown_grace = Duration::from_millis(ms);
-                index += 2;
-            }
-            Some(other) if other.starts_with('-') => {
-                return Err(format!("Unrecognized option for `exec`: {other}"));
-            }
-            _ => {
-                if workflow_path.is_some() {
-                    return Err(format!(
-                        "Unexpected extra positional argument for `exec`: {}",
-                        PathBuf::from(flag).display()
-                    ));
-                }
-                workflow_path = Some(PathBuf::from(flag));
-                index += 1;
-            }
+            _ => return Ok(false),
         }
+        Ok(true)
     }
 
-    let output = match (root, flat_dir) {
-        (Some(_), Some(_)) => {
-            return Err(
-                "--report-dir and --output-dir are mutually exclusive; specify only one".to_owned(),
-            );
+    fn parse_var(&mut self, args: &[OsString], index: usize) -> Result<(), String> {
+        let raw = next_str(args, index, "Missing KEY=VALUE after --var")?;
+        let Some((key, value)) = raw.split_once('=') else {
+            return Err(format!("Invalid --var {raw:?}; expected KEY=VALUE"));
+        };
+        if key.is_empty() {
+            return Err("Empty variable name in --var".to_owned());
         }
-        (None, Some(dir)) => OutputTarget::FlatDir(dir),
-        (Some(dir), None) => OutputTarget::ReportRoot(dir),
-        (None, None) => OutputTarget::ReportRoot(report_root()),
-    };
+        self.vars.insert(key.to_owned(), value.to_owned());
+        Ok(())
+    }
 
-    let Some(workflow_path) = workflow_path else {
-        return Err(
-            "Missing workflow file path. Usage: kat0-pipeline exec [OPTIONS] <kat0-pipeline.toml|workflow.json>"
-                .to_owned(),
-        );
-    };
+    fn parse_event_kv(&mut self, args: &[OsString], index: usize) -> Result<(), String> {
+        let raw = next_str(args, index, "Missing KEY=VALUE after --event")?;
+        let Some((key, value)) = raw.split_once('=') else {
+            return Err(format!("Invalid --event {raw:?}; expected KEY=VALUE"));
+        };
+        validate_event_kv(key, value)?;
+        if self.event.len() >= MAX_EVENT_FIELDS && !self.event.contains_key(key) {
+            return Err(format!(
+                "--event exceeds maximum of {MAX_EVENT_FIELDS} fields"
+            ));
+        }
+        self.event.insert(key.to_owned(), value.to_owned());
+        Ok(())
+    }
 
-    Ok(ParsedExec::Command(Box::new(ExecCommand {
-        ui,
-        write_html,
-        no_open,
-        fail_fast,
-        workers,
-        shard,
-        shard_strategy,
-        shard_timings,
-        rerun_failed,
-        changed_since,
-        strict_digests,
-        json_output,
-        artifact_store,
-        workspace_root,
-        lockfile_path,
-        history_db,
-        vault_path,
-        vars,
-        event,
-        event_file,
-        trigger_name,
-        verbose,
-        grace,
-        shutdown_grace,
-        output,
-        junit_path,
-        workflow_path,
-    })))
+    fn parse_trigger(&mut self, args: &[OsString], index: usize) -> Result<(), String> {
+        let raw = next_str(args, index, "Missing name for --trigger")?;
+        if raw.is_empty()
+            || raw.len() > 64
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(format!("Invalid --trigger value {raw:?}"));
+        }
+        self.trigger_name = raw.to_owned();
+        Ok(())
+    }
+
+    fn finalize(self) -> Result<ExecCommand, String> {
+        let output = match (self.root, self.flat_dir) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "--report-dir and --output-dir are mutually exclusive; specify only one"
+                        .to_owned(),
+                );
+            }
+            (None, Some(dir)) => OutputTarget::FlatDir(dir),
+            (Some(dir), None) => OutputTarget::ReportRoot(dir),
+            (None, None) => OutputTarget::ReportRoot(report_root()),
+        };
+
+        let Some(workflow_path) = self.workflow_path else {
+            return Err(
+                "Missing workflow file path. Usage: kat0-pipeline exec [OPTIONS] <kat0-pipeline.toml|workflow.json>"
+                    .to_owned(),
+            );
+        };
+
+        Ok(ExecCommand {
+            ui: self.ui,
+            write_html: self.write_html,
+            no_open: self.no_open,
+            fail_fast: self.fail_fast,
+            workers: self.workers,
+            shard: self.shard,
+            shard_strategy: self.shard_strategy,
+            shard_timings: self.shard_timings,
+            rerun_failed: self.rerun_failed,
+            changed_since: self.changed_since,
+            strict_digests: self.strict_digests,
+            json_output: self.json_output,
+            artifact_store: self.artifact_store,
+            workspace_root: self.workspace_root,
+            lockfile_path: self.lockfile_path,
+            history_db: self.history_db,
+            vault_path: self.vault_path,
+            vars: self.vars,
+            event: self.event,
+            event_file: self.event_file,
+            trigger_name: self.trigger_name,
+            verbose: self.verbose,
+            grace: self.grace,
+            shutdown_grace: self.shutdown_grace,
+            output,
+            junit_path: self.junit_path,
+            workflow_path,
+        })
+    }
+}
+
+fn next_str<'a>(args: &'a [OsString], index: usize, missing_msg: &str) -> Result<&'a str, String> {
+    args.get(index + 1)
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| missing_msg.to_owned())
+}
+
+fn parse_bounded_ms(
+    args: &[OsString],
+    index: usize,
+    flag: &str,
+    max_ms: u64,
+) -> Result<Duration, String> {
+    let raw = args
+        .get(index + 1)
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| format!("Missing integer value for {flag}"))?;
+    let ms: u64 = raw
+        .parse()
+        .map_err(|_| format!("Invalid {flag} value: {raw:?}"))?;
+    if ms > max_ms {
+        return Err(format!("{flag} must be at most {max_ms} ms (got {ms})"));
+    }
+    Ok(Duration::from_millis(ms))
+}
+
+pub(super) fn parse(args: &[OsString]) -> Result<ParsedExec, String> {
+    let mut state = ExecParseState::new();
+    let mut index = 0;
+
+    while let Some(flag) = args.get(index) {
+        if let Some(flag_str) = flag.to_str() {
+            if matches!(flag_str, "-h" | "--help") {
+                return Ok(ParsedExec::Help);
+            }
+            if state.try_parse_toggle(flag_str) {
+                index += 1;
+                continue;
+            }
+            if state.try_parse_path_flag(flag_str, args, index)?
+                || state.try_parse_value_flag(flag_str, args, index)?
+            {
+                index += 2;
+                continue;
+            }
+            if flag_str.starts_with('-') {
+                return Err(format!("Unrecognized option for `exec`: {flag_str}"));
+            }
+        }
+        if state.workflow_path.is_some() {
+            return Err(format!(
+                "Unexpected extra positional argument for `exec`: {}",
+                PathBuf::from(flag).display()
+            ));
+        }
+        state.workflow_path = Some(PathBuf::from(flag));
+        index += 1;
+    }
+
+    Ok(ParsedExec::Command(Box::new(state.finalize()?)))
 }
 
 pub(super) async fn execute(parsed: ExecCommand) -> RunResult {

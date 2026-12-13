@@ -25,8 +25,8 @@ use crate::{
 
 mod compile;
 use compile::{
-    check_workflow_size, compile_concrete_job, compile_step_command,
-    validate_external_sandbox_driver_ref,
+    ConcreteJobInput, WorkflowCompileEnv, check_workflow_size, compile_concrete_job,
+    compile_step_command, validate_external_sandbox_driver_ref,
 };
 
 /// Current declarative workflow schema version.
@@ -378,22 +378,27 @@ impl DynamicJobTemplate {
         let mut dag_specs = Vec::with_capacity(entries.len());
         let mut compiled_jobs = BTreeMap::new();
 
+        let compile_env = WorkflowCompileEnv {
+            workflow_env: &self.workflow_env,
+            default_timeout_ms: self.default_timeout_ms,
+            adapters: &self.adapters,
+            sandbox_drivers: &self.sandbox_drivers,
+            default_sandbox: self.default_sandbox.as_ref(),
+        };
         for entry in entries {
             let (dag_spec, compiled_job) = compile_concrete_job(
-                &entry.job_id,
-                entry.title,
-                &self.job,
-                &self.resolved_needs,
-                Some(entry.matrix_group),
-                entry.values,
-                template_matrix.max_parallel,
-                template_matrix.fail_fast,
-                origin.clone(),
-                &self.workflow_env,
-                self.default_timeout_ms,
-                &self.adapters,
-                &self.sandbox_drivers,
-                self.default_sandbox.as_ref(),
+                ConcreteJobInput {
+                    job_id: &entry.job_id,
+                    title: entry.title,
+                    job: &self.job,
+                    resolved_needs: &self.resolved_needs,
+                    matrix_group: Some(entry.matrix_group),
+                    matrix_values: entry.values,
+                    matrix_max_parallel: template_matrix.max_parallel,
+                    matrix_fail_fast: template_matrix.fail_fast,
+                    origin: origin.clone(),
+                },
+                &compile_env,
             )?;
             dag_specs.push(dag_spec);
             compiled_jobs.insert(compiled_job.id.clone(), compiled_job);
@@ -683,20 +688,24 @@ impl WorkflowDoc {
             }
 
             let (dag_spec, compiled_job) = compile_concrete_job(
-                &concrete.id,
-                concrete.title,
-                job,
-                &resolved_needs,
-                concrete.matrix_group,
-                concrete.matrix_values,
-                concrete.matrix_max_parallel,
-                concrete.matrix_fail_fast,
-                JobOrigin::Static,
-                &self.env,
-                self.default_timeout_ms,
-                &self.adapters,
-                &self.sandbox_drivers,
-                self.sandbox.as_ref(),
+                ConcreteJobInput {
+                    job_id: &concrete.id,
+                    title: concrete.title,
+                    job,
+                    resolved_needs: &resolved_needs,
+                    matrix_group: concrete.matrix_group,
+                    matrix_values: concrete.matrix_values,
+                    matrix_max_parallel: concrete.matrix_max_parallel,
+                    matrix_fail_fast: concrete.matrix_fail_fast,
+                    origin: JobOrigin::Static,
+                },
+                &WorkflowCompileEnv {
+                    workflow_env: &self.env,
+                    default_timeout_ms: self.default_timeout_ms,
+                    adapters: &self.adapters,
+                    sandbox_drivers: &self.sandbox_drivers,
+                    default_sandbox: self.sandbox.as_ref(),
+                },
             )?;
             dag_specs.push(dag_spec);
             compiled_jobs.insert(compiled_job.id.clone(), compiled_job);

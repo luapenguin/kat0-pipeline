@@ -16,6 +16,15 @@ use crate::error::{BoxError, RunResult, classify_error, wrap_failure};
 
 use super::{Reporter, WRITER_DRAIN_TIMEOUT};
 
+struct StepAttemptSpec<'a> {
+    job_id: &'a str,
+    case_id: Option<&'a str>,
+    step_id: &'a str,
+    title: Option<&'a str>,
+    attempt: u16,
+    mark_failed_on_err: bool,
+}
+
 enum ActiveScope<'a> {
     Job {
         job_id: &'a str,
@@ -308,8 +317,18 @@ impl Reporter {
         title: Option<&str>,
         action: impl Future<Output = Result<T, E>>,
     ) -> RunResult<T> {
-        self.step_attempt_inner(job_id, case_id, step_id, title, 1, true, action)
-            .await
+        self.step_attempt_inner(
+            StepAttemptSpec {
+                job_id,
+                case_id,
+                step_id,
+                title,
+                attempt: 1,
+                mark_failed_on_err: true,
+            },
+            action,
+        )
+        .await
     }
 
     /// Executes `work` inside `step_id`, automatically retrying failed attempts according to `policy`.
@@ -332,12 +351,14 @@ impl Reporter {
         loop {
             match self
                 .step_attempt_inner(
-                    job_id,
-                    case_id,
-                    step_id,
-                    title,
-                    attempt,
-                    false,
+                    StepAttemptSpec {
+                        job_id,
+                        case_id,
+                        step_id,
+                        title,
+                        attempt,
+                        mark_failed_on_err: false,
+                    },
                     work(attempt),
                 )
                 .await
@@ -359,17 +380,19 @@ impl Reporter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn step_attempt_inner<T, E: Into<BoxError>>(
         &self,
-        job_id: &str,
-        case_id: Option<&str>,
-        step_id: &str,
-        title: Option<&str>,
-        attempt: u16,
-        mark_failed_on_err: bool,
+        spec: StepAttemptSpec<'_>,
         action: impl Future<Output = Result<T, E>>,
     ) -> RunResult<T> {
+        let StepAttemptSpec {
+            job_id,
+            case_id,
+            step_id,
+            title,
+            attempt,
+            mark_failed_on_err,
+        } = spec;
         let sanitized_title = title.map(|raw| self.redact(raw));
         {
             let mut inner = self.lock_inner();

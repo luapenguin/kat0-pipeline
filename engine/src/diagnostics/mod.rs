@@ -29,7 +29,7 @@ pub use location::extract_source_location;
 pub(crate) use location::normalize_safe_source_file;
 
 use location::{normalize_git_sha, sanitize_bounded};
-use rules::classify_rule;
+use rules::{ClassifyRuleInput, classify_rule};
 
 /// Bounded historical execution summary for a single job or test case (most-recent-first).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -319,16 +319,16 @@ fn build_hint(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
 
-    let (code, origin, summary, probable_cause, fixes) = classify_rule(
-        &label,
+    let (code, origin, summary, probable_cause, fixes) = classify_rule(&ClassifyRuleInput {
+        label: &label,
         kind,
         meta,
-        history_item,
-        &excerpt_lower,
+        history: history_item,
+        excerpt_lower: &excerpt_lower,
         snapshot,
         job_id,
-        ctx.current_git_sha.as_deref(),
-    );
+        current_git_sha: ctx.current_git_sha.as_deref(),
+    });
 
     let suggested_fixes = fixes
         .into_iter()

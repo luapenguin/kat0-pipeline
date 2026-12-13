@@ -9,7 +9,7 @@ mod services;
 
 pub(crate) use self::{
     external::run_external_sandbox_driver,
-    services::{ServiceStartError, start_job_services},
+    services::{ActiveJobServices, JobServicesRequest, ServiceStartError, start_job_services},
 };
 
 use std::{

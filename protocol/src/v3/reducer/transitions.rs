@@ -19,6 +19,16 @@ use super::{
     ProtocolError, RecordedFailure, RunState, StepScope,
 };
 
+pub(super) struct StepFinishParams<'a> {
+    pub(super) job_id: &'a str,
+    pub(super) case_id: Option<&'a str>,
+    pub(super) step_id: &'a str,
+    pub(super) status: TerminalStatus,
+    pub(super) at_ms: u64,
+    pub(super) kind: Option<FailureKind>,
+    pub(super) reason: Option<SkipReason>,
+}
+
 impl RunState {
     pub(super) fn start_job(
         &mut self,
@@ -315,17 +325,19 @@ impl RunState {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_step(
         &mut self,
-        job_id: &str,
-        case_id: Option<&str>,
-        step_id: &str,
-        status: TerminalStatus,
-        at_ms: u64,
-        kind: Option<FailureKind>,
-        reason: Option<SkipReason>,
+        params: StepFinishParams<'_>,
     ) -> Result<(), ProtocolError> {
+        let StepFinishParams {
+            job_id,
+            case_id,
+            step_id,
+            status,
+            at_ms,
+            kind,
+            reason,
+        } = params;
         self.ensure_clock_non_decreasing(at_ms)?;
         validate_failure_kind(status, kind)?;
         validate_skip_reason(status, reason)?;

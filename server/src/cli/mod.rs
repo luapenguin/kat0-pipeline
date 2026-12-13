@@ -132,6 +132,32 @@ fn is_help(flag: &OsString) -> bool {
     matches!(flag.to_str(), Some("-h" | "--help"))
 }
 
+const SUBCOMMAND_HELP: &[(&str, &str)] = &[
+    ("init", init::HELP),
+    ("check", check::HELP),
+    ("output", output::HELP),
+    ("export-ci", export_ci::HELP),
+    ("export-release", export_release::HELP),
+    ("ingest", ingest::HELP),
+    ("run", run::HELP),
+    ("exec", exec::HELP),
+    ("watch", watch::HELP),
+    ("merge", merge::HELP),
+    ("export", export::HELP),
+    ("history", history::HELP),
+    ("stats", stats::HELP),
+    ("vault", vault::HELP),
+    ("sample", SAMPLE_HELP),
+    ("import", IMPORT_HELP),
+    ("serve", SERVE_HELP),
+];
+
+fn help_text_for(sub: &str) -> Option<&'static str> {
+    SUBCOMMAND_HELP
+        .iter()
+        .find_map(|&(name, help)| (name == sub).then_some(help))
+}
+
 fn parse(args: &[OsString]) -> Result<Action, String> {
     match args {
         [] => Err(MAIN_HELP.to_owned()),
@@ -140,90 +166,110 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
             Ok(Action::Print(VERSION_LINE))
         }
         [cmd, rest @ ..] if cmd == "help" => match rest {
-            [sub] if sub == "init" => Ok(Action::Print(init::HELP)),
-            [sub] if sub == "check" => Ok(Action::Print(check::HELP)),
-            [sub] if sub == "output" => Ok(Action::Print(output::HELP)),
-            [sub] if sub == "export-ci" => Ok(Action::Print(export_ci::HELP)),
-            [sub] if sub == "export-release" => Ok(Action::Print(export_release::HELP)),
-            [sub] if sub == "ingest" => Ok(Action::Print(ingest::HELP)),
-            [sub] if sub == "run" => Ok(Action::Print(run::HELP)),
-            [sub] if sub == "exec" => Ok(Action::Print(exec::HELP)),
-            [sub] if sub == "watch" => Ok(Action::Print(watch::HELP)),
-            [sub] if sub == "merge" => Ok(Action::Print(merge::HELP)),
-            [sub] if sub == "export" => Ok(Action::Print(export::HELP)),
-            [sub] if sub == "history" => Ok(Action::Print(history::HELP)),
-            [sub] if sub == "stats" => Ok(Action::Print(stats::HELP)),
-            [sub] if sub == "vault" => Ok(Action::Print(vault::HELP)),
-            [sub] if sub == "sample" => Ok(Action::Print(SAMPLE_HELP)),
-            [sub] if sub == "import" => Ok(Action::Print(IMPORT_HELP)),
-            [sub] if sub == "serve" => Ok(Action::Print(SERVE_HELP)),
+            [sub] => sub
+                .to_str()
+                .and_then(help_text_for)
+                .map(Action::Print)
+                .ok_or_else(|| MAIN_HELP.to_owned()),
             _ => Err(MAIN_HELP.to_owned()),
         },
-        [cmd, rest @ ..] if cmd == "init" => match init::parse(rest)? {
-            init::ParsedInit::Help => Ok(Action::Print(init::HELP)),
-            init::ParsedInit::Command(parsed) => Ok(Action::Init(parsed)),
-        },
-        [cmd, rest @ ..] if cmd == "check" => match check::parse(rest)? {
-            check::ParsedCheck::Help => Ok(Action::Print(check::HELP)),
-            check::ParsedCheck::Command(parsed) => Ok(Action::Check(parsed)),
-        },
-        [cmd, rest @ ..] if cmd == "output" => match output::parse(rest)? {
-            output::ParsedOutput::Help => Ok(Action::Print(output::HELP)),
-            output::ParsedOutput::Command(parsed) => Ok(Action::Output(parsed)),
-        },
-        [cmd, rest @ ..] if cmd == "export-ci" => match export_ci::parse(rest)? {
-            export_ci::ParsedExportCi::Help => Ok(Action::Print(export_ci::HELP)),
-            export_ci::ParsedExportCi::Command(parsed) => Ok(Action::ExportCi(Box::new(parsed))),
-        },
-        [cmd, rest @ ..] if cmd == "export-release" => match export_release::parse(rest)? {
-            export_release::ParsedExportRelease::Help => Ok(Action::Print(export_release::HELP)),
-            export_release::ParsedExportRelease::Command(parsed) => {
-                Ok(Action::ExportRelease(Box::new(parsed)))
+        [cmd, rest @ ..] => {
+            let Some(name) = cmd.to_str() else {
+                return Err(format!("Invalid arguments.\n\n{MAIN_HELP}"));
+            };
+            if let Some(parsed) = parse_workflow_subcommand(name, rest) {
+                return parsed;
             }
+            if let Some(parsed) = parse_ops_subcommand(name, rest) {
+                return parsed;
+            }
+            Err(format!("Invalid arguments.\n\n{MAIN_HELP}"))
+        }
+    }
+}
+
+fn parse_workflow_subcommand(cmd: &str, rest: &[OsString]) -> Option<Result<Action, String>> {
+    match cmd {
+        "init" => Some(init::parse(rest).map(|parsed| match parsed {
+            init::ParsedInit::Help => Action::Print(init::HELP),
+            init::ParsedInit::Command(command) => Action::Init(command),
+        })),
+        "check" => Some(check::parse(rest).map(|parsed| match parsed {
+            check::ParsedCheck::Help => Action::Print(check::HELP),
+            check::ParsedCheck::Command(command) => Action::Check(command),
+        })),
+        "output" => Some(output::parse(rest).map(|parsed| match parsed {
+            output::ParsedOutput::Help => Action::Print(output::HELP),
+            output::ParsedOutput::Command(command) => Action::Output(command),
+        })),
+        "export-ci" => Some(export_ci::parse(rest).map(|parsed| match parsed {
+            export_ci::ParsedExportCi::Help => Action::Print(export_ci::HELP),
+            export_ci::ParsedExportCi::Command(command) => Action::ExportCi(Box::new(command)),
+        })),
+        "export-release" => Some(export_release::parse(rest).map(|parsed| match parsed {
+            export_release::ParsedExportRelease::Help => Action::Print(export_release::HELP),
+            export_release::ParsedExportRelease::Command(command) => {
+                Action::ExportRelease(Box::new(command))
+            }
+        })),
+        "ingest" => Some(ingest::parse(rest).map(|parsed| match parsed {
+            ingest::ParsedIngest::Help => Action::Print(ingest::HELP),
+            ingest::ParsedIngest::Command(command) => Action::Ingest(Box::new(command)),
+        })),
+        "run" => Some(run::parse(rest).map(|parsed| match parsed {
+            run::ParsedRun::Help => Action::Print(run::HELP),
+            run::ParsedRun::Command(command) => Action::Run(Box::new(command)),
+        })),
+        "exec" => Some(exec::parse(rest).map(|parsed| match parsed {
+            exec::ParsedExec::Help => Action::Print(exec::HELP),
+            exec::ParsedExec::Command(command) => Action::Exec(command),
+        })),
+        "watch" => Some(watch::parse(rest).map(|parsed| match parsed {
+            watch::ParsedWatch::Help => Action::Print(watch::HELP),
+            watch::ParsedWatch::Command(command) => Action::Watch(command),
+        })),
+        _ => None,
+    }
+}
+
+fn parse_ops_subcommand(cmd: &str, rest: &[OsString]) -> Option<Result<Action, String>> {
+    match cmd {
+        "merge" => Some(merge::parse(rest).map(|parsed| match parsed {
+            merge::ParsedMerge::Help => Action::Print(merge::HELP),
+            merge::ParsedMerge::Command(command) => Action::Merge(command),
+        })),
+        "export" => Some(export::parse(rest).map(|parsed| match parsed {
+            export::ParsedExport::Help => Action::Print(export::HELP),
+            export::ParsedExport::Command(command) => Action::Export(command),
+        })),
+        "history" => Some(history::parse(rest).map(|parsed| match parsed {
+            history::ParsedHistory::Help => Action::Print(history::HELP),
+            history::ParsedHistory::Command(command) => Action::History(command),
+        })),
+        "stats" => Some(stats::parse(rest).map(|parsed| match parsed {
+            stats::ParsedStats::Help => Action::Print(stats::HELP),
+            stats::ParsedStats::Command(command) => Action::Stats(command),
+        })),
+        "vault" => Some(vault::parse(rest).map(|parsed| match parsed {
+            vault::ParsedVault::Help => Action::Print(vault::HELP),
+            vault::ParsedVault::Command(command) => Action::Vault(command),
+        })),
+        "sample" => match rest {
+            [] => Some(Ok(Action::Sample)),
+            [flag] if is_help(flag) => Some(Ok(Action::Print(SAMPLE_HELP))),
+            _ => None,
         },
-        [cmd, rest @ ..] if cmd == "ingest" => match ingest::parse(rest)? {
-            ingest::ParsedIngest::Help => Ok(Action::Print(ingest::HELP)),
-            ingest::ParsedIngest::Command(parsed) => Ok(Action::Ingest(Box::new(parsed))),
+        "import" => match rest {
+            [flag] if is_help(flag) => Some(Ok(Action::Print(IMPORT_HELP))),
+            [path] => Some(Ok(Action::Import(path.clone()))),
+            _ => None,
         },
-        [cmd, rest @ ..] if cmd == "run" => match run::parse(rest)? {
-            run::ParsedRun::Help => Ok(Action::Print(run::HELP)),
-            run::ParsedRun::Command(parsed) => Ok(Action::Run(Box::new(parsed))),
+        "serve" => match rest {
+            [flag] if is_help(flag) => Some(Ok(Action::Print(SERVE_HELP))),
+            [path] => Some(Ok(Action::Serve(path.clone()))),
+            _ => None,
         },
-        [cmd, rest @ ..] if cmd == "exec" => match exec::parse(rest)? {
-            exec::ParsedExec::Help => Ok(Action::Print(exec::HELP)),
-            exec::ParsedExec::Command(parsed) => Ok(Action::Exec(parsed)),
-        },
-        [cmd, rest @ ..] if cmd == "watch" => match watch::parse(rest)? {
-            watch::ParsedWatch::Help => Ok(Action::Print(watch::HELP)),
-            watch::ParsedWatch::Command(parsed) => Ok(Action::Watch(parsed)),
-        },
-        [cmd, rest @ ..] if cmd == "merge" => match merge::parse(rest)? {
-            merge::ParsedMerge::Help => Ok(Action::Print(merge::HELP)),
-            merge::ParsedMerge::Command(parsed) => Ok(Action::Merge(parsed)),
-        },
-        [cmd, rest @ ..] if cmd == "export" => match export::parse(rest)? {
-            export::ParsedExport::Help => Ok(Action::Print(export::HELP)),
-            export::ParsedExport::Command(parsed) => Ok(Action::Export(parsed)),
-        },
-        [cmd, rest @ ..] if cmd == "history" => match history::parse(rest)? {
-            history::ParsedHistory::Help => Ok(Action::Print(history::HELP)),
-            history::ParsedHistory::Command(parsed) => Ok(Action::History(parsed)),
-        },
-        [cmd, rest @ ..] if cmd == "stats" => match stats::parse(rest)? {
-            stats::ParsedStats::Help => Ok(Action::Print(stats::HELP)),
-            stats::ParsedStats::Command(parsed) => Ok(Action::Stats(parsed)),
-        },
-        [cmd, rest @ ..] if cmd == "vault" => match vault::parse(rest)? {
-            vault::ParsedVault::Help => Ok(Action::Print(vault::HELP)),
-            vault::ParsedVault::Command(parsed) => Ok(Action::Vault(parsed)),
-        },
-        [cmd] if cmd == "sample" => Ok(Action::Sample),
-        [cmd, flag] if cmd == "sample" && is_help(flag) => Ok(Action::Print(SAMPLE_HELP)),
-        [cmd, flag] if cmd == "import" && is_help(flag) => Ok(Action::Print(IMPORT_HELP)),
-        [cmd, path] if cmd == "import" => Ok(Action::Import(path.clone())),
-        [cmd, flag] if cmd == "serve" && is_help(flag) => Ok(Action::Print(SERVE_HELP)),
-        [cmd, path] if cmd == "serve" => Ok(Action::Serve(path.clone())),
-        _ => Err(format!("Invalid arguments.\n\n{MAIN_HELP}")),
+        _ => None,
     }
 }
 
