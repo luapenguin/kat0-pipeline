@@ -30,8 +30,8 @@ use tokio::{process::Command, sync::watch, time::timeout};
 use crate::{
     confined::{resolve_confined_regular_file, verify_file_sha256},
     exec::{
-        StepRunOutcome, lock_recover, pump_redacted_stream, pump_redacted_stream_with_capture,
-        scrub_with_redactor, terminate_child,
+        RedactedStdioConfig, StepRunOutcome, attach_redacted_pumps, configure_redacted_stdio,
+        lock_recover, scrub_with_redactor, terminate_child,
     },
     signal,
 };
@@ -143,18 +143,18 @@ impl SandboxRunner for ProcessSandboxRunner {
                 }
             }
 
+            let stdio_cfg = RedactedStdioConfig {
+                redactor: ctx.redactor,
+                scrub_stdio: ctx.scrub_stdio,
+                route_stdout_to_stderr: ctx.route_stdout_to_stderr,
+            };
             let program = self.resolve_program(&plan.program);
             let mut cmd = Command::new(&program);
             cmd.args(&effective_args)
                 .envs(&plan.env)
                 .stdin(Stdio::null())
-                .stdout(if ctx.scrub_stdio || ctx.route_stdout_to_stderr {
-                    Stdio::piped()
-                } else {
-                    Stdio::inherit()
-                })
-                .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            configure_redacted_stdio(&mut cmd, &stdio_cfg);
             signal::configure_child_command(&mut cmd);
 
             let mut child = match cmd.spawn() {
@@ -171,17 +171,7 @@ impl SandboxRunner for ProcessSandboxRunner {
                 }
             };
 
-            let route_to_stderr = ctx.route_stdout_to_stderr;
-            let stdout_pump = child.stdout.take().map(|out| {
-                let redactor = Arc::clone(ctx.redactor);
-                tokio::spawn(async move {
-                    pump_redacted_stream(out, redactor, route_to_stderr).await;
-                })
-            });
-            let stderr_pump = child.stderr.take().map(|err| {
-                let redactor = Arc::clone(ctx.redactor);
-                tokio::spawn(async move { pump_redacted_stream_with_capture(err, redactor).await })
-            });
+            let pumps = attach_redacted_pumps(&mut child, &stdio_cfg);
 
             let wait_step = async {
                 tokio::select! {
@@ -216,12 +206,12 @@ impl SandboxRunner for ProcessSandboxRunner {
                 None => wait_step.await,
             };
 
-            if let Some(handle) = stdout_pump {
-                let _ = handle.await;
-            }
-            let captured_stderr = match stderr_pump {
-                Some(handle) => handle.await.unwrap_or_default(),
-                None => String::new(),
+            let captured_stderr = match outcome {
+                StepRunOutcome::Cancelled
+                | StepRunOutcome::Failed(ProtocolFailureKind::Timeout) => {
+                    pumps.finish_after_terminate().await
+                }
+                _ => pumps.finish().await,
             };
             if !matches!(outcome, StepRunOutcome::Passed)
                 && !captured_stderr.trim().is_empty()

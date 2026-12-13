@@ -16,12 +16,13 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use kat0_pipeline_engine::{
     ADAPTER_PROTOCOL_SCHEMA_VERSION, AdapterRequest, AdapterResponse, ExternalAdapterConfig,
-    MAX_ADAPTER_MESSAGE_BYTES,
+    MAX_ADAPTER_MESSAGE_BYTES, SecretRedactor,
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_ARTIFACT_BYTES, MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES},
@@ -39,7 +40,11 @@ use tokio::{
 
 use crate::{
     confined::{VerifiedExecutable, spawn_verified_executable, stage_verified_executable},
-    exec::{JOB_OUTPUT_ENV, StepRunOutcome, build_shell_command, terminate_child},
+    exec::{
+        JOB_OUTPUT_ENV, RedactedStdioConfig, StepErrorNotes, StepRunOutcome, attach_redacted_pumps,
+        attach_redacted_stderr_pump, build_shell_command, configure_redacted_stdio,
+        record_step_error_note, scrub_with_redactor, terminate_child,
+    },
     signal,
     transport::ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
 };
@@ -61,6 +66,30 @@ pub(crate) struct AdapterRunContext<'a> {
     pub(crate) timeout_ms: Option<u64>,
     pub(crate) shutdown_grace: Duration,
     pub(crate) external_adapters: &'a BTreeMap<String, ExternalAdapterConfig>,
+    pub(crate) redactor: &'a Arc<Mutex<SecretRedactor>>,
+    pub(crate) scrub_stdio: bool,
+    pub(crate) route_stdout_to_stderr: bool,
+    pub(crate) step_error_notes: &'a Mutex<StepErrorNotes>,
+}
+
+impl AdapterRunContext<'_> {
+    fn stdio_config(&self) -> RedactedStdioConfig<'_> {
+        RedactedStdioConfig {
+            redactor: self.redactor,
+            scrub_stdio: self.scrub_stdio,
+            route_stdout_to_stderr: self.route_stdout_to_stderr,
+        }
+    }
+
+    fn record_error(&self, raw: &str) {
+        record_step_error_note(
+            self.step_error_notes,
+            self.redactor,
+            self.job_id,
+            Some(self.step_id),
+            raw,
+        );
+    }
 }
 
 /// Dispatches a compiled `StepCommand::Adapter` to a built-in or SHA-256-pinned external adapter.
@@ -77,7 +106,9 @@ pub(crate) async fn run_adapter_step(
         other => match ctx.external_adapters.get(other) {
             Some(config) => run_external_adapter(other, config, inputs, ctx, cancel_rx).await,
             None => {
-                eprintln!("[kat0-pipeline] Unknown step adapter {other:?}");
+                let msg = format!("Unknown step adapter {other:?}");
+                eprintln!("[kat0-pipeline] {msg}");
+                ctx.record_error(&msg);
                 StepRunOutcome::Failed(ProtocolFailureKind::Startup)
             }
         },
@@ -90,23 +121,44 @@ async fn run_builtin_exec(
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
     let Some(script) = inputs.get("run").filter(|s| !s.trim().is_empty()) else {
+        ctx.record_error("Built-in `exec` adapter requires a non-empty `run` input");
         return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
     };
+    let stdio_cfg = ctx.stdio_config();
     let mut cmd = build_shell_command(script);
     cmd.current_dir(ctx.cwd)
         .env(JOB_OUTPUT_ENV, ctx.output_path)
         .envs(ctx.env)
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    configure_redacted_stdio(&mut cmd, &stdio_cfg);
     signal::configure_child_command(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(_) => return StepRunOutcome::Failed(ProtocolFailureKind::Startup),
+        Err(err) => {
+            let msg = format!("failed to spawn built-in `exec` adapter command: {err}");
+            eprintln!(
+                "[kat0-pipeline] {}",
+                scrub_with_redactor(ctx.redactor, &msg)
+            );
+            ctx.record_error(&msg);
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
     };
-    wait_child_with_timeout(&mut child, ctx.timeout_ms, ctx.shutdown_grace, cancel_rx).await
+    let pumps = attach_redacted_pumps(&mut child, &stdio_cfg);
+    let outcome =
+        wait_child_with_timeout(&mut child, ctx.timeout_ms, ctx.shutdown_grace, cancel_rx).await;
+    let captured_stderr = match outcome {
+        StepRunOutcome::Cancelled | StepRunOutcome::Failed(ProtocolFailureKind::Timeout) => {
+            pumps.finish_after_terminate().await
+        }
+        _ => pumps.finish().await,
+    };
+    if !matches!(outcome, StepRunOutcome::Passed) && !captured_stderr.trim().is_empty() {
+        ctx.record_error(&captured_stderr);
+    }
+    outcome
 }
 
 async fn run_builtin_ndjson(
@@ -115,39 +167,54 @@ async fn run_builtin_ndjson(
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
     let Some(script) = inputs.get("run").filter(|s| !s.trim().is_empty()) else {
+        ctx.record_error("Built-in `ndjson` adapter requires a non-empty `run` input");
         return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
     };
 
     let (socket, mut rx) = match EventSocket::bind() {
         Ok(pair) => pair,
         Err(err) => {
-            eprintln!("[kat0-pipeline] Failed to bind NDJSON adapter IPC socket: {err}");
+            let msg = format!("Failed to bind NDJSON adapter IPC socket: {err}");
+            eprintln!(
+                "[kat0-pipeline] {}",
+                scrub_with_redactor(ctx.redactor, &msg)
+            );
+            ctx.record_error(&msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
 
+    let stdio_cfg = ctx.stdio_config();
     let mut cmd = build_shell_command(script);
     cmd.current_dir(ctx.cwd)
         .env(JOB_OUTPUT_ENV, ctx.output_path)
         .env(EVENTS_SOCK_ENV, socket.path())
         .envs(ctx.env)
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
         .kill_on_drop(true);
+    configure_redacted_stdio(&mut cmd, &stdio_cfg);
     signal::configure_child_command(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(_) => {
+        Err(err) => {
             socket.close().await;
+            let msg = format!("failed to spawn built-in `ndjson` adapter command: {err}");
+            eprintln!(
+                "[kat0-pipeline] {}",
+                scrub_with_redactor(ctx.redactor, &msg)
+            );
+            ctx.record_error(&msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
+    let pumps = attach_redacted_pumps(&mut child, &stdio_cfg);
+    let drain_redactor = Arc::clone(ctx.redactor);
 
     let drain_handle = tokio::spawn(async move {
         let mut saw_failure = false;
         let mut saw_cancelled = false;
+        let mut protocol_error: Option<String> = None;
         while let Some(msg) = rx.recv().await {
             match msg {
                 IncomingMessage::Event(Event::RunFinished { status, .. }) => match status {
@@ -157,26 +224,45 @@ async fn run_builtin_ndjson(
                 },
                 IncomingMessage::Event(_) => {}
                 IncomingMessage::ProtocolError(err) => {
-                    eprintln!("[kat0-pipeline] NDJSON adapter protocol error: {err}");
+                    let safe_err = scrub_with_redactor(&drain_redactor, &err);
+                    eprintln!("[kat0-pipeline] NDJSON adapter protocol error: {safe_err}");
+                    if protocol_error.is_none() {
+                        protocol_error = Some(format!("NDJSON adapter protocol error: {safe_err}"));
+                    }
                     saw_failure = true;
                 }
             }
         }
-        (saw_failure, saw_cancelled)
+        (saw_failure, saw_cancelled, protocol_error)
     });
 
     let child_outcome =
         wait_child_with_timeout(&mut child, ctx.timeout_ms, ctx.shutdown_grace, cancel_rx).await;
     socket.close().await;
-    let (saw_failure, saw_cancelled) = drain_handle.await.unwrap_or((true, false));
+    let captured_stderr = match child_outcome {
+        StepRunOutcome::Cancelled | StepRunOutcome::Failed(ProtocolFailureKind::Timeout) => {
+            pumps.finish_after_terminate().await
+        }
+        _ => pumps.finish().await,
+    };
+    let (saw_failure, saw_cancelled, protocol_error) =
+        drain_handle.await.unwrap_or((true, false, None));
 
-    match child_outcome {
+    let outcome = match child_outcome {
         StepRunOutcome::Passed if saw_cancelled => StepRunOutcome::Cancelled,
         StepRunOutcome::Passed if saw_failure => {
             StepRunOutcome::Failed(ProtocolFailureKind::Assertion)
         }
         other => other,
+    };
+    if !matches!(outcome, StepRunOutcome::Passed) {
+        if !captured_stderr.trim().is_empty() {
+            ctx.record_error(&captured_stderr);
+        } else if let Some(err_note) = protocol_error {
+            ctx.record_error(&err_note);
+        }
     }
+    outcome
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -254,7 +340,12 @@ async fn run_builtin_http(
     let parsed = match parse_http_url(url) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("[kat0-pipeline] HTTP adapter invalid URL: {err}");
+            let msg = format!("HTTP adapter invalid URL: {err}");
+            eprintln!(
+                "[kat0-pipeline] {}",
+                scrub_with_redactor(ctx.redactor, &msg)
+            );
+            ctx.record_error(&msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
@@ -319,11 +410,13 @@ async fn run_builtin_http(
         let response_text = String::from_utf8_lossy(&buf);
         let status_code =
             parse_http_status_line(&response_text).ok_or(ProtocolFailureKind::Execution)?;
-        let safe_url = sanitize_url_for_log(url);
+        let safe_url = scrub_with_redactor(ctx.redactor, sanitize_url_for_log(url));
         if status_code != expect_status {
-            eprintln!(
-                "[kat0-pipeline] HTTP adapter probe {safe_url} returned status {status_code}, expected {expect_status}"
+            let msg = format!(
+                "HTTP adapter probe {safe_url} returned status {status_code}, expected {expect_status}"
             );
+            eprintln!("[kat0-pipeline] {msg}");
+            ctx.record_error(&msg);
             return Err(ProtocolFailureKind::Assertion);
         }
         if let Some(needle) = expect_body {
@@ -332,9 +425,11 @@ async fn run_builtin_http(
                 .map(|(_, body)| body)
                 .unwrap_or("");
             if !body.contains(needle) {
-                eprintln!(
-                    "[kat0-pipeline] HTTP adapter probe {safe_url} body did not contain expected substring"
+                let msg = format!(
+                    "HTTP adapter probe {safe_url} body did not contain expected substring"
                 );
+                eprintln!("[kat0-pipeline] {msg}");
+                ctx.record_error(&msg);
                 return Err(ProtocolFailureKind::Assertion);
             }
         }
@@ -389,13 +484,21 @@ async fn run_external_adapter(
     {
         Ok(Ok(verified)) => verified,
         Ok(Err(err)) => {
-            eprintln!("[kat0-pipeline] Refusing to execute external adapter {name:?}: {err}");
+            let msg = format!("Refusing to execute external adapter {name:?}: {err}");
+            eprintln!(
+                "[kat0-pipeline] {}",
+                scrub_with_redactor(ctx.redactor, &msg)
+            );
+            ctx.record_error(&msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
         Err(err) => {
+            let msg = format!("External adapter verification task failed for {name:?}: {err}");
             eprintln!(
-                "[kat0-pipeline] External adapter verification task failed for {name:?}: {err}"
+                "[kat0-pipeline] {}",
+                scrub_with_redactor(ctx.redactor, &msg)
             );
+            ctx.record_error(&msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
@@ -412,7 +515,12 @@ async fn run_external_adapter(
     let request_line = match request.encode_line() {
         Ok(line) => format!("{line}\n"),
         Err(err) => {
-            eprintln!("[kat0-pipeline] Failed to encode adapter request for {name:?}: {err}");
+            let msg = format!("Failed to encode adapter request for {name:?}: {err}");
+            eprintln!(
+                "[kat0-pipeline] {}",
+                scrub_with_redactor(ctx.redactor, &msg)
+            );
+            ctx.record_error(&msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
@@ -424,22 +532,29 @@ async fn run_external_adapter(
         .envs(ctx.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     signal::scrub_child_env(&mut cmd);
 
     let mut child = match spawn_verified_executable(&mut cmd).await {
         Ok(child) => child,
         Err(err) => {
-            eprintln!("[kat0-pipeline] Failed to spawn external adapter {name:?}: {err}");
+            let msg = format!("Failed to spawn external adapter {name:?}: {err}");
+            eprintln!(
+                "[kat0-pipeline] {}",
+                scrub_with_redactor(ctx.redactor, &msg)
+            );
+            ctx.record_error(&msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
+    let stderr_pumps = attach_redacted_stderr_pump(&mut child, ctx.redactor);
 
     let stdin = child.stdin.take();
     let Some(mut stdout) = child.stdout.take() else {
         drop(stdin);
         terminate_child(&mut child, ctx.shutdown_grace).await;
+        let _ = stderr_pumps.finish_after_terminate().await;
         return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
     };
 
@@ -514,28 +629,69 @@ async fn run_external_adapter(
 
     drop(stdout);
 
-    match waited {
+    let mut resp_failure_message: Option<String> = None;
+    let (outcome, terminated) = match waited {
         Ok(None) => {
             terminate_child(&mut child, ctx.shutdown_grace).await;
-            StepRunOutcome::Cancelled
+            (StepRunOutcome::Cancelled, true)
         }
         Ok(Some((child_ok, resp))) => {
             if !resp.outputs.is_empty() {
-                let _ = append_sanitized_outputs(ctx.output_path, &resp.outputs).await;
+                match append_sanitized_outputs(ctx.output_path, &resp.outputs).await {
+                    Ok(skipped) if skipped > 0 => {
+                        eprintln!(
+                            "[kat0-pipeline] warning: skipped {skipped} invalid or excess output entr{} from external adapter {name:?}",
+                            if skipped == 1 { "y" } else { "ies" }
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let msg = format!(
+                            "Failed to persist outputs for external adapter {name:?}: {err}"
+                        );
+                        eprintln!(
+                            "[kat0-pipeline] {}",
+                            scrub_with_redactor(ctx.redactor, &msg)
+                        );
+                        ctx.record_error(&msg);
+                        let _ = stderr_pumps.finish().await;
+                        return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
+                    }
+                }
             }
-            match resp.status {
+            let outcome = match resp.status {
                 Status::Passed if child_ok => StepRunOutcome::Passed,
                 Status::Cancelled => StepRunOutcome::Cancelled,
-                _ => StepRunOutcome::Failed(
-                    resp.failure_kind.unwrap_or(ProtocolFailureKind::Execution),
-                ),
-            }
+                _ => {
+                    resp_failure_message = resp.message;
+                    StepRunOutcome::Failed(
+                        resp.failure_kind.unwrap_or(ProtocolFailureKind::Execution),
+                    )
+                }
+            };
+            (outcome, false)
         }
         Err(kind) => {
             terminate_child(&mut child, ctx.shutdown_grace).await;
-            StepRunOutcome::Failed(kind)
+            (StepRunOutcome::Failed(kind), true)
+        }
+    };
+
+    let captured_stderr = if terminated {
+        stderr_pumps.finish_after_terminate().await
+    } else {
+        stderr_pumps.finish().await
+    };
+    if !matches!(outcome, StepRunOutcome::Passed) {
+        if !captured_stderr.trim().is_empty() {
+            ctx.record_error(&captured_stderr);
+        } else if let Some(msg) = resp_failure_message.as_deref()
+            && !msg.trim().is_empty()
+        {
+            ctx.record_error(msg);
         }
     }
+    outcome
 }
 
 fn verify_pinned_adapter_binary(
@@ -577,12 +733,13 @@ fn strip_verbatim_drive_str(raw: &str) -> Option<&str> {
 async fn append_sanitized_outputs(
     output_path: &Path,
     outputs: &BTreeMap<String, String>,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(output_path)
         .await?;
+    let mut skipped = outputs.len().saturating_sub(MAX_JOB_OUTPUTS);
     for (key, value) in outputs.iter().take(MAX_JOB_OUTPUTS) {
         if !key.is_empty()
             && key.len() <= 64
@@ -594,9 +751,11 @@ async fn append_sanitized_outputs(
         {
             file.write_all(format!("{key}={value}\n").as_bytes())
                 .await?;
+        } else {
+            skipped = skipped.saturating_add(1);
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 async fn wait_child_with_timeout(
@@ -728,6 +887,8 @@ mod tests {
         let output_path = ws.join("output.env");
         let env = BTreeMap::new();
         let (_tx, mut cancel_rx) = watch::channel(false);
+        let redactor = Arc::new(Mutex::new(SecretRedactor::new()));
+        let notes = Mutex::new(StepErrorNotes::new());
 
         let flood_ctx = AdapterRunContext {
             job_id: "j1",
@@ -739,6 +900,10 @@ mod tests {
             timeout_ms: Some(10_000),
             shutdown_grace: Duration::from_millis(200),
             external_adapters: &adapters,
+            redactor: &redactor,
+            scrub_stdio: false,
+            route_stdout_to_stderr: false,
+            step_error_notes: &notes,
         };
         let started = std::time::Instant::now();
         let outcome = run_adapter_step("flood", &BTreeMap::new(), &flood_ctx, &mut cancel_rx).await;
@@ -801,6 +966,8 @@ mod tests {
         let output_path = dir.path().join("output.env");
         let env = BTreeMap::new();
         let adapters = BTreeMap::new();
+        let redactor = Arc::new(Mutex::new(SecretRedactor::new()));
+        let notes = Mutex::new(StepErrorNotes::new());
         let ctx = AdapterRunContext {
             job_id: "j1",
             step_id: "s1",
@@ -811,6 +978,10 @@ mod tests {
             timeout_ms: Some(3_000),
             shutdown_grace: Duration::from_millis(100),
             external_adapters: &adapters,
+            redactor: &redactor,
+            scrub_stdio: false,
+            route_stdout_to_stderr: false,
+            step_error_notes: &notes,
         };
         let mut inputs = BTreeMap::new();
         inputs.insert("url".to_owned(), format!("http://{addr}/notify?key=secret"));
@@ -877,6 +1048,8 @@ mod tests {
             kat0_pipeline_store::VAULT_KEY_ENV.to_owned(),
             "must-not-leak".to_owned(),
         );
+        let redactor = Arc::new(Mutex::new(SecretRedactor::new()));
+        let notes = Mutex::new(StepErrorNotes::new());
         let ctx = AdapterRunContext {
             job_id: "j1",
             step_id: "s1",
@@ -887,6 +1060,10 @@ mod tests {
             timeout_ms: Some(5_000),
             shutdown_grace: Duration::from_millis(200),
             external_adapters: &adapters,
+            redactor: &redactor,
+            scrub_stdio: false,
+            route_stdout_to_stderr: false,
+            step_error_notes: &notes,
         };
         let (_tx, mut cancel_rx) = watch::channel(false);
         let outcome = run_adapter_step("inspect", &BTreeMap::new(), &ctx, &mut cancel_rx).await;
@@ -910,6 +1087,145 @@ mod tests {
         assert!(
             !dumped.contains("CARGO_MANIFEST_DIR="),
             "unlisted host env variable must be stripped by env_clear(): {dumped}"
+        );
+    }
+
+    #[tokio::test]
+    async fn append_sanitized_outputs_counts_skipped_and_builtin_spawn_failure_records_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_path = dir.path().join("output.env");
+
+        let mut raw_outputs = BTreeMap::new();
+        raw_outputs.insert("VALID_KEY".to_owned(), "good-value".to_owned());
+        raw_outputs.insert("BAD KEY".to_owned(), "dropped".to_owned());
+        raw_outputs.insert("CTRL_VAL".to_owned(), "line1\nline2".to_owned());
+
+        let skipped = append_sanitized_outputs(&output_path, &raw_outputs)
+            .await
+            .unwrap();
+        assert_eq!(skipped, 2);
+        let written = std::fs::read_to_string(&output_path).unwrap();
+        assert_eq!(written, "VALID_KEY=good-value\n");
+
+        // Trigger spawn failure via non-existent `cwd` and verify step_error_notes records it.
+        let missing_cwd = dir.path().join("does-not-exist-secret-cwd-4455");
+        let env = BTreeMap::new();
+        let adapters = BTreeMap::new();
+        let mut sec_redactor = SecretRedactor::new();
+        sec_redactor.register(&kat0_pipeline_engine::SecretString::new("secret-cwd-4455"));
+        let redactor = Arc::new(Mutex::new(sec_redactor));
+        let notes = Mutex::new(StepErrorNotes::new());
+        let ctx = AdapterRunContext {
+            job_id: "j_spawn",
+            step_id: "s_spawn",
+            cwd: &missing_cwd,
+            workspace_root: dir.path(),
+            output_path: &output_path,
+            env: &env,
+            timeout_ms: Some(2_000),
+            shutdown_grace: Duration::from_millis(100),
+            external_adapters: &adapters,
+            redactor: &redactor,
+            scrub_stdio: true,
+            route_stdout_to_stderr: false,
+            step_error_notes: &notes,
+        };
+        let mut inputs = BTreeMap::new();
+        inputs.insert("run".to_owned(), "echo hi".to_owned());
+        let (_tx, mut cancel_rx) = watch::channel(false);
+        let outcome = run_adapter_step("exec", &inputs, &ctx, &mut cancel_rx).await;
+        assert!(matches!(
+            outcome,
+            StepRunOutcome::Failed(ProtocolFailureKind::Startup)
+        ));
+        let recorded = notes
+            .lock()
+            .unwrap()
+            .get(&("j_spawn".to_owned(), Some("s_spawn".to_owned())))
+            .cloned()
+            .expect("spawn failure should record a diagnostic step error note");
+        assert!(
+            !recorded.contains("secret-cwd-4455"),
+            "spawn error note must be redacted: {recorded}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_adapter_fails_when_output_path_is_unwritable_and_redacts_stderr_note() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let tools = ws.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+
+        let secret = "external-adapter-secret-9988";
+        let adapter_bin = tools.join("emit.sh");
+        let script = "#!/bin/sh\n\
+             IFS= read -r _req\n\
+             printf 'stderr-secret=%s\\n' \"$API_TOKEN\" >&2\n\
+             printf '{\"schema_version\":1,\"status\":\"passed\",\"outputs\":{\"KEY\":\"val\"}}\\n'\n";
+        std::fs::write(&adapter_bin, script).unwrap();
+        std::fs::set_permissions(&adapter_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sha = kat0_pipeline_engine::sha256::hex_prefix(script.as_bytes(), 32);
+
+        let mut adapters = BTreeMap::new();
+        adapters.insert(
+            "emit".to_owned(),
+            ExternalAdapterConfig {
+                path: "tools/emit.sh".to_owned(),
+                sha256: sha,
+                capabilities: std::collections::BTreeSet::new(),
+            },
+        );
+        // Point `output_path` at an existing directory so `OpenOptions::open` fails deterministically.
+        let unwritable_output = ws.join("output-is-a-dir");
+        std::fs::create_dir_all(&unwritable_output).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("API_TOKEN".to_owned(), secret.to_owned());
+        let mut sec_redactor = SecretRedactor::new();
+        sec_redactor.register(&kat0_pipeline_engine::SecretString::new(secret));
+        let redactor = Arc::new(Mutex::new(sec_redactor));
+        let notes = Mutex::new(StepErrorNotes::new());
+        let ctx = AdapterRunContext {
+            job_id: "j_ext",
+            step_id: "s_ext",
+            cwd: ws,
+            workspace_root: ws,
+            output_path: &unwritable_output,
+            env: &env,
+            timeout_ms: Some(5_000),
+            shutdown_grace: Duration::from_millis(200),
+            external_adapters: &adapters,
+            redactor: &redactor,
+            scrub_stdio: true,
+            route_stdout_to_stderr: true,
+            step_error_notes: &notes,
+        };
+        let (_tx, mut cancel_rx) = watch::channel(false);
+        let outcome = run_adapter_step("emit", &BTreeMap::new(), &ctx, &mut cancel_rx).await;
+        assert!(
+            matches!(
+                outcome,
+                StepRunOutcome::Failed(ProtocolFailureKind::Execution)
+            ),
+            "unwritable output_path must fail the step with Execution"
+        );
+        let recorded = notes
+            .lock()
+            .unwrap()
+            .get(&("j_ext".to_owned(), Some("s_ext".to_owned())))
+            .cloned()
+            .expect("output persistence error should record a diagnostic note");
+        assert!(
+            recorded.contains("Failed to persist outputs"),
+            "unexpected diagnostic note: {recorded}"
+        );
+        assert!(
+            !recorded.contains(secret),
+            "secret must never leak into step error note: {recorded}"
         );
     }
 }

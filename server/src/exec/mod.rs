@@ -60,17 +60,17 @@ use crate::{
 
 use self::{
     artifacts::init_artifact_store,
-    diagnostics::{StepErrorNotes, build_exec_diagnostic_context},
+    diagnostics::build_exec_diagnostic_context,
     job::{JobRuntimeContext, spawn_job_attempt},
     report::{PublishContext, detect_git_metadata, publish_run_outputs},
     workflow::{resolve_changed_paths, resolve_rerun_selection, resolve_shard_exclusions},
 };
 
 pub(crate) use self::{
-    diagnostics::{lock_recover, scrub_with_redactor},
+    diagnostics::{StepErrorNotes, lock_recover, record_step_error_note, scrub_with_redactor},
     step::{
-        StepRunOutcome, build_shell_command, pump_redacted_stream,
-        pump_redacted_stream_with_capture, terminate_child,
+        RedactedStdioConfig, StepRunOutcome, attach_redacted_pumps, attach_redacted_stderr_pump,
+        build_shell_command, configure_redacted_stdio, terminate_child,
     },
     workflow::{load_and_compile_workflow, resolve_workspace_root},
 };

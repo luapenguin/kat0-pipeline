@@ -143,6 +143,13 @@ pub(super) async fn run_single_step(
     }
     merged_env.extend(step.env.clone());
 
+    let scrub_stdio = !job_secret_env.is_empty() || !lock_recover(&runtime.redactor).is_empty();
+    let stdio_cfg = RedactedStdioConfig {
+        redactor: &runtime.redactor,
+        scrub_stdio,
+        route_stdout_to_stderr: runtime.json_output,
+    };
+
     let mut cmd = match &step.command {
         StepCommand::Shell(script) => build_shell_command(script),
         StepCommand::Argv { program, args } => {
@@ -185,26 +192,21 @@ pub(super) async fn run_single_step(
                 timeout_ms: step.timeout_ms,
                 shutdown_grace: runtime.shutdown_grace,
                 external_adapters: &runtime.external_adapters,
+                redactor: &runtime.redactor,
+                scrub_stdio,
+                route_stdout_to_stderr: runtime.json_output,
+                step_error_notes: &runtime.step_error_notes,
             };
             return run_adapter_step(name, inputs, &adapter_ctx, cancel_rx).await;
         }
     };
 
-    let scrub_stdio = !job_secret_env.is_empty() || !lock_recover(&runtime.redactor).is_empty();
-    let pipe_stdout = scrub_stdio || runtime.json_output;
-    // Always pipe stderr through the bounded redacted tee so live stderr remains visible to the
-    // user while failed steps retain up to MAX_STEP_STDERR_EXCERPT_BYTES for diagnostics.
     cmd.current_dir(cwd)
         .env(JOB_OUTPUT_ENV, output_path)
         .envs(&merged_env)
         .stdin(Stdio::null())
-        .stdout(if pipe_stdout {
-            Stdio::piped()
-        } else {
-            Stdio::inherit()
-        })
-        .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_redacted_stdio(&mut cmd, &stdio_cfg);
     signal::configure_child_command(&mut cmd);
 
     let mut child = match cmd.spawn() {
@@ -221,17 +223,7 @@ pub(super) async fn run_single_step(
         }
     };
 
-    let route_stdout_to_stderr = runtime.json_output;
-    let stdout_pump = child.stdout.take().map(|out| {
-        let redactor = Arc::clone(&runtime.redactor);
-        tokio::spawn(async move {
-            pump_redacted_stream(out, redactor, route_stdout_to_stderr).await;
-        })
-    });
-    let stderr_pump = child.stderr.take().map(|err| {
-        let redactor = Arc::clone(&runtime.redactor);
-        tokio::spawn(async move { pump_redacted_stream_with_capture(err, redactor).await })
-    });
+    let pumps = attach_redacted_pumps(&mut child, &stdio_cfg);
 
     let wait_step = async {
         tokio::select! {
@@ -265,12 +257,11 @@ pub(super) async fn run_single_step(
         },
         None => wait_step.await,
     };
-    if let Some(handle) = stdout_pump {
-        let _ = handle.await;
-    }
-    let captured_stderr = match stderr_pump {
-        Some(handle) => handle.await.unwrap_or_default(),
-        None => String::new(),
+    let captured_stderr = match outcome {
+        StepRunOutcome::Cancelled | StepRunOutcome::Failed(ProtocolFailureKind::Timeout) => {
+            pumps.finish_after_terminate().await
+        }
+        _ => pumps.finish().await,
     };
     if !matches!(outcome, StepRunOutcome::Passed) && !captured_stderr.trim().is_empty() {
         record_step_error_note(
@@ -588,7 +579,114 @@ pub(super) async fn pump_redacted_chunks<R, F>(
     }
 }
 
-pub(crate) async fn pump_redacted_stream<R: tokio::io::AsyncRead + Unpin>(
+/// Shared policy controlling how a child process's `stdout` and `stderr` are piped, scrubbed
+/// through [`SecretRedactor`], optionally redirected for `--json` mode, and captured for
+/// actionable failure diagnostics.
+pub(crate) struct RedactedStdioConfig<'a> {
+    pub(crate) redactor: &'a Arc<Mutex<SecretRedactor>>,
+    pub(crate) scrub_stdio: bool,
+    pub(crate) route_stdout_to_stderr: bool,
+}
+
+/// Active background pump tasks draining piped child `stdout`/`stderr` through [`SecretRedactor`].
+pub(crate) struct RedactedStdioPumps {
+    stdout: Option<tokio::task::JoinHandle<()>>,
+    stderr: Option<tokio::task::JoinHandle<String>>,
+}
+
+/// Maximum time spent draining piped `stdout`/`stderr` after a child was forcefully terminated
+/// (timeout, cancellation, or protocol violation) so an escaped grandchild cannot hang teardown.
+const TERMINATED_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+impl RedactedStdioPumps {
+    /// Awaits all background stream pumps and returns the bounded redacted `stderr` excerpt.
+    pub(crate) async fn finish(self) -> String {
+        if let Some(handle) = self.stdout {
+            let _ = handle.await;
+        }
+        match self.stderr {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => String::new(),
+        }
+    }
+
+    /// Awaits background stream pumps up to [`TERMINATED_PIPE_DRAIN_TIMEOUT`], aborting any task
+    /// that remains blocked because an escaped grandchild still holds the pipe open.
+    pub(crate) async fn finish_after_terminate(self) -> String {
+        let mut stdout = self.stdout;
+        let mut stderr = self.stderr;
+        let drain = async {
+            if let Some(handle) = stdout.as_mut() {
+                let _ = handle.await;
+            }
+            match stderr.as_mut() {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => String::new(),
+            }
+        };
+        match timeout(TERMINATED_PIPE_DRAIN_TIMEOUT, drain).await {
+            Ok(captured) => captured,
+            Err(_) => {
+                if let Some(handle) = stdout {
+                    handle.abort();
+                }
+                if let Some(handle) = stderr {
+                    handle.abort();
+                }
+                String::new()
+            }
+        }
+    }
+}
+
+/// Configures `cmd`'s `stdout` and `stderr` according to `cfg`: `stdout` stays inherited when
+/// neither secret scrubbing nor `--json` routing is required, while `stderr` is always piped so
+/// live output is redacted and bounded diagnostic excerpts are retained on failure.
+pub(crate) fn configure_redacted_stdio(cmd: &mut Command, cfg: &RedactedStdioConfig<'_>) {
+    cmd.stdout(if cfg.scrub_stdio || cfg.route_stdout_to_stderr {
+        Stdio::piped()
+    } else {
+        Stdio::inherit()
+    })
+    .stderr(Stdio::piped());
+}
+
+/// Spawns redacted background pumps for a child's piped `stdout` (if piped) and `stderr`.
+pub(crate) fn attach_redacted_pumps(
+    child: &mut tokio::process::Child,
+    cfg: &RedactedStdioConfig<'_>,
+) -> RedactedStdioPumps {
+    let route_to_stderr = cfg.route_stdout_to_stderr;
+    let stdout = child.stdout.take().map(|out| {
+        let redactor = Arc::clone(cfg.redactor);
+        tokio::spawn(async move {
+            pump_redacted_stream(out, redactor, route_to_stderr).await;
+        })
+    });
+    let stderr = child.stderr.take().map(|err| {
+        let redactor = Arc::clone(cfg.redactor);
+        tokio::spawn(async move { pump_redacted_stream_with_capture(err, redactor).await })
+    });
+    RedactedStdioPumps { stdout, stderr }
+}
+
+/// Spawns a redacted `stderr` tee+capture pump for an RPC child whose `stdout` carries framed
+/// protocol messages rather than terminal logs.
+pub(crate) fn attach_redacted_stderr_pump(
+    child: &mut tokio::process::Child,
+    redactor: &Arc<Mutex<SecretRedactor>>,
+) -> RedactedStdioPumps {
+    let stderr = child.stderr.take().map(|err| {
+        let redactor = Arc::clone(redactor);
+        tokio::spawn(async move { pump_redacted_stream_with_capture(err, redactor).await })
+    });
+    RedactedStdioPumps {
+        stdout: None,
+        stderr,
+    }
+}
+
+async fn pump_redacted_stream<R: tokio::io::AsyncRead + Unpin>(
     stream: R,
     redactor: Arc<Mutex<SecretRedactor>>,
     to_stderr: bool,
@@ -605,7 +703,7 @@ pub(crate) async fn pump_redacted_stream<R: tokio::io::AsyncRead + Unpin>(
 
 /// Tees a child `stderr` stream to host `stderr` with secret redaction while retaining a bounded
 /// tail of at most [`MAX_STEP_STDERR_EXCERPT_BYTES`] bytes for failure diagnostics.
-pub(crate) async fn pump_redacted_stream_with_capture<R: tokio::io::AsyncRead + Unpin>(
+async fn pump_redacted_stream_with_capture<R: tokio::io::AsyncRead + Unpin>(
     stream: R,
     redactor: Arc<Mutex<SecretRedactor>>,
 ) -> String {
@@ -619,10 +717,16 @@ pub(crate) async fn pump_redacted_stream_with_capture<R: tokio::io::AsyncRead + 
 }
 
 pub(crate) async fn terminate_child(child: &mut tokio::process::Child, grace: Duration) {
+    let pgid = child.id();
     if !grace.is_zero()
         && signal::send_graceful_terminate(child)
         && timeout(grace, child.wait()).await.is_ok()
     {
+        // Reap any orphaned grandchildren left in the child's isolated Unix process group
+        // (e.g. a subshell child still holding inherited stdout/stderr pipes open).
+        if let Some(raw_pid) = pgid {
+            signal::kill_process_group_by_id(raw_pid);
+        }
         return;
     }
     signal::force_kill_tree(child).await;
