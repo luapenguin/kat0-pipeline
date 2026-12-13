@@ -659,17 +659,11 @@ async fn exec_resolves_relative_program_with_working_dir_and_executes_it() {
 
     #[cfg(not(windows))]
     let (script_rel, script_path) = {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let p = tool_dir.join("emit.sh");
-        std_fs::write(
+        crate::test_support::install_executable_script(
             &p,
             "#!/bin/sh\nset -eu\nprintf '%s\\n%s\\n' \"$0\" \"$(pwd)\" > \"$1\"\nprintf 'ok=yes\\n' >> \"$KAT0_PIPELINE_OUTPUT\"\n",
-        )
-        .unwrap();
-        let mut perms = std_fs::metadata(&p).unwrap().permissions();
-        perms.set_mode(0o755);
-        std_fs::set_permissions(&p, perms).unwrap();
+        ).unwrap();
         ("./scripts/emit.sh", p)
     };
     #[cfg(windows)]

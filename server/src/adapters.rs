@@ -38,7 +38,7 @@ use tokio::{
 };
 
 use crate::{
-    confined::{VerifiedExecutable, stage_verified_executable},
+    confined::{VerifiedExecutable, spawn_verified_executable, stage_verified_executable},
     exec::{JOB_OUTPUT_ENV, StepRunOutcome, build_shell_command, terminate_child},
     signal,
     transport::ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
@@ -428,7 +428,7 @@ async fn run_external_adapter(
         .kill_on_drop(true);
     signal::scrub_child_env(&mut cmd);
 
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_verified_executable(&mut cmd).await {
         Ok(child) => child,
         Err(err) => {
             eprintln!("[kat0-pipeline] Failed to spawn external adapter {name:?}: {err}");

@@ -271,8 +271,6 @@ fn preflight_json_redacts_secrets_and_includes_rerun_latest_command() {
 #[cfg(unix)]
 #[tokio::test]
 async fn exec_enforces_strict_digests_and_extracts_only_declared_sandbox_artifacts() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().join("workspace");
     let cas_dir = dir.path().join("cas");
@@ -336,7 +334,7 @@ steps = [{{ id = "run", title = "Build in sandbox", command = ["sh", "-c", "true
     .unwrap();
 
     let fake_oci = dir.path().join("fake-oci.sh");
-    std_fs::write(
+    crate::test_support::install_executable_script(
         &fake_oci,
         r#"#!/bin/sh
 set -eu
@@ -358,7 +356,6 @@ printf 'clean-artifact-payload\n' > "${art_host}/out/result.txt"
 "#,
     )
     .unwrap();
-    std_fs::set_permissions(&fake_oci, std_fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut opts = ExecOptions::with_output(pinned_wf, OutputTarget::FlatDir(report_dir.clone()));
     opts.write_html = false;
@@ -638,15 +635,12 @@ steps = [{{ id = "invoke", title = "Invoke", run = {missing_cmd:?} }}]
     // 3. Real sandbox stderr failure with secret -> triggers `sandbox_runtime_error` with zero leaks.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let fake_docker = dir.path().join("fake-docker-fail.sh");
-        std_fs::write(
+        crate::test_support::install_executable_script(
             &fake_docker,
             "#!/bin/sh\necho \"Cannot connect to the Docker daemon token=$API_KEY\" >&2\nexit 1\n",
         )
         .unwrap();
-        std_fs::set_permissions(&fake_docker, std_fs::Permissions::from_mode(0o755)).unwrap();
 
         let sb_wf = ws.join("sandbox.toml");
         std_fs::write(

@@ -33,7 +33,7 @@ use tokio::{
 use crate::{
     confined::{
         VerifiedExecutable, decode_sha256_hex, resolve_confined_regular_file,
-        stage_verified_executable,
+        spawn_verified_executable, stage_verified_executable,
     },
     exec::{StepRunOutcome, pump_redacted_stream_with_capture, terminate_child},
     signal,
@@ -196,7 +196,7 @@ pub(crate) async fn run_external_sandbox_driver(
         .kill_on_drop(true);
     signal::scrub_child_env(&mut cmd);
 
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_verified_executable(&mut cmd).await {
         Ok(child) => child,
         Err(err) => {
             let msg = format!(
@@ -357,7 +357,7 @@ async fn run_external_cleanup(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     signal::scrub_child_env(&mut cmd);
-    if let Ok(mut child) = cmd.spawn() {
+    if let Ok(mut child) = spawn_verified_executable(&mut cmd).await {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(format!("{line}\n").as_bytes()).await;
             let _ = stdin.shutdown().await;

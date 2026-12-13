@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation & repository hygiene:
   - Standardized feature reference filenames to `docs/FEATURES.md` and `docs/FEATURES.es.md`, documented `MAX_EXPR_AST_DEPTH = 16` (nesting) vs. `MAX_TOKENS = 256` (flat `||`/`&&` chains) in `engine/src/expr.rs` and `docs/PROTOCOL.md`, repaired all internal doc links, added `.playwright-mcp/` to `.gitignore`, and documented `client::mount_report` (`#![warn(missing_docs)]`).
 
+### Fixed
+
+- `kat0-pipeline` (`server`):
+  - Added bounded async retry (`spawn_verified_executable` in `server/src/confined.rs`, up to 6 attempts with exponential backoff `10 → 160 ms`) on `io::ErrorKind::ExecutableFileBusy` (`ETXTBSY`) when spawning workspace-pinned external adapters and external sandbox drivers from freshly staged private `0700` copies, preventing transient `fork`/`execve` descriptor-inheritance races under parallel `exec --workers N` runs and concurrent test suites.
+
 ### Deprecated
 
 - `kat0-pipeline-engine`: Marked `kat0_pipeline_engine::sha256::pbkdf2_hmac_sha256` as `#[deprecated(since = "0.22.0")]` in favor of the `pbkdf2` crate directly, while preserving both the legacy helper and fixed RFC 6070/7914 test vectors as independent compatibility oracles in `store/src/vault.rs`.
