@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -270,6 +270,52 @@ impl LocalCasStore {
             ))
         })?;
         Ok(dest)
+    }
+
+    /// Opens a content-addressed blob after rejecting symlinks and non-regular files, verifies its
+    /// SHA-256 digest in 64 KiB streaming chunks up to the store's single-artifact quota, and
+    /// rewinds the **same open file descriptor** to offset 0 for streaming reads without
+    /// re-opening the path.
+    pub fn open_verified_blob(&self, sha256_hex: &str) -> Result<(fs::File, u64), EngineError> {
+        validate_sha256_hex(sha256_hex)?;
+        let path = self.blob_path(sha256_hex);
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            EngineError::new(format!("Artifact blob {sha256_hex} not accessible: {err}"))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(EngineError::new(format!(
+                "Artifact blob {sha256_hex} is not a regular file"
+            )));
+        }
+        let mut file = fs::File::open(&path).map_err(|err| {
+            EngineError::new(format!("Failed to open artifact blob {sha256_hex}: {err}"))
+        })?;
+        let opened_meta = file.metadata().map_err(|err| {
+            EngineError::new(format!(
+                "Failed to inspect open artifact blob {sha256_hex}: {err}"
+            ))
+        })?;
+        if !opened_meta.is_file() {
+            return Err(EngineError::new(format!(
+                "Artifact blob {sha256_hex} is not a regular file"
+            )));
+        }
+        let (actual, size_bytes) = hash_open_file_bounded(
+            &mut file,
+            &path.display().to_string(),
+            self.quota.max_artifact_bytes,
+        )?;
+        if actual != sha256_hex {
+            return Err(EngineError::new(format!(
+                "Artifact blob integrity mismatch for {sha256_hex} (computed {actual})"
+            )));
+        }
+        file.seek(SeekFrom::Start(0)).map_err(|err| {
+            EngineError::new(format!(
+                "Failed to rewind verified artifact blob {sha256_hex}: {err}"
+            ))
+        })?;
+        Ok((file, size_bytes))
     }
 
     fn blob_path(&self, sha256_hex: &str) -> PathBuf {
@@ -676,32 +722,39 @@ fn encode_sha256_hex(digest: &[u8; 32]) -> String {
 fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, EngineError> {
     let mut file = fs::File::open(path)
         .map_err(|err| EngineError::new(format!("Failed to open {}: {err}", path.display())))?;
+    let (digest, _) = hash_open_file_bounded(&mut file, &path.display().to_string(), max_bytes)?;
+    Ok(digest)
+}
+
+fn hash_open_file_bounded(
+    file: &mut fs::File,
+    label: &str,
+    max_bytes: u64,
+) -> Result<(String, u64), EngineError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; CAS_STREAM_CHUNK_BYTES];
     let mut total: u64 = 0;
     loop {
         let read = file
             .read(&mut buf)
-            .map_err(|err| EngineError::new(format!("Failed to read {}: {err}", path.display())))?;
+            .map_err(|err| EngineError::new(format!("Failed to read {label}: {err}")))?;
         if read == 0 {
             break;
         }
         total = total.saturating_add(read as u64);
         if total > max_bytes {
             return Err(EngineError::new(format!(
-                "File {} exceeds maximum allowed size ({max_bytes} bytes)",
-                path.display()
+                "File {label} exceeds maximum allowed size ({max_bytes} bytes)"
             )));
         }
         let Some(chunk) = buf.get(..read) else {
             return Err(EngineError::new(format!(
-                "Read count {read} exceeded streaming buffer while hashing {}",
-                path.display()
+                "Read count {read} exceeded streaming buffer while hashing {label}"
             )));
         };
         hasher.update(chunk);
     }
-    Ok(encode_sha256_hex(&hasher.finalize()))
+    Ok((encode_sha256_hex(&hasher.finalize()), total))
 }
 
 fn stream_hash_to_staged_file(

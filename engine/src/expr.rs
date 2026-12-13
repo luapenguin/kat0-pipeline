@@ -2,7 +2,7 @@
 
 //! Safe, total, bounded conditional expression DSL (`if` / `when`) for jobs and steps.
 //!
-//! Supported grammar (bounded by [`MAX_EXPR_BYTES`] and [`MAX_EXPR_AST_DEPTH`]):
+//! Supported grammar (bounded by [`MAX_EXPR_BYTES`], [`MAX_EXPR_AST_DEPTH`], and `MAX_TOKENS = 256`):
 //!
 //! - Boolean literals: `true`, `false`
 //! - String literals: `'...'` or `"..."` (supports `\\`, `\'`, `\"`)
@@ -15,6 +15,15 @@
 //!   - `matrix.<KEY>`
 //!   - `event.<KEY>`
 //! - Operators (lowest to highest precedence): `||`, `&&`, `!`, `==`, `!=`, parentheses `(...)`
+//!
+//! # Limit Semantics
+//!
+//! - [`MAX_EXPR_BYTES`] (`1,024`) bounds raw UTF-8 source length before lexing.
+//! - [`MAX_EXPR_AST_DEPTH`] (`16`) bounds **structural nesting depth** — parenthesized groups
+//!   `(...)`, unary negation `!`, and nested right-hand operands — rather than the length of
+//!   flat left-associative `||` / `&&` chains.
+//! - `MAX_TOKENS` (`256`) bounds the total token count, including flat `||` / `&&` chains
+//!   (so workflows with 17+ flat clauses remain valid while parsing stays strictly bounded).
 
 use std::collections::BTreeMap;
 
@@ -25,6 +34,11 @@ use kat0_pipeline_protocol::{
 
 use crate::EngineError;
 
+/// Maximum token count accepted by the conditional expression lexer.
+///
+/// While [`MAX_EXPR_AST_DEPTH`] caps recursive nesting (`(...)`, `!`), `MAX_TOKENS` caps flat
+/// left-associative `||` and `&&` chains so valid multi-clause workflows stay bounded without
+/// rejecting long flat conjunctions/disjunctions.
 const MAX_TOKENS: usize = 256;
 
 /// Evaluation context passed to [`Condition::evaluate`].
@@ -474,6 +488,9 @@ impl<'a> Parser<'a> {
         Ok(next)
     }
 
+    /// Parses left-associative `||` chains. Each iteration checks `depth + 1` against
+    /// [`MAX_EXPR_AST_DEPTH`] for the right-hand operand while flat chain length is bounded by
+    /// `MAX_TOKENS` (`256`) during lexing.
     fn parse_or(&mut self, depth: usize) -> Result<Expr, EngineError> {
         let mut left = self.parse_and(depth)?;
         while matches!(self.peek(), Some(Token::OrOr)) {
@@ -485,6 +502,8 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    /// Parses left-associative `&&` chains. Nesting depth (`(...)` / `!`) is bounded by
+    /// [`MAX_EXPR_AST_DEPTH`], whereas flat chain length is bounded by `MAX_TOKENS` (`256`).
     fn parse_and(&mut self, depth: usize) -> Result<Expr, EngineError> {
         let mut left = self.parse_not(depth)?;
         while matches!(self.peek(), Some(Token::AndAnd)) {

@@ -1,0 +1,1 @@
+{"job_id":"lint","step_id":"fmt","code":"assertion_failed","origin":"new_regression","summary":"Format check failed","probable_cause":"Code formatting differs from rustfmt rules.","suggested_fixes":["Run `cargo fmt --all`."],"rerun_command":"kat0-pipeline exec kat0-pipeline.toml"}

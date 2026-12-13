@@ -717,3 +717,79 @@ async fn rejects_non_utf8_sec_fetch_site_header_on_protected_endpoints() {
 
     server.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn artifact_download_rejects_tampered_blob_with_empty_404_and_streams_multi_chunk_payload() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        LocalCasStore::open(
+            store_dir.path(),
+            kat0_pipeline_engine::ArtifactQuota::default(),
+        )
+        .unwrap(),
+    );
+    // Multi-chunk (> 3 * 64 KiB) deterministic payload verifying streaming across chunk boundaries.
+    let payload: Vec<u8> = (0..(200 * 1024))
+        .map(|idx| b'a' + (idx % 26) as u8)
+        .collect();
+    let desc = store
+        .put_bytes(
+            kat0_pipeline_engine::ArtifactPutRequest {
+                run_id: "run-stream",
+                job_id: "build",
+                name: "multi.bin",
+                original_rel_path: "dist/multi.bin",
+                created_at_ms: 3_000,
+                ttl_secs: None,
+            },
+            &payload,
+        )
+        .unwrap();
+
+    let (_tx, rx) = watch::channel(published(Status::Running, 50));
+    let bundle = Arc::new(Bundle::for_test());
+    let hash = bundle.loader_csp_hash().to_owned();
+    let scoped = RunArtifactStore::new(Arc::clone(&store), "run-stream");
+    let server = LocalServer::start(Some(&hash), move |shutdown| {
+        live_routes_with_artifacts(rx, bundle, shutdown, Some(scoped))
+    })
+    .unwrap();
+
+    // 1. Intact multi-chunk blob streams byte-for-byte with matching Content-Length.
+    let path = format!("/artifacts/{}/multi.bin", desc.sha256);
+    let ok_resp = request(&server, &path).await;
+    let (headers, body) = ok_resp.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200"), "got: {headers}");
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains(&format!("content-length: {}", payload.len())),
+        "missing content-length header: {headers}"
+    );
+    assert_eq!(body.as_bytes(), payload.as_slice());
+
+    // 2. Tamper 1 byte in the on-disk CAS blob: pass-1 SHA-256 verification must fail before any
+    //    body bytes are emitted and respond with HTTP 404 and an empty (0-byte) body.
+    let blob_path = store_dir
+        .path()
+        .join("blobs")
+        .join(&desc.sha256[..2])
+        .join(&desc.sha256);
+    let mut tampered = std::fs::read(&blob_path).unwrap();
+    tampered[0] ^= 0x01;
+    std::fs::write(&blob_path, &tampered).unwrap();
+
+    let tampered_resp = request(&server, &path).await;
+    let (tampered_headers, tampered_body) = tampered_resp.split_once("\r\n\r\n").unwrap();
+    assert!(
+        tampered_headers.starts_with("HTTP/1.1 404"),
+        "expected 404 for tampered blob, got: {tampered_headers}"
+    );
+    assert!(
+        tampered_body.is_empty(),
+        "expected 0-byte body on tampered 404 response, got {} bytes",
+        tampered_body.len()
+    );
+
+    server.close().await.unwrap();
+}

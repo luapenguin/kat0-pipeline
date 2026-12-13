@@ -1,0 +1,8 @@
+schema_version = 1
+title = "Reusable Caller"
+description = "Seed caller invoking a reusable sub-workflow"
+
+[jobs.sub]
+title = "Sub Workflow"
+uses = "./workflows/sub.toml"
+with = { target = "release" }

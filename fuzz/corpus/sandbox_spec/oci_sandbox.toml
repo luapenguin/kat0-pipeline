@@ -1,0 +1,5 @@
+backend = "oci"
+image = "docker.io/library/rust@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+network = "none"
+read_only_workspace = true
+ephemeral = true

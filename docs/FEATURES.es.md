@@ -47,7 +47,7 @@ El binario `kat0-pipeline` ([`server/src/cli/mod.rs`](../server/src/cli/mod.rs))
 
 El crate [`engine/`](../engine/src/lib.rs) es un motor de dominio 100 % puro (cero I/O, cero async/Tokio, `#![forbid(unsafe_code)]`) que proporciona:
 
-### 2.1 Planificación y ejecución DAG ([`engine/src/dag.rs`](../engine/src/dag.rs), [`engine/src/workflow.rs`](../engine/src/workflow.rs))
+### 2.1 Planificación y ejecución DAG ([`engine/src/dag/mod.rs`](../engine/src/dag/mod.rs), [`engine/src/workflow/mod.rs`](../engine/src/workflow/mod.rs))
 - **Validación y orden topológico:** detección de ciclos y dependencias duplicadas o inexistentes mediante el algoritmo de Kahn preservando el orden de declaración en empates.
 - **Agrupación automática en etapas/columnas:** programación dinámica de profundidad máxima (`layer[j] = max(layer[dep] + 1)`) garantizando que toda dependencia quede en una columna estrictamente anterior.
 - **Planificador (`DagScheduler`):** maneja concurrencia global (`workers`), concurrencia por grupo de matriz (`matrix.max_parallel`), cascada de skips en punto fijo, `fail_fast` global y por grupo de matriz, cancelación y reintentos sin perder consistencia de estados.
@@ -83,7 +83,7 @@ El crate [`engine/`](../engine/src/lib.rs) es un motor de dominio 100 % puro (ce
 - **Análisis de impacto por rutas ([`engine/src/impact.rs`](../engine/src/impact.rs)):** `--changed-since <git-ref>` filtra jobs mediante globs `paths` / `paths_ignore` usando DP en tiempo lineal (inmune a ReDoS/backtracking catastrófico) y expande la clausura transitiva de `needs`.
 - **Rerun de fallos ([`engine/src/rerun.rs`](../engine/src/rerun.rs)):** `--rerun-failed <snapshot|latest>` selecciona solo jobs/cases fallidos, cancelados o recién añadidos, sus `needs` transitivos y jobs `always()` afectados.
 
-### 2.6 Linter estático de portabilidad ([`engine/src/workflow.rs`](../engine/src/workflow.rs))
+### 2.6 Linter estático de portabilidad ([`engine/src/workflow/mod.rs`](../engine/src/workflow/mod.rs))
 Audita automáticamente jobs nativos (omitiendo los herméticos en sandbox) y reporta problemas accionables:
 - `output_shell_redirection`: redirecciones de shell hacia `$KAT0_PIPELINE_OUTPUT` / `%KAT0_PIPELINE_OUTPUT%`.
 - `posix_shell_construct`: sintaxis POSIX no portable (`if [`, `[[ `, `export `, `$(`, `set -e`, `rm -rf`, `chmod`, `sh -c`, etc.).
@@ -91,7 +91,7 @@ Audita automáticamente jobs nativos (omitiendo los herméticos en sandbox) y re
 - `shell_binary_invocation`: comandos `command = [...]` que invocan directamente `sh`, `bash`, `zsh`, `dash`, `cmd.exe`, `powershell` o `pwsh`.
 
 ### 2.7 Ingesta de reportes externos y exportación a CI
-- **Ingesta ([`engine/src/ingest.rs`](../engine/src/ingest.rs)):** convierte hasta `4 MiB` de reportes de `cargo-nextest`/`libtest`, **JUnit XML** (scanner XML 1.0 sin dependencias con defensa anti-XXE rechazando `<!DOCTYPE` y `<!ENTITY`), `pytest` JSON y `vitest`/`jest` JSON en eventos NDJSON v3 monotónicos con clasificación de `FailureKind` y metadatos de ubicación para diagnóstico.
+- **Ingesta ([`engine/src/ingest/mod.rs`](../engine/src/ingest/mod.rs)):** convierte hasta `4 MiB` de reportes de `cargo-nextest`/`libtest`, **JUnit XML** (scanner XML 1.0 sin dependencias con defensa anti-XXE rechazando `<!DOCTYPE` y `<!ENTITY`), `pytest` JSON y `vitest`/`jest` JSON en eventos NDJSON v3 monotónicos con clasificación de `FailureKind` y metadatos de ubicación para diagnóstico.
 - **Exportación a CI ([`engine/src/ci_export/`](../engine/src/ci_export/mod.rs)):** genera workflows finos para **GitHub Actions** y **GitLab CI**, con configuración declarativa de triggers de GitHub Actions (`[ci.github.triggers]` para `push`, `pull_request` con `branches`/`types` y `workflow_dispatch`) y concurrencia (`[ci.github.concurrency]` con `enabled`, `group` opcional con valor por defecto `${{ github.workflow }}-${{ github.ref }}` y `cancel_in_progress`), soporte multi-OS (`linux`, `macos`, `windows`), descarga verificada por SHA-256 (`sha256sum`, `shasum -a 256`, `Get-FileHash`), propagación automática de `--strict-digests`, verificación opcional de portabilidad, sharding + merge de artefactos y detección de drift (`--check`).
 - **Plantillas `init`:** `rust`, `playwright-e2e`, `monorepo-shard-merge` y `ephemeral-sandbox`.
 
@@ -128,7 +128,7 @@ Audita automáticamente jobs nativos (omitiendo los herméticos en sandbox) y re
 - Carga y descarga entre jobs (`artifacts.upload` / `artifacts.download`) con TTL (`retention_days`), verificación SHA-256 en cada lectura, idempotencia en reintentos, protección contra symlinks/escape de workspace/clobber, cuotas estrictas (`64 MiB`/artefacto, `256 MiB`/run) y recolección de basura (`prune_expired`).
 - En modo live HTTP, los artefactos se descargan de forma segura en `GET /artifacts/{sha256}/{filename}` con `Content-Type: application/octet-stream` y `Content-Disposition: attachment`.
 
-### 4.2 Historial SQLite WAL embebido ([`store/src/history.rs`](../store/src/history.rs), [`engine/src/history.rs`](../engine/src/history.rs))
+### 4.2 Historial SQLite WAL embebido ([`store/src/history/mod.rs`](../store/src/history/mod.rs), [`engine/src/history.rs`](../engine/src/history.rs))
 - Base de datos embebida (`rusqlite` en modo `WAL`, `foreign_keys = ON`, permisos `0600`) con migraciones versionadas (esquema v3).
 - Registra ejecuciones, jobs (incluyendo proveniencia `static`/`dynamic` + `parent_job_id` + `payload_sha256`), casos, artefactos y auditoría de secretos (solo nombres y proveedor, jamás valores).
 - Permite listar, inspeccionar, calcular `diff` (regresiones, arreglos y deltas de duración), podar historial + snapshots + CAS, alimentar duraciones al sharding LPT, aportar contexto histórico al diagnóstico y resolver `--rerun-failed latest`.
@@ -146,7 +146,7 @@ Audita automáticamente jobs nativos (omitiendo los herméticos en sandbox) y re
 - **Resolución con mínimo privilegio:** `ChainedSecretProvider` encadena `EncryptedVaultProvider` y `EnvAllowlistProvider`, resolviendo únicamente los secretos declarados por cada job y generando auditoría por nombre.
 - **Redacción automática:** `SecretRedactor` / `Redactor` enmascara secretos registrados ordenados *longest-first* (evitando fugas parciales de subcadenas), y `redact_common_credentials` enmascara credenciales en URLs (`scheme://user:pass@host`) y cabeceras `Bearer <token>`. Se aplica a stdout/stderr en tiempo real, errores, outputs de jobs, JUnit XML, diagnósticos y resúmenes JSON.
 
-### 4.5 Motor de diagnóstico accionable ([`engine/src/diagnostics.rs`](../engine/src/diagnostics.rs))
+### 4.5 Motor de diagnóstico accionable ([`engine/src/diagnostics/mod.rs`](../engine/src/diagnostics/mod.rs))
 - Correlaciona fallos tipados, extractos redactados de `stderr`, historial SQLite, metadata de sandboxes y resultados del linter de portabilidad.
 - **9 reglas deterministas ordenadas:** `port_in_use`, `digest_mismatch`, `sandbox_runtime_error`, `non_portable_shell`, `missing_binary`, `step_timeout`, `startup_failure`, `assertion_failed` y `execution_failed`.
 - **Clasificación de origen (`FailureOrigin`):** `NewRegression`, `KnownFlaky`, `PersistentFailure`, `EnvironmentIssue`.
@@ -183,7 +183,7 @@ Compilado a `wasm32-unknown-unknown` (CSR puro, `opt-level = "z"`, LTO) y embebi
 ### 6.2 `kat0-pipeline-reporter` ([`reporter/src/`](../reporter/src/lib.rs))
 - **`Reporter`, `JobReporter` y `CaseReporter`:** emiten eventos NDJSON v3 por IPC local privado (Unix socket / Windows Named Pipe) con backpressure acotado, degradación automática a modo standalone si no hay orquestador, RAII `ScopeGuard` ante cancelación, `TickGuard`, combinadores asíncronos (`join`, `within`, `retry`, `with_cleanup`) y persistencia atómica `SnapshotFile`.
 - **`FixtureRegistry` ([`reporter/src/fixtures.rs`](../reporter/src/fixtures.rs)):** inyección de dependencias asíncrona con 4 scopes jerárquicos (`Run -> Worker -> Job -> Case`), ordenación topológica, teardown estricto en orden LIFO y rollback automático ante fallos de inicialización.
-- **`PipelineHarness` ([`reporter/src/harness.rs`](../reporter/src/harness.rs)):** framework completo para construir binarios de pruebas en Rust (`Prepare -> DAG Test Jobs/Cases -> Checks -> Cleanup garantizado`), con CLI integrado (`--filter`, `--list`, `--fail-fast`, `--workers`, `--retries`, `--shard`, `--shard-strategy`, `--shard-timings`, `--rerun-failed`, `--report-dir`) y soporte de matrices.
+- **`PipelineHarness` ([`reporter/src/harness/mod.rs`](../reporter/src/harness/mod.rs)):** framework completo para construir binarios de pruebas en Rust (`Prepare -> DAG Test Jobs/Cases -> Checks -> Cleanup garantizado`), con CLI integrado (`--filter`, `--list`, `--fail-fast`, `--workers`, `--retries`, `--shard`, `--shard-strategy`, `--shard-timings`, `--rerun-failed`, `--report-dir`) y soporte de matrices.
 
 ### 6.3 `kat0-pipeline-playwright` ([`playwright/src/`](../playwright/src/lib.rs))
 - **`PlaywrightAdapter`:** implementación de `StepAdapter` para Firefox, Chromium y WebKit con validación estricta de URL (`http://`/`https://`) y timeouts.
@@ -197,8 +197,8 @@ Compilado a `wasm32-unknown-unknown` (CSR puro, `opt-level = "z"`, LTO) y embebi
 
 ### Controles de seguridad implementados en código
 - **Cero `unsafe` y cero panics recuperables:** `#![forbid(unsafe_code)]` en todo el workspace (manejo de señales y grupos de procesos Unix vía `rustix::process`); `unwrap`/`expect`/`dbg!`/`todo!`/`unimplemented!` prohibidos por lints del workspace.
-- **IPC local privado ([`server/src/ipc.rs`](../server/src/ipc.rs)):** Unix socket dentro de directorio `0700` con verificación de UID (`peer_cred()`); Windows Named Pipe con `first_pipe_instance(true)` y `reject_remote_clients(true)`; tope de 32 conexiones concurrentes y lectura acotada por línea.
-- **HTTP/SSE endurecido solo en loopback ([`server/src/http.rs`](../server/src/http.rs), [`server/src/sse.rs`](../server/src/sse.rs)):** enlace exclusivo a `127.0.0.1` en puerto efímero; validación exacta de cabecera `Host` (`421` contra DNS rebinding); rechazo `403` si `Sec-Fetch-Site` no es `same-origin`/`none` en `/events`, `/snapshot` y `/artifacts/`; cabeceras `CSP` (con hash SHA-256 del loader, sin `script-src 'unsafe-inline'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`; límite de 8 clientes SSE concurrentes.
+- **IPC local privado ([`server/src/transport/ipc.rs`](../server/src/transport/ipc.rs)):** Unix socket dentro de directorio `0700` con verificación de UID (`peer_cred()`); Windows Named Pipe con `first_pipe_instance(true)` y `reject_remote_clients(true)`; tope de 32 conexiones concurrentes y lectura acotada por línea.
+- **HTTP/SSE endurecido solo en loopback ([`server/src/transport/http/mod.rs`](../server/src/transport/http/mod.rs), [`server/src/transport/sse.rs`](../server/src/transport/sse.rs)):** enlace exclusivo a `127.0.0.1` en puerto efímero; validación exacta de cabecera `Host` (`421` contra DNS rebinding); rechazo `403` si `Sec-Fetch-Site` no es `same-origin`/`none` en `/events`, `/snapshot` y `/artifacts/`; cabeceras `CSP` (con hash SHA-256 del loader, sin `script-src 'unsafe-inline'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`; límite de 8 clientes SSE concurrentes.
 - **Escape y publicación atómica:** escape de `<` como `\u003c` en `<script id="run-data">`; allowlist estricta MIME en adjuntos (`image/png`, `image/webp`, `image/jpeg`, `text/plain`, `application/json`; nunca HTML/SVG/JS); escritura atómica con archivo temporal + `sync_all()` + `persist_noclobber` para HTML, snapshots, JUnit, blobs CAS y workflows; verificación SHA-256 en lockfiles, adaptadores externos, drivers de sandbox, imágenes `.sif` y lecturas CAS.
 
 ### Variables de entorno soportadas

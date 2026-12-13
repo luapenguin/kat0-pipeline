@@ -1,0 +1,1 @@
+{"schema_version":1,"adapter":"http-check","job_id":"verify","step_id":"ping","inputs":{"url":"http://127.0.0.1:8080/health"},"capabilities":["network_http"]}

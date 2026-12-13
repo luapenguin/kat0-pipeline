@@ -1,0 +1,4 @@
+{"type":"suite","event":"started","test_count":1}
+{"type":"test","event":"started","name":"protocol::tests::round_trip"}
+{"type":"test","event":"ok","name":"protocol::tests::round_trip","exec_time":0.012}
+{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0,"exec_time":0.015}

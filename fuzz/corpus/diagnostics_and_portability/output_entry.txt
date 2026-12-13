@@ -1,0 +1,2 @@
+BUILD_SHA=deadbeef
+thread 'main' panicked at engine/src/expr.rs:42:5: unexpected token

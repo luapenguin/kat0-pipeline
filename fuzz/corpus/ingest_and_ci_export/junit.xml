@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="unit" tests="2" failures="1" time="0.125">
+    <testcase classname="auth" name="login_ok" time="0.050"/>
+    <testcase classname="auth" name="login_expired" time="0.075">
+      <failure message="expected 401" type="assertion">assertion failed</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
