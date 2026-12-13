@@ -40,13 +40,35 @@ pub(super) fn init_artifact_store(
     }
 }
 
-pub(super) fn download_job_artifacts(
+pub(super) async fn download_job_artifacts(
     job: &CompiledJob,
-    runtime: &JobRuntimeContext,
+    runtime: &Arc<JobRuntimeContext>,
 ) -> Result<(), ProtocolFailureKind> {
     if job.artifacts.download.is_empty() {
         return Ok(());
     }
+    let job_owned = job.clone();
+    let runtime_owned = Arc::clone(runtime);
+    tokio::task::spawn_blocking(move || download_job_artifacts_sync(&job_owned, &runtime_owned))
+        .await
+        .map_err(|err| {
+            let msg = format!("Artifact download task failed for job {:?}: {err}", job.id);
+            eprintln!("[kat0-pipeline] {msg}");
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                &job.id,
+                None,
+                &msg,
+            );
+            ProtocolFailureKind::Startup
+        })?
+}
+
+fn download_job_artifacts_sync(
+    job: &CompiledJob,
+    runtime: &JobRuntimeContext,
+) -> Result<(), ProtocolFailureKind> {
     let Some(store) = runtime.artifact_store.as_ref() else {
         let msg = format!(
             "Job {:?} requires artifacts but no CAS store is initialized",
@@ -143,14 +165,40 @@ pub(super) fn download_job_artifacts(
     Ok(())
 }
 
-pub(super) fn upload_job_artifacts(
+pub(super) async fn upload_job_artifacts(
     job: &CompiledJob,
     artifacts_dir: Option<&Path>,
-    runtime: &JobRuntimeContext,
+    runtime: &Arc<JobRuntimeContext>,
 ) -> Result<(), ProtocolFailureKind> {
     if job.artifacts.upload.is_empty() {
         return Ok(());
     }
+    let job_owned = job.clone();
+    let artifacts_dir_owned = artifacts_dir.map(Path::to_path_buf);
+    let runtime_owned = Arc::clone(runtime);
+    tokio::task::spawn_blocking(move || {
+        upload_job_artifacts_sync(&job_owned, artifacts_dir_owned.as_deref(), &runtime_owned)
+    })
+    .await
+    .map_err(|err| {
+        let msg = format!("Artifact upload task failed for job {:?}: {err}", job.id);
+        eprintln!("[kat0-pipeline] {msg}");
+        record_step_error_note(
+            &runtime.step_error_notes,
+            &runtime.redactor,
+            &job.id,
+            None,
+            &msg,
+        );
+        ProtocolFailureKind::Execution
+    })?
+}
+
+fn upload_job_artifacts_sync(
+    job: &CompiledJob,
+    artifacts_dir: Option<&Path>,
+    runtime: &JobRuntimeContext,
+) -> Result<(), ProtocolFailureKind> {
     let Some(store) = runtime.artifact_store.as_ref() else {
         let msg = format!(
             "Job {:?} declares artifact uploads but no CAS store is initialized",

@@ -64,21 +64,23 @@ impl HistoryStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, EngineError> {
         let path = path.into();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|err| {
-                EngineError::new(format!(
-                    "Failed to create history database directory {}: {err}",
-                    parent.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
-                    EngineError::new(format!(
-                        "Failed to enforce 0700 permissions on history directory {}: {err}",
-                        parent.display()
-                    ))
-                })?;
+            crate::fs_util::create_dir_all_restricted(parent, "history database")?;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(EngineError::new(format!(
+                        "History database path {} must be a regular file (symlinks rejected)",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(EngineError::new(format!(
+                    "Failed to inspect history database path {}: {err}",
+                    path.display()
+                )));
             }
         }
         let store = Self { path };

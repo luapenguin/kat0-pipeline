@@ -188,9 +188,11 @@ pub struct SandboxDriverRequest {
     pub ephemeral: bool,
     /// Host workspace root mounted at `/workspace`.
     pub workspace_host_path: String,
-    /// Private `0700` host output directory mounted at `/kat0-out`.
+    /// Host output exchange subdirectory (`0777` on Unix inside a private `0700` parent directory)
+    /// mounted at `/kat0-out`.
     pub output_host_dir: String,
-    /// Private `0700` host artifact staging directory mounted at `/kat0-artifacts`.
+    /// Host artifact staging exchange subdirectory (`0777` on Unix inside a private `0700` parent
+    /// directory) mounted at `/kat0-artifacts`.
     pub artifacts_host_dir: String,
     /// Optional validated repository-relative working subdirectory.
     #[serde(default, skip_serializing_if = "Option::is_none")]

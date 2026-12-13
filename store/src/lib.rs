@@ -39,6 +39,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod fs_util;
+
 pub mod cas;
 pub mod history;
 pub mod vault;

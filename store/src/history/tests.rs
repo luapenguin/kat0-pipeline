@@ -382,3 +382,77 @@ fn prune_handles_keep_last_max_age_ties_and_null_snapshot_paths() {
             .is_empty()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn history_open_preserves_preexisting_parent_mode_and_rejects_symlink_db() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing_parent = dir.path().join("repo");
+    std::fs::create_dir(&existing_parent).unwrap();
+    std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Opening history.db inside an existing directory preserves the parent's 0755 mode.
+    let db_path = existing_parent.join("history.db");
+    let _store = HistoryStore::open(&db_path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&existing_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "HistoryStore::open must never chmod pre-existing parent directories"
+    );
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 2. Newly created subdirectories receive 0700 while keeping the existing parent at 0755.
+    let nested_db = existing_parent.join(".kat0/hist/history.db");
+    let _nested = HistoryStore::open(&nested_db).unwrap();
+    assert_eq!(
+        std::fs::metadata(&existing_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert_eq!(
+        std::fs::metadata(existing_parent.join(".kat0"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(existing_parent.join(".kat0/hist"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    // 3. Symlink at history.db must be rejected before Connection::open or chmod 0600.
+    let outside = dir.path().join("outside_target.txt");
+    std::fs::write(&outside, "untouched").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let link_db = existing_parent.join("symlink.db");
+    symlink(&outside, &link_db).unwrap();
+
+    let err = HistoryStore::open(&link_db).unwrap_err();
+    assert!(
+        err.to_string().contains("symlink"),
+        "expected symlink rejection error, got: {err}"
+    );
+    assert_eq!(
+        std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "target file permissions must remain untouched when symlink is rejected"
+    );
+}

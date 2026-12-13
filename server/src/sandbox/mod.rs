@@ -106,12 +106,15 @@ impl SandboxRunner for ProcessSandboxRunner {
 
             // Verify Apptainer `.sif` image confinement, reject symlinks, and check SHA-256 before spawn.
             if let Some((rel_sif_path, expected_hex)) = &plan.verify_sif_sha256 {
-                match verify_and_resolve_sif(
-                    ctx.workspace_root,
-                    rel_sif_path,
-                    expected_hex.as_deref(),
-                ) {
-                    Ok(canonical_sif) => {
+                let ws_root = ctx.workspace_root.to_path_buf();
+                let rel_owned = rel_sif_path.clone();
+                let expected_owned = expected_hex.clone();
+                match tokio::task::spawn_blocking(move || {
+                    verify_and_resolve_sif(&ws_root, &rel_owned, expected_owned.as_deref())
+                })
+                .await
+                {
+                    Ok(Ok(canonical_sif)) => {
                         let Some(sif_utf8) = canonical_sif.to_str() else {
                             let msg = format!(
                                 "Apptainer .sif path is not valid UTF-8: {}",
@@ -128,8 +131,14 @@ impl SandboxRunner for ProcessSandboxRunner {
                             *slot = sif_utf8.to_owned();
                         }
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         let msg = format!("Sandbox .sif verification failed: {err}");
+                        eprintln!("[kat0-pipeline] {msg}");
+                        store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+                        return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+                    }
+                    Err(err) => {
+                        let msg = format!("Sandbox .sif verification task failed: {err}");
                         eprintln!("[kat0-pipeline] {msg}");
                         store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
                         return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
