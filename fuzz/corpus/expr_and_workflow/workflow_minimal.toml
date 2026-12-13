@@ -1,0 +1,23 @@
+schema_version = 1
+title = "Fuzz Minimal Workflow"
+description = "Seed workflow exercising DAG, condition, matrix, and retry parsing"
+workers = 2
+fail_fast = true
+
+[jobs.build]
+title = "Build"
+stage = "Build"
+steps = [
+  { id = "compile", title = "Compile", command = ["cargo", "check"] },
+]
+
+[jobs.test]
+title = "Test"
+stage = "Verify"
+needs = ["build"]
+if = "success() && env.CI != 'skip'"
+retries = 1
+matrix = { os = ["linux", "macos"] }
+steps = [
+  { id = "unit", title = "Unit tests", command = ["cargo", "test"] },
+]

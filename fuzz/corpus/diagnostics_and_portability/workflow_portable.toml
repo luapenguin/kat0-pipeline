@@ -1,0 +1,11 @@
+schema_version = 1
+title = "Diagnostics Seed"
+description = "Seed workflow exercising portability checks and failure diagnostics"
+
+[jobs.lint]
+title = "Lint"
+stage = "Quality"
+steps = [
+  { id = "fmt", title = "Format", command = ["cargo", "fmt", "--check"] },
+  { id = "shell", title = "Shell check", run = "echo ok" },
+]

@@ -4,8 +4,7 @@
 **Versión base:** `0.17.2`
 **Documentos relacionados:**
 - Decisiones estables y modelo de amenazas: [`docs/release-design.md`](./release-design.md)
-- Plan de trabajo por etapas: [`docs/plan-kat0-pilepile-releases.md`](./plan-kat0-pilepile-releases.md)
-- Borrador histórico de referencia: [`docs/archive/mejoras-kat0-pipeline-release-v7.md`](./archive/mejoras-kat0-pipeline-release-v7.md)
+- Guía de adopción en repositorios de terceros: [`docs/RELEASE-ADOPTION.md`](./RELEASE-ADOPTION.md)
 
 ---
 

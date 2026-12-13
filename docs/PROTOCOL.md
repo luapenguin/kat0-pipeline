@@ -71,7 +71,7 @@ All wire limits are enforced by `kat0-pipeline-protocol` (`protocol/src/limits.r
 | `MAX_ATTACHMENT_MIME_BYTES` | `64` | Allowlisted attachment MIME type (`image/png`, `image/webp`, `image/jpeg`, `text/plain`, `application/json`) |
 | `MAX_RETRIES_PER_ITEM` | `10` | Maximum retry attempts after attempt 1 (`attempt` in `1..=11`) |
 | `MAX_EXPR_BYTES` | `1,024` | Conditional expression source length (`if` / `when`) |
-| `MAX_EXPR_AST_DEPTH` | `16` | Maximum AST nesting depth for conditional expressions |
+| `MAX_EXPR_AST_DEPTH` | `16` | Maximum AST nesting depth (`(...)`, `!`, nested operands) for conditional expressions; flat left-associative `\|\|` / `&&` chains are bounded by the lexer's `MAX_TOKENS = 256` limit |
 | `MAX_JOB_OUTPUTS` | `64` | Maximum `KEY=VALUE` output entries recorded per job |
 | `MAX_OUTPUT_VALUE_BYTES` | `4,096` | Maximum UTF-8 byte length of a single job output value |
 | `MAX_WORKFLOW_BYTES` | `256 KiB` | Maximum declarative TOML/JSON workflow document size |

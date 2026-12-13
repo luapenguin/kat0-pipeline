@@ -47,7 +47,7 @@ The `kat0-pipeline` binary ([`server/src/cli/mod.rs`](../server/src/cli/mod.rs))
 
 The [`engine/`](../engine/src/lib.rs) crate is a 100% pure domain engine (zero I/O, zero async/Tokio, `#![forbid(unsafe_code)]`) providing:
 
-### 2.1 DAG Planning and Execution ([`engine/src/dag.rs`](../engine/src/dag.rs), [`engine/src/workflow.rs`](../engine/src/workflow.rs))
+### 2.1 DAG Planning and Execution ([`engine/src/dag/mod.rs`](../engine/src/dag/mod.rs), [`engine/src/workflow/mod.rs`](../engine/src/workflow/mod.rs))
 - **Validation and topological ordering:** detects cycles and duplicate or missing dependencies using Kahn's algorithm while preserving declaration order on ties.
 - **Automatic stage/column layering:** longest-path depth dynamic programming (`layer[j] = max(layer[dep] + 1)`) ensuring every dependency sits in a strictly earlier column.
 - **Scheduler (`DagScheduler`):** manages global concurrency (`workers`), per-matrix-group concurrency (`matrix.max_parallel`), fixed-point skip cascades, global and matrix-level `fail_fast`, cancellation, and retries while preserving state consistency.
@@ -83,7 +83,7 @@ The [`engine/`](../engine/src/lib.rs) crate is a 100% pure domain engine (zero I
 - **Path-based impact analysis ([`engine/src/impact.rs`](../engine/src/impact.rs)):** `--changed-since <git-ref>` filters jobs via `paths` / `paths_ignore` globs using linear-time DP (immune to ReDoS/catastrophic backtracking) and expands transitive `needs`.
 - **Failed-task rerun ([`engine/src/rerun.rs`](../engine/src/rerun.rs)):** `--rerun-failed <snapshot|latest>` selects only failed, cancelled, or newly added jobs/cases, their transitive `needs`, and affected `always()` jobs.
 
-### 2.6 Static Portability Linter ([`engine/src/workflow.rs`](../engine/src/workflow.rs))
+### 2.6 Static Portability Linter ([`engine/src/workflow/mod.rs`](../engine/src/workflow/mod.rs))
 Automatically audits native jobs (skipping hermetic sandboxed jobs) and flags actionable issues:
 - `output_shell_redirection`: shell redirections targeting `$KAT0_PIPELINE_OUTPUT` / `%KAT0_PIPELINE_OUTPUT%`.
 - `posix_shell_construct`: non-portable POSIX syntax (`if [`, `[[ `, `export `, `$(`, `set -e`, `rm -rf`, `chmod`, `sh -c`, etc.).
@@ -91,7 +91,7 @@ Automatically audits native jobs (skipping hermetic sandboxed jobs) and flags ac
 - `shell_binary_invocation`: `command = [...]` steps invoking `sh`, `bash`, `zsh`, `dash`, `cmd.exe`, `powershell`, or `pwsh` directly.
 
 ### 2.7 External Report Ingestion and CI Export
-- **Ingestion ([`engine/src/ingest.rs`](../engine/src/ingest.rs)):** converts up to `4 MiB` of reports from `cargo-nextest`/`libtest`, **JUnit XML** (zero-dependency XML 1.0 scanner with anti-XXE defense rejecting `<!DOCTYPE` and `<!ENTITY`), `pytest` JSON, and `vitest`/`jest` JSON into monotonic NDJSON v3 streams with `FailureKind` classification and source location metadata for diagnostics.
+- **Ingestion ([`engine/src/ingest/mod.rs`](../engine/src/ingest/mod.rs)):** converts up to `4 MiB` of reports from `cargo-nextest`/`libtest`, **JUnit XML** (zero-dependency XML 1.0 scanner with anti-XXE defense rejecting `<!DOCTYPE` and `<!ENTITY`), `pytest` JSON, and `vitest`/`jest` JSON into monotonic NDJSON v3 streams with `FailureKind` classification and source location metadata for diagnostics.
 - **CI export ([`engine/src/ci_export/`](../engine/src/ci_export/mod.rs)):** generates thin workflows for **GitHub Actions** and **GitLab CI**, supporting declarative GitHub Actions triggers (`[ci.github.triggers]` for `push`, `pull_request` with `branches`/`types`, and `workflow_dispatch`) and workflow concurrency (`[ci.github.concurrency]` with `enabled`, optional `group` defaulting to `${{ github.workflow }}-${{ github.ref }}`, and `cancel_in_progress`), multi-OS matrices (`linux`, `macos`, `windows`), SHA-256-verified binary downloads (`sha256sum`, `shasum -a 256`, `Get-FileHash`), automatic `--strict-digests` propagation, optional portability checks, sharding + artifact merging, and drift checks (`--check`).
 - **`init` templates:** `rust`, `playwright-e2e`, `monorepo-shard-merge`, and `ephemeral-sandbox`.
 
@@ -128,7 +128,7 @@ Automatically audits native jobs (skipping hermetic sandboxed jobs) and flags ac
 - Cross-job `artifacts.upload` / `artifacts.download` with TTL (`retention_days`), SHA-256 verification on every read, idempotent retries, symlink/workspace-escape/clobber protection, strict quotas (`64 MiB`/artifact, `256 MiB`/run), and garbage collection (`prune_expired`).
 - In live HTTP mode, artifacts are safely downloadable via `GET /artifacts/{sha256}/{filename}` with `Content-Type: application/octet-stream` and `Content-Disposition: attachment`.
 
-### 4.2 Embedded SQLite WAL Run History ([`store/src/history.rs`](../store/src/history.rs), [`engine/src/history.rs`](../engine/src/history.rs))
+### 4.2 Embedded SQLite WAL Run History ([`store/src/history/mod.rs`](../store/src/history/mod.rs), [`engine/src/history.rs`](../engine/src/history.rs))
 - Embedded database (`rusqlite` in `WAL` mode, `foreign_keys = ON`, `0600` file permissions) with versioned migrations (schema v3).
 - Records runs, jobs (including `static`/`dynamic` provenance + `parent_job_id` + `payload_sha256`), cases, artifacts, and secret access audits (names and provider only, never values).
 - Supports listing, inspection, `diff` (regressions, fixes, and duration deltas), pruning DB rows + orphaned snapshots + expired CAS blobs, feeding historical timings to LPT sharding, supplying historical context to diagnostics, and resolving `--rerun-failed latest`.
@@ -146,7 +146,7 @@ Automatically audits native jobs (skipping hermetic sandboxed jobs) and flags ac
 - **Least-privilege resolution:** `ChainedSecretProvider` chains `EncryptedVaultProvider` and `EnvAllowlistProvider`, resolving only secrets explicitly declared by each job and emitting name-only audit records.
 - **Automatic redaction:** `SecretRedactor` / `Redactor` masks registered secrets sorted *longest-first* (preventing partial substring leaks), and `redact_common_credentials` masks URL userinfo (`scheme://user:pass@host`) and `Bearer <token>` headers. Applied to streaming stdout/stderr, errors, job outputs, JUnit XML, diagnostics, and JSON summaries.
 
-### 4.5 Actionable Diagnostics Engine ([`engine/src/diagnostics.rs`](../engine/src/diagnostics.rs))
+### 4.5 Actionable Diagnostics Engine ([`engine/src/diagnostics/mod.rs`](../engine/src/diagnostics/mod.rs))
 - Correlates typed failures, redacted `stderr` excerpts, SQLite history, sandbox metadata, and portability linter findings.
 - **9 ordered deterministic rules:** `port_in_use`, `digest_mismatch`, `sandbox_runtime_error`, `non_portable_shell`, `missing_binary`, `step_timeout`, `startup_failure`, `assertion_failed`, and `execution_failed`.
 - **Origin classification (`FailureOrigin`):** `NewRegression`, `KnownFlaky`, `PersistentFailure`, `EnvironmentIssue`.
@@ -183,7 +183,7 @@ Compiled to `wasm32-unknown-unknown` (pure CSR, `opt-level = "z"`, LTO) and embe
 ### 6.2 `kat0-pipeline-reporter` ([`reporter/src/`](../reporter/src/lib.rs))
 - **`Reporter`, `JobReporter`, and `CaseReporter`:** stream NDJSON v3 events over private local IPC (Unix socket / Windows Named Pipe) with bounded backpressure, automatic fallback to standalone mode when no orchestrator is present, cancellation-safe RAII `ScopeGuard`, `TickGuard`, async combinators (`join`, `within`, `retry`, `with_cleanup`), and atomic `SnapshotFile` persistence.
 - **`FixtureRegistry` ([`reporter/src/fixtures.rs`](../reporter/src/fixtures.rs)):** async dependency injection with 4 hierarchical scopes (`Run -> Worker -> Job -> Case`), topological ordering, strict LIFO teardown, and automatic rollback on mid-chain setup failures.
-- **`PipelineHarness` ([`reporter/src/harness.rs`](../reporter/src/harness.rs)):** full lifecycle framework for Rust test binaries (`Prepare -> DAG Test Jobs/Cases -> Checks -> Guaranteed Cleanup`) with built-in CLI parsing (`--filter`, `--list`, `--fail-fast`, `--workers`, `--retries`, `--shard`, `--shard-strategy`, `--shard-timings`, `--rerun-failed`, `--report-dir`) and matrix support.
+- **`PipelineHarness` ([`reporter/src/harness/mod.rs`](../reporter/src/harness/mod.rs)):** full lifecycle framework for Rust test binaries (`Prepare -> DAG Test Jobs/Cases -> Checks -> Guaranteed Cleanup`) with built-in CLI parsing (`--filter`, `--list`, `--fail-fast`, `--workers`, `--retries`, `--shard`, `--shard-strategy`, `--shard-timings`, `--rerun-failed`, `--report-dir`) and matrix support.
 
 ### 6.3 `kat0-pipeline-playwright` ([`playwright/src/`](../playwright/src/lib.rs))
 - **`PlaywrightAdapter`:** `StepAdapter` implementation for Firefox, Chromium, and WebKit with strict `http://`/`https://` URL validation and timeouts.
@@ -197,8 +197,8 @@ Compiled to `wasm32-unknown-unknown` (pure CSR, `opt-level = "z"`, LTO) and embe
 
 ### Built-In Security Controls
 - **Zero `unsafe` and zero recoverable panics:** `#![forbid(unsafe_code)]` workspace-wide (Unix signals and process groups handled safely via `rustix::process`); `unwrap`/`expect`/`dbg!`/`todo!`/`unimplemented!` denied via workspace lints.
-- **Private local IPC ([`server/src/ipc.rs`](../server/src/ipc.rs)):** Unix domain socket inside a `0700` directory with UID verification (`peer_cred()`); Windows Named Pipe with `first_pipe_instance(true)` and `reject_remote_clients(true)`; max 32 concurrent connections and bounded per-line reads.
-- **Hardened loopback-only HTTP/SSE ([`server/src/http.rs`](../server/src/http.rs), [`server/src/sse.rs`](../server/src/sse.rs)):** binds exclusively to `127.0.0.1` on an ephemeral port; exact `Host` header verification (`421` anti-DNS-rebinding); rejects `Sec-Fetch-Site` values other than `same-origin`/`none` with `403` on `/events`, `/snapshot`, and `/artifacts/`; sends strict security headers (`CSP` with loader SHA-256 hash and no `script-src 'unsafe-inline'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`); caps concurrent SSE clients at 8.
+- **Private local IPC ([`server/src/transport/ipc.rs`](../server/src/transport/ipc.rs)):** Unix domain socket inside a `0700` directory with UID verification (`peer_cred()`); Windows Named Pipe with `first_pipe_instance(true)` and `reject_remote_clients(true)`; max 32 concurrent connections and bounded per-line reads.
+- **Hardened loopback-only HTTP/SSE ([`server/src/transport/http/mod.rs`](../server/src/transport/http/mod.rs), [`server/src/transport/sse.rs`](../server/src/transport/sse.rs)):** binds exclusively to `127.0.0.1` on an ephemeral port; exact `Host` header verification (`421` anti-DNS-rebinding); rejects `Sec-Fetch-Site` values other than `same-origin`/`none` with `403` on `/events`, `/snapshot`, and `/artifacts/`; sends strict security headers (`CSP` with loader SHA-256 hash and no `script-src 'unsafe-inline'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`); caps concurrent SSE clients at 8.
 - **Safe escaping and atomic publishing:** escapes `<` as `\u003c` inside `<script id="run-data">`; strict attachment MIME allowlist (`image/png`, `image/webp`, `image/jpeg`, `text/plain`, `application/json`; never HTML/SVG/JS); atomic writes via temp file + `sync_all()` + `persist_noclobber` for HTML, snapshots, JUnit, CAS blobs, and workflows; SHA-256 verification for lockfiles, external adapters, sandbox drivers, `.sif` images, and CAS reads.
 
 ### Supported Environment Variables

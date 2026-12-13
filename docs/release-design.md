@@ -4,8 +4,7 @@
 **Versión base:** `0.17.2`
 **Documentos relacionados:**
 - Especificación técnica viva: [`docs/release-spec.md`](./release-spec.md)
-- Plan de trabajo por etapas: [`docs/plan-kat0-pilepile-releases.md`](./plan-kat0-pilepile-releases.md)
-- Borrador histórico de referencia: [`docs/archive/mejoras-kat0-pipeline-release-v7.md`](./archive/mejoras-kat0-pipeline-release-v7.md)
+- Guía de adopción en repositorios de terceros: [`docs/RELEASE-ADOPTION.md`](./RELEASE-ADOPTION.md)
 
 > Este documento recoge las **decisiones estables**, principios de ingeniería, modelo de amenazas y alternativas descartadas. Los esquemas, contratos de rutas, TOML de workflows y detalles que evolucionan con el código viven en [`docs/release-spec.md`](./release-spec.md).
 

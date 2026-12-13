@@ -2,3 +2,4 @@ target/
 fuzz/target/
 fuzz/artifacts/
 .delta/
+.playwright-mcp/

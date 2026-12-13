@@ -1,0 +1,1 @@
+success() && (env.CI == 'true' || !failure()) && matrix.os != 'windows'

@@ -15,7 +15,7 @@ Live terminal and browser pipeline runner, NDJSON v3 event protocol, and standal
 - **Composable Rust & Playwright SDKs:** Embed `kat0-pipeline-protocol`, `kat0-pipeline-engine`, `kat0-pipeline-reporter` (`Reporter`, scoped `FixtureRegistry`, `PipelineHarness`), and optional `kat0-pipeline-playwright` (browser/context/page/storage fixtures and automatic `with_trace_on_failure` traces/screenshots) — or stream NDJSON v3 over IPC from any language.
 - **Security by Design:** Workspace-wide `#![forbid(unsafe_code)]`, zero recoverable panics in production, `#[serde(deny_unknown_fields)]`, private IPC (`0700` + `peer_cred()` / Windows Named Pipe `reject_remote_clients`), hardened loopback HTTP/SSE (`Host` anti-DNS-rebinding, `Sec-Fetch-Site` anti-CSRF, SHA-256 CSP), atomic `sync_all` + `persist_noclobber` publishing, and 9 `libfuzzer` targets.
 
-See the [Full Feature Reference](docs/FEATURES-English.md) for the complete breakdown of all 16 CLI subcommands, workflow capabilities, storage/security controls, environment variables, and workspace tooling.
+See the [Full Feature Reference](docs/FEATURES.md) ([Español](docs/FEATURES.es.md)) for the complete breakdown of all 16 CLI subcommands, workflow capabilities, storage/security controls, environment variables, and workspace tooling.
 
 ## Workspace layout
 
@@ -31,7 +31,7 @@ This workspace contains nine crates sharing a single `Cargo.lock` and producing 
 - [`xtask`](xtask/src/main.rs) (`publish = false`): reproducible build and SHA-256 verification of the embedded panel assets under [`server/assets/`](server/assets/), workspace policy checks (`check-policy`), and local 6-stage CI mirror (`ci`).
 - [`e2e`](e2e/README.md) (`kat0-pipeline-e2e`, `publish = false`): Firefox browser verification suite (`pipeline_viewer`) for offline reports, live SSE updates, live dynamic expansion redraw, diagnostic cards, and orchestrated `run`.
 
-See also: [Full Feature Reference](docs/FEATURES-English.md), [Release Adoption Guide](docs/RELEASE-ADOPTION.md), [Wire Protocol Specification](docs/PROTOCOL.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
+See also: [Full Feature Reference](docs/FEATURES.md) ([Español](docs/FEATURES.es.md)), [Release Adoption Guide](docs/RELEASE-ADOPTION.md), [Wire Protocol Specification](docs/PROTOCOL.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
 
 ## Installing the CLI
 

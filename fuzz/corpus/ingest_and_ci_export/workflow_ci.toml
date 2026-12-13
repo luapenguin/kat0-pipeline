@@ -1,0 +1,16 @@
+schema_version = 1
+title = "CI Export Seed"
+description = "Seed workflow exercising CI and release YAML export"
+
+[ci.github.triggers]
+push = true
+pull_request = { branches = ["main"] }
+workflow_dispatch = true
+
+[jobs.verify]
+title = "Verify"
+stage = "Quality"
+paths = ["Cargo.toml", "src/**/*.rs"]
+steps = [
+  { id = "check", title = "Check", command = ["cargo", "check", "--locked"] },
+]
