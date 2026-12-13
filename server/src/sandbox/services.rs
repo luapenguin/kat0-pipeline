@@ -23,7 +23,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::signal;
+use crate::{exec::scrub_with_redactor, signal};
 
 use super::CLEANUP_TIMEOUT;
 
@@ -127,20 +127,24 @@ impl Drop for ActiveJobServices {
         for cmd_plan in self.teardown_commands.iter().rev() {
             let program = self.resolve_program(&cmd_plan.program);
             if cmd_plan.args.len() == 3 && cmd_plan.args[0] == "rm" && cmd_plan.args[1] == "-f" {
-                let _ = std::process::Command::new(&program)
+                let mut kill_cmd = std::process::Command::new(&program);
+                kill_cmd
                     .args(["kill", &cmd_plan.args[2]])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                    .stderr(Stdio::null());
+                signal::scrub_std_child_env(&mut kill_cmd);
+                let _ = kill_cmd.status();
             }
-            let _ = std::process::Command::new(&program)
+            let mut teardown_cmd = std::process::Command::new(&program);
+            teardown_cmd
                 .args(&cmd_plan.args)
                 .envs(&cmd_plan.env)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                .stderr(Stdio::null());
+            signal::scrub_std_child_env(&mut teardown_cmd);
+            let _ = teardown_cmd.status();
         }
         self.cleaned_up = true;
     }
@@ -186,7 +190,7 @@ async fn start_job_services_impl(
     let plan = ServiceLifecyclePlan::build(run_id, job_id, services, job_sandbox, strict_digests)
         .map_err(|err| ServiceStartError::Failed {
         kind: ProtocolFailureKind::Startup,
-        message: scrub_text(redactor, &format!("Invalid service lifecycle plan: {err}")),
+        message: scrub_with_redactor(redactor, &format!("Invalid service lifecycle plan: {err}")),
     })?;
 
     if *cancel_rx.borrow() {
@@ -226,7 +230,7 @@ async fn start_job_services_impl(
             });
         }
         Ok(out) => {
-            let msg = scrub_text(
+            let msg = scrub_with_redactor(
                 redactor,
                 &format!(
                     "Failed to create ephemeral service network {:?} ({}): {}",
@@ -267,7 +271,7 @@ async fn start_job_services_impl(
         {
             Ok(out) if out.success => {}
             Ok(out) => {
-                let msg = scrub_text(
+                let msg = scrub_with_redactor(
                     redactor,
                     &format!(
                         "Failed to start service {:?} ({}): {}",
@@ -308,7 +312,7 @@ async fn start_job_services_impl(
                         published_ports.insert(*container_port, host_port);
                     }
                     None => {
-                        let msg = scrub_text(
+                        let msg = scrub_with_redactor(
                             redactor,
                             &format!(
                                 "Failed to parse published host port for service {:?} port {container_port} from {:?}",
@@ -324,7 +328,7 @@ async fn start_job_services_impl(
                     }
                 },
                 Ok(out) => {
-                    let msg = scrub_text(
+                    let msg = scrub_with_redactor(
                         redactor,
                         &format!(
                             "Failed to query published port {container_port} for service {:?}: {}",
@@ -453,7 +457,7 @@ async fn await_service_ready(
         if now >= deadline {
             return Err(ServiceStartError::Failed {
                 kind: ProtocolFailureKind::Timeout,
-                message: scrub_text(
+                message: scrub_with_redactor(
                     redactor,
                     &format!(
                         "Service {:?} failed to become ready within {}ms",
@@ -563,20 +567,13 @@ fn map_cmd_err(
         CmdExecError::Cancelled => ServiceStartError::Cancelled,
         CmdExecError::Timeout => ServiceStartError::Failed {
             kind: ProtocolFailureKind::Timeout,
-            message: scrub_text(redactor, &format!("Timed out trying to {action}")),
+            message: scrub_with_redactor(redactor, &format!("Timed out trying to {action}")),
         },
         CmdExecError::Spawn(detail) => ServiceStartError::Failed {
             kind: ProtocolFailureKind::Startup,
-            message: scrub_text(redactor, &format!("Failed to {action}: {detail}")),
+            message: scrub_with_redactor(redactor, &format!("Failed to {action}: {detail}")),
         },
     }
-}
-
-fn scrub_text(redactor: &Arc<Mutex<SecretRedactor>>, raw: &str) -> String {
-    redactor
-        .lock()
-        .map(|guard| guard.redact(raw))
-        .unwrap_or_else(|_| raw.to_owned())
 }
 
 #[cfg(test)]

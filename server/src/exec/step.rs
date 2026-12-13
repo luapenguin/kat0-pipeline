@@ -7,6 +7,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fs as std_fs,
+    io::Read as _,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -22,7 +23,6 @@ use kat0_pipeline_protocol::{
     model::FailureKind as ProtocolFailureKind,
 };
 use tokio::{
-    fs,
     io::{AsyncBufReadExt as _, BufReader},
     process::Command,
     sync::watch,
@@ -37,7 +37,7 @@ use crate::{
 
 use super::{
     JOB_OUTPUT_ENV, JobRuntimeContext,
-    diagnostics::{record_step_error_note, scrub_with_redactor, truncate_tail_utf8},
+    diagnostics::{lock_recover, record_step_error_note, scrub_with_redactor, truncate_tail_utf8},
 };
 
 pub(crate) enum StepRunOutcome {
@@ -183,7 +183,7 @@ pub(super) async fn run_single_step(
         }
     };
 
-    let scrub_stdio = !job_secret_env.is_empty();
+    let scrub_stdio = !job_secret_env.is_empty() || !lock_recover(&runtime.redactor).is_empty();
     let pipe_stdout = scrub_stdio || runtime.json_output;
     // Always pipe stderr through the bounded redacted tee so live stderr remains visible to the
     // user while failed steps retain up to MAX_STEP_STDERR_EXCERPT_BYTES for diagnostics.
@@ -520,10 +520,14 @@ pub(super) async fn read_job_outputs(
     path: &Path,
 ) -> Result<BTreeMap<String, String>, std::io::Error> {
     let max_bytes = MAX_JOB_OUTPUTS.saturating_mul(MAX_OUTPUT_VALUE_BYTES + 128);
-    let raw = fs::read_to_string(path).await?;
-    if raw.len() > max_bytes {
+    let owned_path = path.to_path_buf();
+    let Some(raw) =
+        tokio::task::spawn_blocking(move || read_bounded_regular_file(&owned_path, max_bytes))
+            .await
+            .map_err(std::io::Error::other)??
+    else {
         return Ok(BTreeMap::new());
-    }
+    };
     let mut outputs = BTreeMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -548,4 +552,53 @@ pub(super) async fn read_job_outputs(
         }
     }
     Ok(outputs)
+}
+
+/// Reads `path` into a UTF-8 string without following symlinks, without blocking on FIFOs/devices,
+/// and without allocating more than `max_bytes + 1` bytes. Returns `Ok(None)` when the file
+/// exceeds `max_bytes`.
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<String>, std::io::Error> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let stat = fstat(&fd).map_err(std::io::Error::from)?;
+        if !FileType::from_raw_mode(stat.st_mode).is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Refusing to read non-regular job output file",
+            ));
+        }
+        std_fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std_fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Refusing to read symlink or non-regular job output file",
+            ));
+        }
+        std_fs::File::open(path)?
+    };
+
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Ok(None);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }

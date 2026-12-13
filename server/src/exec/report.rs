@@ -199,14 +199,14 @@ pub(super) async fn publish_run_outputs(ctx: PublishContext<'_>) -> RunResult {
 }
 
 pub(super) fn detect_git_metadata(workspace_root: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
         .arg(workspace_root)
         .args(args)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::signal::scrub_std_child_env(&mut cmd);
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }

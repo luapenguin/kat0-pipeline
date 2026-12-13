@@ -36,6 +36,7 @@ use kat0_pipeline_protocol::{
 };
 use kat0_pipeline_store::{
     ChainedSecretProvider, EncryptedVaultProvider, EnvAllowlistProvider, HistoryStore,
+    VAULT_KEY_ENV,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -59,13 +60,14 @@ use crate::{
 
 use self::{
     artifacts::init_artifact_store,
-    diagnostics::{StepErrorNotes, build_exec_diagnostic_context, scrub_with_redactor},
+    diagnostics::{StepErrorNotes, build_exec_diagnostic_context, lock_recover},
     job::{JobRuntimeContext, spawn_job_attempt},
     report::{PublishContext, detect_git_metadata, publish_run_outputs},
     workflow::{resolve_changed_paths, resolve_rerun_selection, resolve_shard_exclusions},
 };
 
 pub(crate) use self::{
+    diagnostics::scrub_with_redactor,
     step::{
         StepRunOutcome, build_shell_command, pump_redacted_stream,
         pump_redacted_stream_with_capture, terminate_child,
@@ -221,16 +223,26 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
         )
         .collect();
     let mut secret_chain = ChainedSecretProvider::new();
+    let mut initial_redactor = SecretRedactor::new();
     if let Some(vault_path) = &options.vault_path {
         let vault = match &options.vault_key {
-            Some(key) => EncryptedVaultProvider::open(vault_path, key.clone())?,
-            None => EncryptedVaultProvider::open_from_env(vault_path)?,
+            Some(key) => {
+                initial_redactor.register(key);
+                EncryptedVaultProvider::open(vault_path, key.clone())?
+            }
+            None => {
+                let vault = EncryptedVaultProvider::open_from_env(vault_path)?;
+                if let Ok(raw_key) = std::env::var(VAULT_KEY_ENV) {
+                    initial_redactor.register(&SecretString::new(raw_key));
+                }
+                vault
+            }
         };
         secret_chain.push(Box::new(vault));
     }
     secret_chain.push(Box::new(EnvAllowlistProvider::new(all_declared_secrets)?));
     let secret_provider = Arc::new(secret_chain);
-    let redactor = Arc::new(Mutex::new(SecretRedactor::new()));
+    let redactor = Arc::new(Mutex::new(initial_redactor));
     let secret_audits = Arc::new(Mutex::new(Vec::<SecretAuditRecord>::new()));
     let recorded_artifacts = Arc::new(Mutex::new(Vec::<ArtifactDescriptor>::new()));
     let step_error_notes = Arc::new(Mutex::new(StepErrorNotes::new()));
@@ -270,6 +282,7 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
     let mut vars = workflow.vars.clone();
     vars.extend(options.vars_override.clone());
     let mut env_ctx: BTreeMap<String, String> = std::env::vars().collect();
+    env_ctx.remove(VAULT_KEY_ENV);
     env_ctx.extend(workflow.env.clone());
 
     let bundle = match options.bundle {
@@ -597,9 +610,9 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
             emitter.state.failures(),
             &diag_ctx,
         );
-        let redacted_hints = match redactor.lock() {
-            Ok(guard) => redact_diagnostics(&raw_hints, &guard),
-            Err(_) => redact_diagnostics(&raw_hints, &SecretRedactor::new()),
+        let redacted_hints = {
+            let guard = lock_recover(&redactor);
+            redact_diagnostics(&raw_hints, &guard)
         };
         let _ = emitter.state.attach_diagnostics(redacted_hints);
     }

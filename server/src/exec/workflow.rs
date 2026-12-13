@@ -400,8 +400,8 @@ pub(super) async fn resolve_changed_paths(
         return Err(format!("Invalid --changed-since Git ref {git_ref:?}").into());
     }
 
-    let output = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(workspace_root)
         .args([
             "diff",
@@ -413,7 +413,9 @@ pub(super) async fn resolve_changed_paths(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::signal::scrub_child_env(&mut cmd);
+    let output = cmd
         .output()
         .await
         .map_err(|err| format!("Failed to run `git diff` for --changed-since: {err}"))?;

@@ -5,7 +5,8 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    fs as std_fs,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -13,6 +14,7 @@ use std::{
 use kat0_pipeline_engine::{
     ArtifactDescriptor, CompiledJob, EvalContext, ExternalAdapterConfig,
     ExternalSandboxDriverConfig, JobOutcome, SecretAuditRecord, SecretRedactor,
+    validate_safe_rel_path,
 };
 use kat0_pipeline_protocol::{
     model::{FailureKind as ProtocolFailureKind, SkipReason},
@@ -34,7 +36,7 @@ use super::{
     WorkerMsg,
     artifacts::{download_job_artifacts, upload_job_artifacts},
     current_unix_ms,
-    diagnostics::{StepErrorNotes, record_step_error_note, scrub_with_redactor},
+    diagnostics::{StepErrorNotes, lock_recover, record_step_error_note, scrub_with_redactor},
     elapsed_since,
     step::{StepRunOutcome, read_job_outputs, run_sandboxed_step, run_single_step},
 };
@@ -104,11 +106,28 @@ async fn run_compiled_job(
     let output_path = output_dir_path.join("output.env");
 
     let cwd = match &job.working_dir {
-        Some(rel) => runtime.workspace_root.join(rel),
+        Some(rel) => match resolve_job_working_dir(&runtime.workspace_root, rel) {
+            Ok(dir) => dir,
+            Err(err) => {
+                let msg = scrub_with_redactor(&runtime.redactor, &err);
+                eprintln!(
+                    "[kat0-pipeline] Invalid working_dir for job {:?}: {msg}",
+                    job.id
+                );
+                record_step_error_note(
+                    &runtime.step_error_notes,
+                    &runtime.redactor,
+                    &job.id,
+                    None,
+                    &msg,
+                );
+                return JobOutcome::failed(ProtocolFailureKind::Startup);
+            }
+        },
         None => runtime.workspace_root.clone(),
     };
 
-    if let Err(kind) = download_job_artifacts(job, &cwd, runtime) {
+    if let Err(kind) = download_job_artifacts(job, runtime) {
         return JobOutcome::failed(kind);
     }
 
@@ -120,7 +139,8 @@ async fn run_compiled_job(
             .resolve_for_job(&job.id, &job.allowed_secrets, now_ms)
         {
             Ok((resolved, audits)) => {
-                if let Ok(mut guard) = runtime.redactor.lock() {
+                {
+                    let mut guard = lock_recover(&runtime.redactor);
                     for secret in resolved.values() {
                         guard.register(secret);
                     }
@@ -332,7 +352,7 @@ async fn run_compiled_job(
         return outcome;
     }
 
-    if let Err(kind) = upload_job_artifacts(job, &cwd, artifacts_dir_path.as_deref(), runtime) {
+    if let Err(kind) = upload_job_artifacts(job, artifacts_dir_path.as_deref(), runtime) {
         return JobOutcome::failed(kind);
     }
 
@@ -342,4 +362,37 @@ async fn run_compiled_job(
         .map(|(k, v)| (k, scrub_with_redactor(&runtime.redactor, &v)))
         .collect();
     JobOutcome::passed().with_outputs(outputs)
+}
+
+/// Resolves a job's relative POSIX `working_dir` inside `workspace_root`, rejecting any symlink
+/// segment, non-directory target, or canonical escape outside `workspace_root`.
+pub(super) fn resolve_job_working_dir(workspace_root: &Path, rel: &str) -> Result<PathBuf, String> {
+    validate_safe_rel_path(rel, "working_dir").map_err(|err| err.to_string())?;
+    let canonical_root = std_fs::canonicalize(workspace_root).map_err(|err| {
+        format!(
+            "Failed to canonicalize workspace root {}: {err}",
+            workspace_root.display()
+        )
+    })?;
+    let mut current = workspace_root.to_path_buf();
+    for segment in rel.split('/') {
+        current.push(segment);
+        let meta = std_fs::symlink_metadata(&current).map_err(|err| {
+            format!("Job working_dir {rel:?} is not accessible at {segment:?}: {err}")
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Job working_dir {rel:?} must not traverse or point to a symlink"
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!("Job working_dir {rel:?} must be a directory"));
+        }
+    }
+    let canonical_cwd = std_fs::canonicalize(&current)
+        .map_err(|err| format!("Failed to canonicalize working_dir {rel:?}: {err}"))?;
+    if !canonical_cwd.starts_with(&canonical_root) {
+        return Err(format!("Job working_dir {rel:?} escapes workspace root"));
+    }
+    Ok(current)
 }
