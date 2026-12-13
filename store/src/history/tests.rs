@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::thread;
+use std::{collections::BTreeMap, thread};
 
-use kat0_pipeline_engine::analyze_flaky_history;
-use kat0_pipeline_protocol::model::{Case, CaseState, Column, Definition, Job, JobState, Row};
+use kat0_pipeline_engine::{HistoryFilter, SecretAuditRecord, analyze_flaky_history};
+use kat0_pipeline_protocol::model::{
+    Case, CaseState, Column, Definition, Job, JobOrigin, JobState, Row, Snapshot,
+};
 
 use super::*;
 

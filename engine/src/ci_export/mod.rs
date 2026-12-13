@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 mod config;
 pub mod github;
 pub mod gitlab;
+mod release_config;
 pub mod release_layout;
 
 pub use config::{

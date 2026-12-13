@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::path::PathBuf;
+
 use kat0_pipeline_protocol::{
     builder::PipelineBuilder,
     model::{FailureKind, Status},
     v2::validate_snapshot,
-    v3::decode_line,
+    v3::{RunOutcome, TerminalStatus, decode_line},
 };
 use tokio::{
     io::{AsyncBufReadExt as _, BufReader},
     task::JoinSet,
 };
 
-use crate::error::TypedFailure;
+use crate::error::{BoxError, TypedFailure, classify_error};
 
 use super::*;
 
