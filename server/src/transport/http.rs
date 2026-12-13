@@ -672,10 +672,15 @@ mod tests {
         fs::write(&path, bytes).await.unwrap();
         let initial = wire::decode(bytes).unwrap();
         let bundle = Arc::new(Bundle::for_test());
+        let mut shutdown_observer = None;
         let server = LocalServer::start(Some(bundle.loader_csp_hash()), |shutdown| {
+            shutdown_observer = Some(shutdown.clone());
             file_routes(path.clone(), initial.clone(), Arc::clone(&bundle), shutdown)
         })
         .unwrap();
+        let shutdown_observer = shutdown_observer.expect("builder should receive ShutdownSignal");
+        assert!(!shutdown_observer.is_triggered());
+        assert!(Arc::strong_count(&bundle) >= 2);
         assert!(server.origin().starts_with("http://127.0.0.1:"));
 
         let response = request(&server, "/").await;
@@ -789,9 +794,12 @@ mod tests {
         );
         replace(&path, &doc).await;
         assert_eq!(read().await, doc["snapshot"]);
-        let address = server.origin().strip_prefix("http://").unwrap().to_owned();
         server.close().await.unwrap();
-        assert!(TcpStream::connect(address).await.is_err());
+        // Verify deterministic teardown (ShutdownSignal triggered + Router/FileState dropped with
+        // TcpListener) without probing the freed ephemeral port, which another parallel test can
+        // rebind immediately.
+        assert!(shutdown_observer.is_triggered());
+        assert_eq!(Arc::strong_count(&bundle), 1);
     }
 
     #[tokio::test]
