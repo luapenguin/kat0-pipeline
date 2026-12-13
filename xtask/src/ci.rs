@@ -3,7 +3,6 @@
 //! Local pre-push CI runner mirroring the 6 verification jobs in `.github/workflows/ci.yml`.
 
 use std::{
-    error::Error,
     ffi::OsStr,
     fmt, fs,
     path::{Path, PathBuf},
@@ -11,9 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{panel, policy};
-
-type TaskResult<T = ()> = Result<T, Box<dyn Error>>;
+use crate::{TaskResult, panel, policy};
 
 const MSRV_CORE: &str = "1.89.0";
 const MSRV_PLAYWRIGHT: &str = "1.95.0";

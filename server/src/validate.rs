@@ -11,7 +11,7 @@ use tokio::fs;
 use crate::RunResult;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FailureKind {
+pub(crate) enum ValidationFailureKind {
     Startup,
     Assertion,
     Timeout,
@@ -21,7 +21,7 @@ pub(crate) enum FailureKind {
     ReportCheck,
 }
 
-impl FailureKind {
+impl ValidationFailureKind {
     fn label(self) -> &'static str {
         match self {
             Self::Startup => "Startup failure",
@@ -44,7 +44,7 @@ pub(crate) enum FailureSite {
 
 #[derive(Debug)]
 pub(crate) struct Failure {
-    pub(crate) kind: FailureKind,
+    pub(crate) kind: ValidationFailureKind,
     pub(crate) site: FailureSite,
     pub(crate) cause: Box<dyn Error + Send + Sync>,
 }
@@ -134,11 +134,11 @@ pub(crate) async fn run<'a>(
 
 async fn check_report(path: &Path, saved: RunResult) -> Result<(), Failure> {
     let (kind, cause) = match saved {
-        Err(cause) => (FailureKind::ReportWrite, cause),
+        Err(cause) => (ValidationFailureKind::ReportWrite, cause),
         Ok(()) => match fs::metadata(path).await {
             Ok(metadata) if metadata.is_file() && metadata.len() > 0 => return Ok(()),
             Ok(_) => (
-                FailureKind::ReportCheck,
+                ValidationFailureKind::ReportCheck,
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Expected a non-empty regular file",
@@ -146,9 +146,9 @@ async fn check_report(path: &Path, saved: RunResult) -> Result<(), Failure> {
                 .into(),
             ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (FailureKind::ReportMissing, error.into())
+                (ValidationFailureKind::ReportMissing, error.into())
             }
-            Err(error) => (FailureKind::ReportCheck, error.into()),
+            Err(error) => (ValidationFailureKind::ReportCheck, error.into()),
         },
     };
     Err(Failure {
@@ -170,10 +170,13 @@ mod tests {
         for (path, kind) in [
             (
                 scratch.path().join("missing.html"),
-                FailureKind::ReportMissing,
+                ValidationFailureKind::ReportMissing,
             ),
-            (empty, FailureKind::ReportCheck),
-            (scratch.path().to_owned(), FailureKind::ReportCheck),
+            (empty, ValidationFailureKind::ReportCheck),
+            (
+                scratch.path().to_owned(),
+                ValidationFailureKind::ReportCheck,
+            ),
         ] {
             let validation = run(Vec::new(), &path, Ok(())).await;
             assert!(validation.report_path.is_none());

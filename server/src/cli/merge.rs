@@ -11,7 +11,7 @@ use crate::{
     junit,
     prepare::{OutputTarget, prepare_output, validate_flat_output_dir},
     runner::write_snapshot_atomic,
-    validate::{self, Failure, FailureKind, FailureSite},
+    validate::{self, Failure, FailureSite, ValidationFailureKind},
     wire,
 };
 
@@ -148,12 +148,12 @@ async fn execute_with_bundle(command: MergeCommand, bundle: Option<Bundle>) -> R
     let mut failures = Vec::new();
     match merged.status {
         Status::Failed => failures.push(Failure {
-            kind: FailureKind::Execution,
+            kind: ValidationFailureKind::Execution,
             site: FailureSite::Run,
             cause: "Merged shard snapshots contain failures".into(),
         }),
         Status::Cancelled => failures.push(Failure {
-            kind: FailureKind::Execution,
+            kind: ValidationFailureKind::Execution,
             site: FailureSite::Run,
             cause: "Merged shard snapshots contain cancelled runs".into(),
         }),
@@ -162,7 +162,7 @@ async fn execute_with_bundle(command: MergeCommand, bundle: Option<Bundle>) -> R
 
     if let Err(error) = write_snapshot_atomic(&snapshot_path, &merged).await {
         failures.push(Failure {
-            kind: FailureKind::ReportWrite,
+            kind: ValidationFailureKind::ReportWrite,
             site: FailureSite::Report(snapshot_path.clone()),
             cause: error,
         });
@@ -171,7 +171,7 @@ async fn execute_with_bundle(command: MergeCommand, bundle: Option<Bundle>) -> R
         let xml = junit::render(&merged, &[]);
         if let Err(error) = junit::write_atomic(junit_path, &xml).await {
             failures.push(Failure {
-                kind: FailureKind::ReportWrite,
+                kind: ValidationFailureKind::ReportWrite,
                 site: FailureSite::Report(junit_path.clone()),
                 cause: error,
             });

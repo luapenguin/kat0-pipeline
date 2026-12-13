@@ -6,6 +6,7 @@ use kat0_pipeline_protocol::limits::{
     MAX_RELEASE_CROSS_APT_PACKAGES, MAX_RELEASE_TARGETS,
 };
 
+use super::release_config::validate_debian_package_name;
 use super::*;
 
 fn minimal_workflow_toml(extra_sections: &str) -> String {
@@ -851,10 +852,6 @@ archive = "tar.gz"
     assert!(bad_wf.compile().is_err());
 
     // Layout path formatters.
-    assert_eq!(
-        release_layout::release_build_report_dir("x86_64-unknown-linux-gnu"),
-        "target/kat0-release/reports/build-x86_64-unknown-linux-gnu"
-    );
     let archive =
         release_layout::release_archive_filename("v0.17.2", "x86_64-pc-windows-msvc", "zip");
     assert_eq!(archive, "kat0-pipeline-v0.17.2-x86_64-pc-windows-msvc.zip");

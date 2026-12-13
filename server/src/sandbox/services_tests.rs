@@ -22,8 +22,6 @@ fn parses_docker_and_podman_published_port_outputs() {
 #[tokio::test]
 async fn service_manager_starts_probes_readiness_and_tears_down_zero_orphans_on_ok_fail_timeout_and_cancel()
  {
-    use std::os::unix::fs::PermissionsExt as _;
-
     // Bind a real ephemeral loopback TCP listener to exercise real TCP readiness probing.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_port = listener.local_addr().unwrap().port();
@@ -66,8 +64,7 @@ async fn service_manager_starts_probes_readiness_and_tears_down_zero_orphans_on_
          exit 0\n",
         log_file.display()
     );
-    fs::write(&fake_cli, script).unwrap();
-    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::install_executable_script(&fake_cli, &script).unwrap();
 
     let redactor = Arc::new(Mutex::new({
         let mut r = SecretRedactor::new();
@@ -230,9 +227,9 @@ async fn service_manager_starts_probes_readiness_and_tears_down_zero_orphans_on_
 
     // 3. Readiness timeout tears down container AND network.
     let fake_timeout_cli = dir.path().join("fake-timeout-oci.sh");
-    fs::write(
+    crate::test_support::install_executable_script(
         &fake_timeout_cli,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              printf '%s\\n' \"$*\" >> '{}'\n\
              if [ \"$1\" = \"exec\" ]; then exit 1; fi\n\
@@ -242,7 +239,6 @@ async fn service_manager_starts_probes_readiness_and_tears_down_zero_orphans_on_
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_timeout_cli, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(&log_file, "").unwrap();
 
     let mut services_timeout = BTreeMap::new();

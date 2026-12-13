@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    error::Error,
     fs,
     io::Write as _,
     path::{Path, PathBuf, absolute},
@@ -10,6 +9,8 @@ use std::{
 
 use kat0_pipeline_engine::sha256;
 use serde::{Deserialize, Serialize};
+
+use crate::TaskResult;
 
 const BUILD_CMD: &str = "cargo leptos build --release --frontend-only --cargo-locked";
 const OUTPUT_NAME: &str = "kat0-pipeline";
@@ -20,8 +21,6 @@ const PANEL_CSS: &str = "report.css";
 const MANIFEST_FILE: &str = "manifest.json";
 /// Keep embedded panel assets well below crates.io's 10 MiB compressed package limit.
 const MAX_TOTAL_ASSET_BYTES: usize = 5 * 1024 * 1024;
-
-type TaskResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

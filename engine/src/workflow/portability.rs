@@ -60,11 +60,6 @@ impl CompiledWorkflow {
     }
 }
 
-/// Runs [`CompiledWorkflow::check_portability`] as a free function for ergonomic Layer 1 imports.
-pub fn check_portability(workflow: &CompiledWorkflow) -> Vec<PortabilityIssue> {
-    workflow.check_portability()
-}
-
 fn lint_step_command(
     job_id: &str,
     step_id: &str,

@@ -79,15 +79,13 @@ pub use artifact::{
     validate_sha256_hex,
 };
 pub use ci_export::{
-    CiExportOptions, CiProvider, CiTargetOs, DEFAULT_GITHUB_CONCURRENCY_GROUP,
-    DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER, GENERATED_RELEASE_CI_HEADER,
-    GITHUB_PULL_REQUEST_ACTIVITY_TYPES, GithubCiConfig, GithubConcurrencyConfig,
-    GithubPullRequestTrigger, GithubPushTrigger, GithubTriggersConfig, InitTemplate,
-    ReleaseArchiveFormat, ReleaseCiConfig, ReleaseCratesAuth, ReleaseExportOptions,
-    ReleaseKat0Source, ReleaseKat0Verify, ReleaseSupplyChainConfig, ReleaseTargetSpec,
-    ReleaseWorkflowsConfig, WorkflowCiConfig, actions_pins, export_ci_yaml, export_release_yaml,
-    render_init_template, validate_debian_package_name, validate_target_triple,
-    workflow_has_pinned_digests,
+    CiExportOptions, CiProvider, CiTargetOs, DEFAULT_RELEASE_REPO, GENERATED_CI_HEADER,
+    GENERATED_RELEASE_CI_HEADER, GithubCiConfig, GithubConcurrencyConfig, GithubPullRequestTrigger,
+    GithubPushTrigger, GithubTriggersConfig, InitTemplate, ReleaseArchiveFormat, ReleaseCiConfig,
+    ReleaseCratesAuth, ReleaseExportOptions, ReleaseKat0Source, ReleaseKat0Verify,
+    ReleaseSupplyChainConfig, ReleaseTargetSpec, ReleaseWorkflowsConfig, WorkflowCiConfig,
+    actions_pins, export_ci_yaml, export_release_yaml, render_init_template,
+    validate_target_triple, workflow_has_pinned_digests,
 };
 pub use dag::{
     DagJobSpec, DagPlan, DagScheduler, DynamicExpansionOutcome, JobOutcome, ScheduleAction,
@@ -95,7 +93,7 @@ pub use dag::{
 };
 pub use diagnostics::{
     DiagnosticContext, DiagnosticHistoryContext, DiagnosticHistoryItem, StepFailureMetadata,
-    diagnose_failures, extract_source_location, redact_diagnostic_hint, redact_diagnostics,
+    diagnose_failures, extract_source_location, redact_diagnostics,
 };
 pub use error::EngineError;
 pub use expr::{Condition, EvalContext};
@@ -109,17 +107,13 @@ pub use history::{
 };
 pub use impact::{
     ImpactSelection, compute_impact_selection, expand_transitive_needs, glob_matches,
-    validate_changed_paths, validate_job_path_filters,
 };
 pub use ingest::{
     IngestFormat, IngestOptions, IngestedRun, ingest_report, ingest_report_ndjson,
     ingest_report_with_diagnostics,
 };
 pub use kat0_pipeline_protocol as protocol;
-pub use matrix::{
-    DynamicMatrixPayload, ExpandedMatrixEntry, MatrixSpec, interpolate_matrix,
-    parse_from_output_ref,
-};
+pub use matrix::{DynamicMatrixPayload, ExpandedMatrixEntry, MatrixSpec, parse_from_output_ref};
 pub use merge::merge_snapshots;
 pub use rerun::{
     RERUN_SELECTION_SCHEMA_VERSION, RerunSelection, compute_rerun_plan, compute_rerun_plan_for_dag,
@@ -127,8 +121,7 @@ pub use rerun::{
 pub use retry::{BackoffStrategy, MAX_BACKOFF_MS, RetryBudget, RetryDecision, RetryPolicy};
 pub use reusable::{
     MemoryWorkflowSource, WORKFLOW_LOCKFILE_SCHEMA_VERSION, WorkflowInputSpec, WorkflowLockEntry,
-    WorkflowLockfile, WorkflowOutputSpec, WorkflowSource, interpolate_inputs,
-    normalize_workflow_ref, resolve_workflow,
+    WorkflowLockfile, WorkflowOutputSpec, WorkflowSource, normalize_workflow_ref, resolve_workflow,
 };
 pub use sandbox::{
     ApptainerDriver, CONTAINER_ARTIFACTS_DIR, CONTAINER_OUTPUT_DIR, CONTAINER_OUTPUT_FILE,
@@ -138,8 +131,8 @@ pub use sandbox::{
     SandboxDriver, SandboxDriverAction, SandboxDriverManifest, SandboxDriverRequest,
     SandboxDriverResponse, SandboxInvocationPlan, SandboxMountRequest, SandboxNetwork, SandboxSpec,
     ServiceCommandPlan, ServiceContainerSpec, ServiceLifecyclePlan, ServiceReadyCheck,
-    builtin_sandbox_driver, service_env_prefix, validate_job_services, validate_sandbox_cli,
-    validate_sandbox_digest, validate_service_name,
+    builtin_sandbox_driver, validate_job_services, validate_sandbox_cli, validate_sandbox_digest,
+    validate_service_name,
 };
 pub use secret::{
     MemorySecretProvider, REDACTED_MARKER, SecretAuditRecord, SecretProvider, SecretRedactor,
@@ -149,5 +142,5 @@ pub use shard::{ShardItem, ShardSpec, ShardStrategy, assign_shard, durations_fro
 pub use workflow::{
     CompiledJob, CompiledStep, CompiledWorkflow, DynamicJobTemplate, ExpandedDynamicBatch,
     PortabilityIssue, StepCommand, WORKFLOW_SCHEMA_VERSION, WorkflowDoc, WorkflowFormat,
-    WorkflowJob, WorkflowRetry, WorkflowStep, check_portability, validate_output_entry,
+    WorkflowJob, WorkflowRetry, WorkflowStep, validate_output_entry,
 };

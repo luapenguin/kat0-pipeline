@@ -785,7 +785,7 @@ impl WorkflowDoc {
 }
 
 mod portability;
-pub use portability::{PortabilityIssue, check_portability};
+pub use portability::PortabilityIssue;
 
 #[cfg(test)]
 mod tests;

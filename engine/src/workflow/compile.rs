@@ -12,7 +12,7 @@ use kat0_pipeline_protocol::{
 use crate::{
     Condition, DagJobSpec, EngineError, ExternalAdapterConfig, ExternalSandboxDriverConfig,
     JobArtifactsSpec, RetryPolicy, SandboxBackend, SandboxSpec, builtin_adapter_manifest,
-    interpolate_matrix, validate_job_services,
+    matrix::interpolate_matrix, validate_job_services,
 };
 
 use super::{CompiledJob, CompiledStep, StepCommand, WorkflowJob, WorkflowStep};

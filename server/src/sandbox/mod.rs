@@ -456,8 +456,7 @@ mod tests {
             log_file.display(),
             out_dir.display()
         );
-        fs::write(&fake_runtime, script).unwrap();
-        fs::set_permissions(&fake_runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::install_executable_script(&fake_runtime, &script).unwrap();
 
         let runner = ProcessSandboxRunner::with_program_override(fake_runtime);
         let redactor = Arc::new(Mutex::new({

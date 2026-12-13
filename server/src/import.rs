@@ -11,7 +11,7 @@ use kat0_pipeline_protocol::model::{Snapshot, Status};
 use crate::{
     RunResult,
     prepare::reserve_report,
-    validate::{Failure, FailureKind, FailureSite},
+    validate::{Failure, FailureSite, ValidationFailureKind},
     wire,
 };
 
@@ -69,7 +69,7 @@ async fn prepare_run(input: &Path, output_root: &Path) -> RunResult<ImportedRun>
     })
 }
 
-fn external_failure(job: &str, step: Option<&str>, kind: FailureKind) -> Failure {
+fn external_failure(job: &str, step: Option<&str>, kind: ValidationFailureKind) -> Failure {
     Failure {
         kind,
         site: FailureSite::Task {
@@ -96,7 +96,7 @@ fn snapshot_failures(snapshot: &Snapshot) -> Vec<Failure> {
                 failures.push(external_failure(
                     &job.id,
                     Some(&step.id),
-                    FailureKind::Execution,
+                    ValidationFailureKind::Execution,
                 ));
             }
         }
@@ -115,7 +115,7 @@ fn snapshot_failures(snapshot: &Snapshot) -> Vec<Failure> {
                         failures.push(external_failure(
                             &job.id,
                             Some(&target),
-                            FailureKind::Execution,
+                            ValidationFailureKind::Execution,
                         ));
                     }
                 }
@@ -123,24 +123,28 @@ fn snapshot_failures(snapshot: &Snapshot) -> Vec<Failure> {
                     failures.push(external_failure(
                         &job.id,
                         Some(&case.id),
-                        FailureKind::Execution,
+                        ValidationFailureKind::Execution,
                     ));
                 }
             }
         }
         if failures.len() == before {
-            failures.push(external_failure(&job.id, None, FailureKind::Execution));
+            failures.push(external_failure(
+                &job.id,
+                None,
+                ValidationFailureKind::Execution,
+            ));
         }
     }
     if snapshot.status == Status::Cancelled {
         failures.push(Failure {
-            kind: FailureKind::Execution,
+            kind: ValidationFailureKind::Execution,
             site: FailureSite::Run,
             cause: "External run was cancelled".into(),
         });
     } else if snapshot.status == Status::Failed && failures.is_empty() {
         failures.push(Failure {
-            kind: FailureKind::Execution,
+            kind: ValidationFailureKind::Execution,
             site: FailureSite::Run,
             cause: "External run finished with failures".into(),
         });
@@ -252,7 +256,7 @@ mod tests {
         assert_eq!(checked.report_path, Some(imported.report_path.as_path()));
         let error = checked.result.unwrap_err();
         assert_eq!(error.failures().len(), 1);
-        assert_eq!(error.failures()[0].kind, FailureKind::Execution);
+        assert_eq!(error.failures()[0].kind, ValidationFailureKind::Execution);
         assert_eq!(
             error.failures()[0].site,
             FailureSite::Task {

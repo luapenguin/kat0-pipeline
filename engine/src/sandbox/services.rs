@@ -311,7 +311,7 @@ pub fn validate_service_name(name: &str) -> Result<(), EngineError> {
 
 /// Converts a validated service name (e.g. `"my-db"`) into its canonical uppercase environment
 /// variable prefix (`"KAT0_SERVICE_MY_DB"`).
-pub fn service_env_prefix(name: &str) -> String {
+pub(crate) fn service_env_prefix(name: &str) -> String {
     let normalized: String = name
         .chars()
         .map(|ch| {

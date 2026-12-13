@@ -745,7 +745,7 @@ fn build_prefixed_job_id(
 }
 
 /// Replaces `${{ inputs.<key> }}` and `${inputs.<key>}` placeholders with validated values.
-pub fn interpolate_inputs(template: &str, inputs: &BTreeMap<String, String>) -> String {
+pub(crate) fn interpolate_inputs(template: &str, inputs: &BTreeMap<String, String>) -> String {
     if !template.contains("${") || inputs.is_empty() {
         return template.to_owned();
     }

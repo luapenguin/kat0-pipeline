@@ -15,6 +15,8 @@ mod prepare;
 mod runner;
 mod sandbox;
 mod signal;
+#[cfg(all(test, unix))]
+mod test_support;
 mod transport;
 mod ui;
 mod validate;

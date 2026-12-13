@@ -224,7 +224,10 @@ pub fn diagnose_failures(
 }
 
 /// Scrubs every textual field of `hint` using `redactor` and re-enforces protocol byte limits.
-pub fn redact_diagnostic_hint(hint: &DiagnosticHint, redactor: &SecretRedactor) -> DiagnosticHint {
+pub(crate) fn redact_diagnostic_hint(
+    hint: &DiagnosticHint,
+    redactor: &SecretRedactor,
+) -> DiagnosticHint {
     let summary = sanitize_bounded(
         &redactor.redact(&hint.summary),
         MAX_DIAGNOSTIC_SUMMARY_BYTES,
@@ -284,7 +287,8 @@ pub fn redact_diagnostic_hint(hint: &DiagnosticHint, redactor: &SecretRedactor) 
     }
 }
 
-/// Scrubs a slice of [`DiagnosticHint`]s using [`redact_diagnostic_hint`].
+/// Scrubs every [`DiagnosticHint`] in `hints` through `redactor` (bounded to
+/// `MAX_DIAGNOSTICS_PER_RUN`).
 pub fn redact_diagnostics(
     hints: &[DiagnosticHint],
     redactor: &SecretRedactor,

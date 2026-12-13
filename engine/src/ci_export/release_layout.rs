@@ -6,7 +6,7 @@
 //! Pure Layer 1 constants and path formatters (zero filesystem I/O).
 
 /// Root directory holding all derived release artifacts and local run reports.
-pub const RELEASE_ROOT_DIR: &str = "target/kat0-release";
+pub(crate) const RELEASE_ROOT_DIR: &str = "target/kat0-release";
 
 /// Directory holding packaged archives, per-archive `.sha256` files, and `SHA256SUMS.txt`.
 pub const RELEASE_DIST_DIR: &str = "target/kat0-release/dist";
@@ -37,36 +37,19 @@ pub const RELEASE_NOTES_PATH: &str = "target/kat0-release/release-notes.md";
 pub const RELEASE_LOCAL_RUNS_DIR: &str = "target/kat0-release/local-runs";
 
 /// Parent directory for per-phase CI reports and `tool-versions.json`.
-pub const RELEASE_REPORTS_DIR: &str = "target/kat0-release/reports";
+pub(crate) const RELEASE_REPORTS_DIR: &str = "target/kat0-release/reports";
 
 /// Repository-relative POSIX path to the recorded toolchain versions JSON artifact.
 pub const RELEASE_TOOL_VERSIONS_PATH: &str = "target/kat0-release/reports/tool-versions.json";
 
 /// Dedicated `--output-dir` for the CI `verify` job.
-pub const RELEASE_VERIFY_REPORT_DIR: &str = "target/kat0-release/reports/verify";
+pub(crate) const RELEASE_VERIFY_REPORT_DIR: &str = "target/kat0-release/reports/verify";
 
 /// Dedicated `--output-dir` for the CI `gate` execution job.
-pub const RELEASE_GATE_EXEC_REPORT_DIR: &str = "target/kat0-release/reports/gate-exec";
+pub(crate) const RELEASE_GATE_EXEC_REPORT_DIR: &str = "target/kat0-release/reports/gate-exec";
 
 /// Dedicated `--output-dir` for the merged Unified Release Report in CI `gate`.
-pub const RELEASE_MERGED_REPORT_DIR: &str = "target/kat0-release/reports/merged";
-
-/// Repository-relative POSIX path to the merged JUnit XML report in CI `gate`.
-pub const RELEASE_MERGED_JUNIT_PATH: &str = "target/kat0-release/reports/merged/junit.xml";
-
-/// Dedicated `--output-dir` for the CI `publish-draft` job.
-pub const RELEASE_PUBLISH_DRAFT_REPORT_DIR: &str = "target/kat0-release/reports/publish-draft";
-
-/// Dedicated `--output-dir` for the CI `publish-crates` job.
-pub const RELEASE_PUBLISH_CRATES_REPORT_DIR: &str = "target/kat0-release/reports/publish-crates";
-
-/// Dedicated `--output-dir` for the CI `promote` job.
-pub const RELEASE_PROMOTE_REPORT_DIR: &str = "target/kat0-release/reports/promote";
-
-/// Returns the dedicated `--output-dir` for a CI `build` matrix target.
-pub fn release_build_report_dir(target_triple: &str) -> String {
-    format!("{RELEASE_REPORTS_DIR}/build-{target_triple}")
-}
+pub(crate) const RELEASE_MERGED_REPORT_DIR: &str = "target/kat0-release/reports/merged";
 
 /// Returns the canonical archive basename (`kat0-pipeline-<tag>-<target>.<ext>`).
 pub fn release_archive_filename(tag: &str, target_triple: &str, archive_ext: &str) -> String {

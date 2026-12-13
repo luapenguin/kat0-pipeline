@@ -514,7 +514,7 @@ pub fn validate_target_triple(triple: &str, field: &str) -> Result<(), EngineErr
 }
 
 /// Validates a Debian package name per Debian Policy §5.6.1 (`^[a-z0-9][a-z0-9+.-]+$`, 2..=64 bytes).
-pub fn validate_debian_package_name(pkg: &str) -> Result<(), EngineError> {
+pub(crate) fn validate_debian_package_name(pkg: &str) -> Result<(), EngineError> {
     let bytes = pkg.as_bytes();
     let valid_first = bytes
         .first()

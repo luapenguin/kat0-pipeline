@@ -233,6 +233,10 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 /// Derives a 32-byte key using RFC 2898 PBKDF2-HMAC-SHA256 (`iterations >= 1`).
+#[deprecated(
+    since = "0.22.0",
+    note = "use the `pbkdf2` crate directly; retained as a legacy compatibility oracle"
+)]
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     let rounds = iterations.max(1);
     let mut salt_block = Vec::with_capacity(salt.len() + 4);
@@ -333,6 +337,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn matches_rfc_4231_hmac_and_rfc_6070_pbkdf2_vectors() {
         fn to_hex(bytes: &[u8]) -> String {
             let mut s = String::with_capacity(bytes.len() * 2);
