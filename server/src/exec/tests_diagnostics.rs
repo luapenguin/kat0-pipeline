@@ -882,3 +882,65 @@ fn poisoned_redactor_mutex_recovers_fail_closed_and_keeps_redacting() {
     assert!(!json.contains("alpha-secret-token-99"), "{json}");
     assert!(!json.contains("beta-secret-token-88"), "{json}");
 }
+
+#[tokio::test]
+async fn pump_redacted_chunks_handles_2mib_unterminated_stream_and_boundary_secret() {
+    use std::io::Cursor;
+
+    let secret = "boundary-secret-token-crossing-64k-12345";
+    let mut inner = SecretRedactor::new();
+    inner.register(&SecretString::new(secret));
+    assert_eq!(inner.max_secret_len(), secret.len());
+    let redactor = Arc::new(Mutex::new(inner));
+
+    // Build a 2 MiB single unterminated stream (zero `\n` bytes) with:
+    // - the secret straddling the 64 KiB read chunk boundary (65_536 - 12..+28)
+    // - a 4-byte UTF-8 emoji straddling the 128 KiB boundary (131_072 - 2..+2)
+    // - a second copy of the secret near the very end of the 2 MiB stream
+    let total_len = 2 * 1024 * 1024;
+    let mut payload = vec![b'x'; total_len];
+    let boundary_start = 65_536 - 12;
+    payload[boundary_start..boundary_start + secret.len()].copy_from_slice(secret.as_bytes());
+    let emoji = "🦀".as_bytes();
+    let emoji_start = 131_072 - 2;
+    payload[emoji_start..emoji_start + emoji.len()].copy_from_slice(emoji);
+    let tail_start = total_len - secret.len() - 5;
+    payload[tail_start..tail_start + secret.len()].copy_from_slice(secret.as_bytes());
+
+    let mut chunks = Vec::new();
+    let mut max_chunk_len = 0usize;
+    super::step::pump_redacted_chunks(Cursor::new(payload), Arc::clone(&redactor), |chunk| {
+        max_chunk_len = max_chunk_len.max(chunk.len());
+        chunks.push(chunk);
+    })
+    .await;
+
+    assert!(
+        chunks.len() >= 16,
+        "2 MiB unterminated stream must be flushed incrementally, got {} chunks",
+        chunks.len()
+    );
+    assert!(
+        max_chunk_len <= 64 * 1024 + 128,
+        "emitted chunk exceeded bounded cap: {max_chunk_len} bytes"
+    );
+
+    let reassembled = chunks.concat();
+    assert!(
+        !reassembled.contains(secret),
+        "secret straddling 64 KiB boundary leaked!"
+    );
+    assert_eq!(
+        reassembled.matches("[REDACTED]").count(),
+        2,
+        "expected both boundary and tail secret occurrences to be redacted"
+    );
+    assert!(
+        reassembled.contains('🦀'),
+        "multi-byte UTF-8 character across chunk boundary was corrupted"
+    );
+    assert!(
+        !reassembled.contains('\u{FFFD}'),
+        "unexpected UTF-8 replacement character in valid UTF-8 stream"
+    );
+}

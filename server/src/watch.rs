@@ -30,6 +30,8 @@ pub(crate) const DEFAULT_POLL_MS: u64 = 200;
 pub(crate) const MAX_DEBOUNCE_MS: u64 = 30_000;
 /// Maximum configurable polling interval (5 seconds).
 pub(crate) const MAX_POLL_MS: u64 = 5_000;
+/// Maximum directory traversal depth while scanning watched paths.
+const MAX_WATCH_DEPTH: usize = 64;
 
 /// Configuration for [`execute`].
 #[derive(Clone, Debug)]
@@ -65,7 +67,7 @@ type WatchSnapshot = BTreeMap<PathBuf, FileStamp>;
 /// and graceful cancellation of any in-flight run).
 pub(crate) async fn execute(options: WatchOptions) -> RunResult {
     let watch_paths = resolve_watch_paths(&options.workflow_path, &options.watch_paths)?;
-    let mut baseline = scan_paths(&watch_paths)?;
+    let mut baseline = scan_paths_async(&watch_paths).await?;
     let mut ticker = interval(options.poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -94,7 +96,7 @@ pub(crate) async fn execute(options: WatchOptions) -> RunResult {
                     break result;
                 }
                 _ = ticker.tick() => {
-                    if let Ok(current) = scan_paths(&watch_paths)
+                    if let Ok(current) = scan_paths_async(&watch_paths).await
                         && let Some(changed) = first_changed_path(&baseline, &current)
                     {
                         baseline = current;
@@ -150,7 +152,7 @@ pub(crate) async fn execute(options: WatchOptions) -> RunResult {
                     return Ok(());
                 }
                 _ = ticker.tick() => {
-                    if let Ok(current) = scan_paths(&watch_paths)
+                    if let Ok(current) = scan_paths_async(&watch_paths).await
                         && let Some(changed) = first_changed_path(&baseline, &current)
                     {
                         baseline = current;
@@ -235,8 +237,14 @@ fn resolve_watch_paths(workflow_path: &Path, explicit: &[PathBuf]) -> RunResult<
         .into());
     }
     for path in &paths {
-        if !path.exists() {
-            return Err(format!("Watch path does not exist: {}", path.display()).into());
+        let meta = fs::symlink_metadata(path).map_err(|err| {
+            format!(
+                "Watch path does not exist or is unreadable ({}): {err}",
+                path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("Watch path must not be a symlink: {}", path.display()).into());
         }
     }
     paths.sort();
@@ -244,56 +252,71 @@ fn resolve_watch_paths(workflow_path: &Path, explicit: &[PathBuf]) -> RunResult<
     Ok(paths)
 }
 
-fn scan_paths(paths: &[PathBuf]) -> RunResult<WatchSnapshot> {
-    let mut snapshot = WatchSnapshot::new();
-    for path in paths {
-        scan_entry(path, &mut snapshot)?;
-    }
-    Ok(snapshot)
+async fn scan_paths_async(paths: &[PathBuf]) -> RunResult<WatchSnapshot> {
+    let owned = paths.to_vec();
+    tokio::task::spawn_blocking(move || scan_paths(&owned))
+        .await
+        .map_err(|err| format!("Watch directory scan task failed: {err}"))?
 }
 
-fn scan_entry(path: &Path, snapshot: &mut WatchSnapshot) -> RunResult {
-    if snapshot.len() >= MAX_WATCH_ENTRIES {
-        return Ok(());
-    }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(());
-    };
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    if meta.is_file() {
-        let modified_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        snapshot.insert(
-            path.to_path_buf(),
-            FileStamp {
-                len: meta.len(),
-                modified_nanos,
-            },
-        );
-        return Ok(());
-    }
-    if meta.is_dir() {
-        let Ok(entries) = fs::read_dir(path) else {
-            return Ok(());
+fn scan_paths(paths: &[PathBuf]) -> RunResult<WatchSnapshot> {
+    scan_paths_with_limits(paths, MAX_WATCH_ENTRIES, MAX_WATCH_DEPTH)
+}
+
+fn scan_paths_with_limits(
+    paths: &[PathBuf],
+    max_entries: usize,
+    max_depth: usize,
+) -> RunResult<WatchSnapshot> {
+    let mut snapshot = WatchSnapshot::new();
+    let mut visited: usize = 0;
+    let mut stack: Vec<(PathBuf, usize)> =
+        paths.iter().rev().map(|path| (path.clone(), 0)).collect();
+
+    while let Some((path, depth)) = stack.pop() {
+        if visited >= max_entries {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if should_ignore_dir_name(&name.to_string_lossy()) {
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        visited += 1;
+        if meta.is_file() {
+            let modified_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            snapshot.insert(
+                path,
+                FileStamp {
+                    len: meta.len(),
+                    modified_nanos,
+                },
+            );
+            continue;
+        }
+        if meta.is_dir() && depth < max_depth {
+            let Ok(entries) = fs::read_dir(&path) else {
                 continue;
-            }
-            scan_entry(&entry.path(), snapshot)?;
-            if snapshot.len() >= MAX_WATCH_ENTRIES {
-                break;
+            };
+            for entry in entries.flatten() {
+                if visited.saturating_add(stack.len()) >= max_entries {
+                    break;
+                }
+                let name = entry.file_name();
+                if should_ignore_dir_name(&name.to_string_lossy()) {
+                    continue;
+                }
+                stack.push((entry.path(), depth + 1));
             }
         }
     }
-    Ok(())
+    Ok(snapshot)
 }
 
 fn should_ignore_dir_name(name: &str) -> bool {
@@ -380,5 +403,59 @@ run = "echo watch-ok"
             .unwrap();
         assert_eq!(runs.len(), 2);
         assert!(runs.iter().all(|r| r.trigger == "watch"));
+    }
+
+    #[test]
+    fn watch_scan_is_iterative_counts_dirs_and_files_and_bounds_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        fs::create_dir(&root).unwrap();
+
+        // Create 20 subdirectories each containing one file; capping total entries (dirs + files)
+        // to 6 must stop well before visiting all 20 files.
+        for idx in 0..20 {
+            let sub = root.join(format!("d{idx:02}"));
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("f.txt"), "x").unwrap();
+        }
+        let capped =
+            scan_paths_with_limits(std::slice::from_ref(&root), 6, MAX_WATCH_DEPTH).unwrap();
+        assert!(
+            capped.len() < 6,
+            "directory + file entry budget must cap visited entries, got {}",
+            capped.len()
+        );
+
+        // Verify depth bound: file at depth 2 is visible under max_depth=3, depth 6 is ignored.
+        let deep_root = dir.path().join("deep");
+        fs::create_dir_all(deep_root.join("a/b/c/d/e")).unwrap();
+        let shallow_file = deep_root.join("a/ok.txt");
+        let deep_file = deep_root.join("a/b/c/d/e/too_deep.txt");
+        fs::write(&shallow_file, "ok").unwrap();
+        fs::write(&deep_file, "ignored").unwrap();
+
+        let bounded = scan_paths_with_limits(&[deep_root], 1000, 3).unwrap();
+        assert!(bounded.contains_key(&shallow_file));
+        assert!(!bounded.contains_key(&deep_file));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_watch_paths_rejects_symlink_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let link_dir = dir.path().join("link");
+        symlink(&real_dir, &link_dir).unwrap();
+        let wf = dir.path().join("wf.toml");
+        fs::write(&wf, "").unwrap();
+
+        let err = resolve_watch_paths(&wf, &[link_dir]).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink rejection for root watch path, got: {err}"
+        );
     }
 }

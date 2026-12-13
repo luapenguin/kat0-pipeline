@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Fixed
+
+- `kat0-pipeline` (`server`):
+  - Eliminated stdout pipe deadlock and unreachable length checks in external adapters (`adapters.rs`) and external sandbox drivers (`sandbox/external.rs`) by moving `stdin` writes inside the `timeout`/`cancel_rx` `select!`, rejecting oversized stdout (`> max_len`) before `child.wait()`, and ensuring `terminate_child` runs on every error/cancel path.
+  - Replaced unbounded `read_until(b'\n')` buffering in `pump_redacted_stream` and `pump_redacted_stream_with_capture` with 64 KiB bounded chunk streaming and secret-length overlap carry (`SecretRedactor::max_secret_len`) so arbitrarily long unterminated lines cannot exhaust memory or split secrets across chunk boundaries.
+  - Offloaded blocking filesystem, hashing, SQLite, and Git operations in `current_thread` async routes (`HistoryStore::record_run`, `download_job_artifacts`, `upload_job_artifacts`, `verify_pinned_adapter_binary`, `verify_pinned_sandbox_driver`, `verify_and_resolve_sif`, `EncryptedVaultProvider::open`, `watch::scan_paths`, and `detect_git_metadata`) to `tokio::task::spawn_blocking` or `tokio::process::Command`.
+  - Converted `watch::scan_paths` to iterative stack traversal with combined directory+file entry quota (`MAX_WATCH_ENTRIES`) and depth cap (`MAX_WATCH_DEPTH = 64`), and explicitly rejected symlink roots passed via `--paths`.
+- `kat0-pipeline-store`:
+  - Restricted `0700` directory chmod in `EncryptedVaultProvider::save` and `HistoryStore::open` strictly to newly created directories (never altering permissions on pre-existing parent directories such as `.`, `/tmp`, or repository roots), and rejected symlink or non-regular paths in `HistoryStore::open` before opening SQLite.
+- `kat0-pipeline-engine`:
+  - Corrected rustdoc on `SandboxDriverRequest::{output_host_dir, artifacts_host_dir}` to document `0777` exchange subdirectories inside a private `0700` parent directory, and added `SecretRedactor::max_secret_len`.
+
 ## [0.21.1] - 2026-12-13
 
 ### Security

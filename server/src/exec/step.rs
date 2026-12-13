@@ -22,12 +22,7 @@ use kat0_pipeline_protocol::{
     limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_STEP_STDERR_EXCERPT_BYTES},
     model::FailureKind as ProtocolFailureKind,
 };
-use tokio::{
-    io::{AsyncBufReadExt as _, BufReader},
-    process::Command,
-    sync::watch,
-    time::timeout,
-};
+use tokio::{io::AsyncReadExt as _, process::Command, sync::watch, time::timeout};
 
 use crate::{
     adapters::{AdapterRunContext, run_adapter_step},
@@ -461,26 +456,121 @@ pub(super) async fn run_sandboxed_step(
     outcome
 }
 
+/// Chunk size for bounded streaming of child `stdout`/`stderr` without unbounded line buffers.
+const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
+/// Upper bound on overlap tail retained across chunk boundaries to avoid splitting secrets.
+const MAX_REDACTION_OVERLAP_BYTES: usize = 64 * 1024;
+
+/// Returns the longest prefix length of `bytes` that does not end inside an incomplete UTF-8
+/// multi-byte sequence, so chunk splits never corrupt valid multi-byte characters.
+fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let start = len.saturating_sub(3);
+    for (offset, &byte) in bytes.iter().enumerate().skip(start).rev() {
+        if (byte & 0b1100_0000) == 0b1000_0000 {
+            continue;
+        }
+        let expected_len = if byte < 0x80 {
+            1
+        } else if (byte & 0b1110_0000) == 0b1100_0000 {
+            2
+        } else if (byte & 0b1111_0000) == 0b1110_0000 {
+            3
+        } else if (byte & 0b1111_1000) == 0b1111_0000 {
+            4
+        } else {
+            return len;
+        };
+        return if len - offset < expected_len {
+            offset
+        } else {
+            len
+        };
+    }
+    len
+}
+
+pub(super) async fn pump_redacted_chunks<R, F>(
+    mut stream: R,
+    redactor: Arc<Mutex<SecretRedactor>>,
+    mut emit: F,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(String),
+{
+    let mut pending = Vec::new();
+    let mut chunk = vec![0u8; STREAM_READ_CHUNK_BYTES];
+    loop {
+        let read = match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        pending.extend_from_slice(&chunk[..read]);
+
+        // Flush complete `\n`-terminated lines immediately so live logs stay responsive.
+        while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = pending.drain(..=nl_pos).collect();
+            let text = String::from_utf8_lossy(&line_bytes);
+            let scrubbed = scrub_with_redactor(&redactor, &text);
+            emit(scrubbed);
+        }
+
+        // For long unterminated output (no `\n`), flush a bounded prefix while retaining an
+        // overlap tail sized to the longest registered secret so secrets straddling chunk
+        // boundaries are never split and leaked.
+        if pending.len() >= STREAM_READ_CHUNK_BYTES {
+            let valid_len = utf8_complete_prefix_len(&pending);
+            let tail_utf8 = pending.split_off(valid_len);
+            let text = String::from_utf8_lossy(&pending);
+            let (scrubbed, max_secret_len) = {
+                let guard = lock_recover(&redactor);
+                (guard.redact(&text), guard.max_secret_len())
+            };
+            let overlap = max_secret_len
+                .min(MAX_REDACTION_OVERLAP_BYTES)
+                .saturating_sub(1);
+            if scrubbed.len() > overlap {
+                let mut split = scrubbed.len() - overlap;
+                while split > 0 && !scrubbed.is_char_boundary(split) {
+                    split -= 1;
+                }
+                if split > 0 {
+                    emit(scrubbed[..split].to_owned());
+                    pending = scrubbed
+                        .as_bytes()
+                        .get(split..)
+                        .unwrap_or_default()
+                        .to_vec();
+                } else {
+                    pending = scrubbed.into_bytes();
+                }
+            } else {
+                pending = scrubbed.into_bytes();
+            }
+            pending.extend_from_slice(&tail_utf8);
+        }
+    }
+
+    if !pending.is_empty() {
+        let text = String::from_utf8_lossy(&pending);
+        let scrubbed = scrub_with_redactor(&redactor, &text);
+        emit(scrubbed);
+    }
+}
+
 pub(crate) async fn pump_redacted_stream<R: tokio::io::AsyncRead + Unpin>(
     stream: R,
     redactor: Arc<Mutex<SecretRedactor>>,
     to_stderr: bool,
 ) {
-    let mut reader = BufReader::new(stream);
-    let mut raw = Vec::new();
-    while let Ok(read) = reader.read_until(b'\n', &mut raw).await {
-        if read == 0 {
-            break;
-        }
-        let text = String::from_utf8_lossy(&raw);
-        let scrubbed = scrub_with_redactor(&redactor, &text);
+    pump_redacted_chunks(stream, redactor, |scrubbed| {
         if to_stderr {
             eprint!("{scrubbed}");
         } else {
             print!("{scrubbed}");
         }
-        raw.clear();
-    }
+    })
+    .await;
 }
 
 /// Tees a child `stderr` stream to host `stderr` with secret redaction while retaining a bounded
@@ -489,19 +579,12 @@ pub(crate) async fn pump_redacted_stream_with_capture<R: tokio::io::AsyncRead + 
     stream: R,
     redactor: Arc<Mutex<SecretRedactor>>,
 ) -> String {
-    let mut reader = BufReader::new(stream);
-    let mut raw = Vec::new();
     let mut buffer = BoundedStderrBuffer::new(MAX_STEP_STDERR_EXCERPT_BYTES);
-    while let Ok(read) = reader.read_until(b'\n', &mut raw).await {
-        if read == 0 {
-            break;
-        }
-        let text = String::from_utf8_lossy(&raw);
-        let scrubbed = scrub_with_redactor(&redactor, &text);
+    pump_redacted_chunks(stream, redactor, |scrubbed| {
         eprint!("{scrubbed}");
         buffer.push_line(scrubbed);
-        raw.clear();
-    }
+    })
+    .await;
     buffer.into_string()
 }
 

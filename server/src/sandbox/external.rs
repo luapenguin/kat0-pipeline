@@ -154,16 +154,33 @@ pub(crate) async fn run_external_sandbox_driver(
     ctx: &SandboxExecContext<'_>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
-    let binary_path = match verify_pinned_sandbox_driver(
-        ctx.workspace_root,
-        driver_name,
-        config,
-        spec,
-        mount_req.strict_digests,
-    ) {
-        Ok(path) => path,
-        Err(err) => {
+    let ws_root = ctx.workspace_root.to_path_buf();
+    let owned_name = driver_name.to_owned();
+    let owned_config = config.clone();
+    let owned_spec = spec.clone();
+    let strict_digests = mount_req.strict_digests;
+    let binary_path = match tokio::task::spawn_blocking(move || {
+        verify_pinned_sandbox_driver(
+            &ws_root,
+            &owned_name,
+            &owned_config,
+            &owned_spec,
+            strict_digests,
+        )
+    })
+    .await
+    {
+        Ok(Ok(path)) => path,
+        Ok(Err(err)) => {
             let msg = format!("Refusing to execute external sandbox driver {driver_name:?}: {err}");
+            eprintln!("[kat0-pipeline] {msg}");
+            store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+        Err(err) => {
+            let msg = format!(
+                "External sandbox driver verification task failed for {driver_name:?}: {err}"
+            );
             eprintln!("[kat0-pipeline] {msg}");
             store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
@@ -214,21 +231,14 @@ pub(crate) async fn run_external_sandbox_driver(
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(request_line.as_bytes()).await.is_err() {
-            terminate_child(&mut child, ctx.shutdown_grace).await;
-            run_external_cleanup(&binary_path, spec, mount_req).await;
-            return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
-        }
-        let _ = stdin.shutdown().await;
-    }
-
     let stderr_pump = child.stderr.take().map(|err| {
         let redactor = Arc::clone(ctx.redactor);
         tokio::spawn(async move { pump_redacted_stream_with_capture(err, redactor).await })
     });
 
+    let stdin = child.stdin.take();
     let Some(mut stdout) = child.stdout.take() else {
+        drop(stdin);
         terminate_child(&mut child, ctx.shutdown_grace).await;
         if let Some(handle) = stderr_pump {
             let _ = handle.await;
@@ -239,11 +249,19 @@ pub(crate) async fn run_external_sandbox_driver(
 
     let waited = {
         let exchange = async {
+            if let Some(mut stdin) = stdin {
+                stdin
+                    .write_all(request_line.as_bytes())
+                    .await
+                    .map_err(|_| ProtocolFailureKind::Execution)?;
+                let _ = stdin.shutdown().await;
+            }
+            let max_len = MAX_SANDBOX_DRIVER_MANIFEST_BYTES + 2;
+            let read_cap = max_len.saturating_add(1);
             let mut raw = Vec::new();
             let mut chunk = [0u8; 2048];
-            let max_len = MAX_SANDBOX_DRIVER_MANIFEST_BYTES + 2;
-            while raw.len() < max_len {
-                let to_read = (max_len - raw.len()).min(chunk.len());
+            while raw.len() < read_cap {
+                let to_read = (read_cap - raw.len()).min(chunk.len());
                 let n = stdout
                     .read(&mut chunk[..to_read])
                     .await
@@ -253,13 +271,15 @@ pub(crate) async fn run_external_sandbox_driver(
                 }
                 raw.extend_from_slice(&chunk[..n]);
             }
+            // Reject oversized stdout immediately before `child.wait()` so a noisy driver cannot
+            // deadlock on a full pipe buffer.
+            if raw.len() > max_len {
+                return Err(ProtocolFailureKind::Execution);
+            }
             let status = child
                 .wait()
                 .await
                 .map_err(|_| ProtocolFailureKind::Execution)?;
-            if raw.len() > MAX_SANDBOX_DRIVER_MANIFEST_BYTES + 2 {
-                return Err(ProtocolFailureKind::Execution);
-            }
             let text = String::from_utf8(raw).map_err(|_| ProtocolFailureKind::Execution)?;
             let first_line = text
                 .lines()
@@ -291,6 +311,8 @@ pub(crate) async fn run_external_sandbox_driver(
         }
     };
 
+    drop(stdout);
+
     let outcome = match waited {
         Ok(None) => {
             terminate_child(&mut child, ctx.shutdown_grace).await;
@@ -307,9 +329,12 @@ pub(crate) async fn run_external_sandbox_driver(
             }
         },
         Err(kind) => {
-            if matches!(kind, ProtocolFailureKind::Timeout) {
-                terminate_child(&mut child, Duration::from_secs(2)).await;
-            }
+            let grace = if matches!(kind, ProtocolFailureKind::Timeout) {
+                Duration::from_secs(2)
+            } else {
+                ctx.shutdown_grace
+            };
+            terminate_child(&mut child, grace).await;
             StepRunOutcome::Failed(kind)
         }
     };
@@ -604,5 +629,103 @@ mod tests {
             verify_pinned_sandbox_driver(&ws, "firecracker", &sym_manifest_cfg, &spec, true)
                 .unwrap_err();
         assert!(err_m.contains("symlink"), "unexpected error: {err_m}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_sandbox_driver_rejects_oversized_stdout_without_deadlock_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let drivers_dir = ws.join("drivers");
+        let out_dir = dir.path().join("out");
+        let art_dir = dir.path().join("art");
+        fs::create_dir_all(&drivers_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&art_dir).unwrap();
+
+        let log_file = dir.path().join("cleanup.log");
+        let flood_bytes = MAX_SANDBOX_DRIVER_MANIFEST_BYTES + 4096;
+        let driver_bin = drivers_dir.join("flood-driver.sh");
+        fs::write(
+            &driver_bin,
+            format!(
+                r#"#!/bin/sh
+set -eu
+read -r line || true
+case "$line" in
+  *'"action":"cleanup"'*)
+    printf '%s\n' "$line" >> "{log}"
+    printf '{{"schema_version":1,"status":"passed"}}\n'
+    exit 0
+    ;;
+esac
+head -c {flood_bytes} /dev/zero | tr '\0' 'B'
+"#,
+                log = log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&driver_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let driver_sha =
+            kat0_pipeline_engine::sha256::hex_prefix(&fs::read(&driver_bin).unwrap(), 32);
+
+        let cfg = ExternalSandboxDriverConfig {
+            path: "drivers/flood-driver.sh".to_owned(),
+            sha256: driver_sha,
+            manifest_path: None,
+        };
+        let spec = SandboxSpec {
+            backend: SandboxBackend::External,
+            driver: Some("flood".to_owned()),
+            image: Some("alpine:3.20".to_owned()),
+            ..SandboxSpec::default()
+        };
+        let mount_req = SandboxMountRequest {
+            container_name: "kat0-flood-test".to_owned(),
+            workspace_host_path: ws.display().to_string(),
+            output_host_dir: out_dir.display().to_string(),
+            artifacts_host_dir: art_dir.display().to_string(),
+            working_subdir: None,
+            command_argv: vec!["sh".to_owned(), "-c".to_owned(), "true".to_owned()],
+            env: BTreeMap::new(),
+            strict_digests: false,
+            network_override: None,
+        };
+
+        let redactor = Arc::new(Mutex::new(SecretRedactor::new()));
+        let stderr_capture = Mutex::new(None);
+        let ctx = SandboxExecContext {
+            workspace_root: &ws,
+            timeout_ms: Some(10_000),
+            shutdown_grace: Duration::from_millis(200),
+            scrub_stdio: true,
+            route_stdout_to_stderr: false,
+            redactor: &redactor,
+            stderr_capture: Some(&stderr_capture),
+        };
+        let (_tx, mut rx) = watch::channel(false);
+
+        let started = std::time::Instant::now();
+        let outcome =
+            run_external_sandbox_driver("flood", &cfg, &spec, &mount_req, &ctx, &mut rx).await;
+        assert!(
+            matches!(
+                outcome,
+                StepRunOutcome::Failed(ProtocolFailureKind::Execution)
+            ),
+            "oversized driver stdout must fail with Execution without waiting for timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "oversized driver stdout took too long ({:?}), possible pipe deadlock",
+            started.elapsed()
+        );
+        let log = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            log.contains("\"action\":\"cleanup\""),
+            "forced cleanup RPC must run after oversized stdout rejection: {log}"
+        );
     }
 }

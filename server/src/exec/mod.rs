@@ -224,20 +224,24 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
         .collect();
     let mut secret_chain = ChainedSecretProvider::new();
     let mut initial_redactor = SecretRedactor::new();
-    if let Some(vault_path) = &options.vault_path {
-        let vault = match &options.vault_key {
+    if let Some(vault_path) = options.vault_path.clone() {
+        let vault_key = options.vault_key.clone();
+        let (vault, master_key) = tokio::task::spawn_blocking(move || match vault_key {
             Some(key) => {
-                initial_redactor.register(key);
-                EncryptedVaultProvider::open(vault_path, key.clone())?
+                let vault = EncryptedVaultProvider::open(&vault_path, key.clone())?;
+                Ok::<_, kat0_pipeline_engine::EngineError>((vault, Some(key)))
             }
             None => {
-                let vault = EncryptedVaultProvider::open_from_env(vault_path)?;
-                if let Ok(raw_key) = std::env::var(VAULT_KEY_ENV) {
-                    initial_redactor.register(&SecretString::new(raw_key));
-                }
-                vault
+                let vault = EncryptedVaultProvider::open_from_env(&vault_path)?;
+                let key = std::env::var(VAULT_KEY_ENV).ok().map(SecretString::new);
+                Ok((vault, key))
             }
-        };
+        })
+        .await
+        .map_err(|err| format!("Vault open task failed: {err}"))??;
+        if let Some(key) = master_key {
+            initial_redactor.register(&key);
+        }
         secret_chain.push(Box::new(vault));
     }
     secret_chain.push(Box::new(EnvAllowlistProvider::new(all_declared_secrets)?));
@@ -583,8 +587,10 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
         }
     }
 
-    let git_sha = detect_git_metadata(&workspace_root, &["rev-parse", "HEAD"]);
-    let git_branch = detect_git_metadata(&workspace_root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let (git_sha, git_branch) = tokio::join!(
+        detect_git_metadata(&workspace_root, &["rev-parse", "HEAD"]),
+        detect_git_metadata(&workspace_root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+    );
 
     let elapsed_ms = emitter.now_ms();
     let final_outcome = if expansion_error.is_some() {

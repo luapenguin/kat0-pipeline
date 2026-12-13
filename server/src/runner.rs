@@ -320,6 +320,7 @@ pub(crate) async fn execute(options: RunOptions) -> RunResult {
             cause: error,
         });
     } else if let Some(store) = &history_store {
+        let store_owned = store.clone();
         let meta = RunMetadata {
             run_id: format!("run-{run_started_unix_ms}"),
             started_at_ms: run_started_unix_ms,
@@ -329,8 +330,19 @@ pub(crate) async fn execute(options: RunOptions) -> RunResult {
             snapshot_path: Some(snapshot_path.display().to_string()),
             parent_run_id,
         };
-        if let Err(err) = store.record_run(&meta, state.snapshot(), &[], &[]) {
-            eprintln!("[kat0-pipeline] Failed to record run into history DB: {err}");
+        let snapshot_owned = state.snapshot().clone();
+        match tokio::task::spawn_blocking(move || {
+            store_owned.record_run(&meta, &snapshot_owned, &[], &[])
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("[kat0-pipeline] Failed to record run into history DB: {err}");
+            }
+            Err(err) => {
+                eprintln!("[kat0-pipeline] History DB recording task failed: {err}");
+            }
         }
     }
     if let Some(junit_path) = &options.junit_path {

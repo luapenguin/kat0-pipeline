@@ -121,13 +121,25 @@ pub(super) async fn publish_run_outputs(ctx: PublishContext<'_>) -> RunResult {
             snapshot_path: Some(snapshot_path.display().to_string()),
             parent_run_id,
         };
-        if let Err(err) = store.record_run(
-            &meta,
-            state.snapshot(),
-            &artifacts_snapshot,
-            &audits_snapshot,
-        ) {
-            eprintln!("[kat0-pipeline] Failed to record run into history DB: {err}");
+        let store_owned = store.clone();
+        let snapshot_owned = state.snapshot().clone();
+        match tokio::task::spawn_blocking(move || {
+            store_owned.record_run(
+                &meta,
+                &snapshot_owned,
+                &artifacts_snapshot,
+                &audits_snapshot,
+            )
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("[kat0-pipeline] Failed to record run into history DB: {err}");
+            }
+            Err(err) => {
+                eprintln!("[kat0-pipeline] History DB recording task failed: {err}");
+            }
         }
     }
 
@@ -198,15 +210,15 @@ pub(super) async fn publish_run_outputs(ctx: PublishContext<'_>) -> RunResult {
     Ok(())
 }
 
-pub(super) fn detect_git_metadata(workspace_root: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new("git");
+pub(super) async fn detect_git_metadata(workspace_root: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C")
         .arg(workspace_root)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    crate::signal::scrub_std_child_env(&mut cmd);
-    let output = cmd.output().ok()?;
+    crate::signal::scrub_child_env(&mut cmd);
+    let output = cmd.output().await.ok()?;
     if !output.status.success() {
         return None;
     }

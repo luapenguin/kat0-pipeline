@@ -81,7 +81,7 @@ pub(super) fn spawn_job_attempt(
 async fn run_compiled_job(
     job: &CompiledJob,
     eval_ctx: &EvalContext,
-    runtime: &JobRuntimeContext,
+    runtime: &Arc<JobRuntimeContext>,
     tx: &mpsc::Sender<WorkerMsg>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> JobOutcome {
@@ -127,7 +127,7 @@ async fn run_compiled_job(
         None => runtime.workspace_root.clone(),
     };
 
-    if let Err(kind) = download_job_artifacts(job, runtime) {
+    if let Err(kind) = download_job_artifacts(job, runtime).await {
         return JobOutcome::failed(kind);
     }
 
@@ -352,7 +352,7 @@ async fn run_compiled_job(
         return outcome;
     }
 
-    if let Err(kind) = upload_job_artifacts(job, artifacts_dir_path.as_deref(), runtime) {
+    if let Err(kind) = upload_job_artifacts(job, artifacts_dir_path.as_deref(), runtime).await {
         return JobOutcome::failed(kind);
     }
 

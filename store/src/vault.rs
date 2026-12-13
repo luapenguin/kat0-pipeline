@@ -244,22 +244,7 @@ impl EncryptedVaultProvider {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|err| {
-            EngineError::new(format!(
-                "Failed to create vault directory {}: {err}",
-                parent.display()
-            ))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
-                EngineError::new(format!(
-                    "Failed to enforce 0700 permissions on vault directory {}: {err}",
-                    parent.display()
-                ))
-            })?;
-        }
+        crate::fs_util::create_dir_all_restricted(parent, "vault")?;
 
         let envelope = encrypt_entries(&self.entries, &self.master_key, self.iterations)?;
         let bytes = serde_json::to_vec_pretty(&envelope).map_err(|err| {
@@ -652,5 +637,67 @@ mod tests {
         let rustcrypto =
             pbkdf2_hmac_array::<Sha256, 32>(b"compat-passphrase", b"0123456789abcdef", 10_000);
         assert_eq!(legacy, rustcrypto);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_save_preserves_preexisting_parent_mode_and_restricts_newly_created_dirs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let existing_parent = dir.path().join("workspace");
+        fs::create_dir(&existing_parent).unwrap();
+        fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Saving directly inside a pre-existing directory must NOT chmod that parent to 0700.
+        let direct_vault = existing_parent.join("vault.enc");
+        let mut vault = EncryptedVaultProvider::open_with_iterations(
+            &direct_vault,
+            SecretString::new("master-pass-1"),
+            10_000,
+        )
+        .unwrap();
+        vault
+            .set_secret("TOKEN", SecretString::new("secret-val"))
+            .unwrap();
+        let parent_mode = fs::metadata(&existing_parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            parent_mode, 0o755,
+            "pre-existing parent directory permissions must never be overwritten"
+        );
+        let file_mode = fs::metadata(&direct_vault).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        // 2. Newly created intermediate directories DO receive 0700 while existing parent stays 0755.
+        let nested_vault = existing_parent.join("private/sub/vault.enc");
+        let mut nested = EncryptedVaultProvider::open_with_iterations(
+            &nested_vault,
+            SecretString::new("master-pass-2"),
+            10_000,
+        )
+        .unwrap();
+        nested
+            .set_secret("TOKEN", SecretString::new("secret-val-2"))
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&existing_parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(existing_parent.join("private"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(existing_parent.join("private/sub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 }

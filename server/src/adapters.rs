@@ -362,10 +362,22 @@ async fn run_external_adapter(
     ctx: &AdapterRunContext<'_>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
-    let binary_path = match verify_pinned_adapter_binary(ctx.workspace_root, config) {
-        Ok(path) => path,
-        Err(err) => {
+    let ws_root = ctx.workspace_root.to_path_buf();
+    let owned_config = config.clone();
+    let binary_path = match tokio::task::spawn_blocking(move || {
+        verify_pinned_adapter_binary(&ws_root, &owned_config)
+    })
+    .await
+    {
+        Ok(Ok(path)) => path,
+        Ok(Err(err)) => {
             eprintln!("[kat0-pipeline] Refusing to execute external adapter {name:?}: {err}");
+            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        }
+        Err(err) => {
+            eprintln!(
+                "[kat0-pipeline] External adapter verification task failed for {name:?}: {err}"
+            );
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
@@ -404,73 +416,85 @@ async fn run_external_adapter(
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(request_line.as_bytes()).await.is_err() {
-            terminate_child(&mut child, ctx.shutdown_grace).await;
-            return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
-        }
-        let _ = stdin.shutdown().await;
-    }
-
+    let stdin = child.stdin.take();
     let Some(mut stdout) = child.stdout.take() else {
+        drop(stdin);
         terminate_child(&mut child, ctx.shutdown_grace).await;
         return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
     };
 
-    let exchange = async {
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 2048];
-        let max_len = MAX_ADAPTER_MESSAGE_BYTES + 2;
-        while raw.len() < max_len {
-            let to_read = (max_len - raw.len()).min(chunk.len());
-            let n = stdout
-                .read(&mut chunk[..to_read])
+    let waited = {
+        let exchange = async {
+            if let Some(mut stdin) = stdin {
+                stdin
+                    .write_all(request_line.as_bytes())
+                    .await
+                    .map_err(|_| ProtocolFailureKind::Execution)?;
+                let _ = stdin.shutdown().await;
+            }
+            let max_len = MAX_ADAPTER_MESSAGE_BYTES + 2;
+            let read_cap = max_len.saturating_add(1);
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while raw.len() < read_cap {
+                let to_read = (read_cap - raw.len()).min(chunk.len());
+                let n = stdout
+                    .read(&mut chunk[..to_read])
+                    .await
+                    .map_err(|_| ProtocolFailureKind::Execution)?;
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            // Reject oversized stdout immediately before `child.wait()` so a noisy adapter
+            // cannot deadlock on a full pipe buffer.
+            if raw.len() > max_len {
+                return Err(ProtocolFailureKind::Execution);
+            }
+            let status = child
+                .wait()
                 .await
                 .map_err(|_| ProtocolFailureKind::Execution)?;
-            if n == 0 {
-                break;
+            let text = String::from_utf8(raw).map_err(|_| ProtocolFailureKind::Execution)?;
+            let first_line = text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .ok_or(ProtocolFailureKind::Execution)?;
+            let resp = AdapterResponse::decode_line(first_line)
+                .map_err(|_| ProtocolFailureKind::Execution)?;
+            Ok((status.success(), resp))
+        };
+
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    Ok(None)
+                } else {
+                    Err(ProtocolFailureKind::Execution)
+                }
             }
-            raw.extend_from_slice(&chunk[..n]);
+            result = async {
+                match ctx.timeout_ms {
+                    Some(ms) => match timeout(Duration::from_millis(ms), exchange).await {
+                        Ok(inner) => inner.map(Some),
+                        Err(_) => Err(ProtocolFailureKind::Timeout),
+                    },
+                    None => exchange.await.map(Some),
+                }
+            } => result,
         }
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| ProtocolFailureKind::Execution)?;
-        if raw.len() > MAX_ADAPTER_MESSAGE_BYTES + 2 {
-            return Err(ProtocolFailureKind::Execution);
-        }
-        let text = String::from_utf8(raw).map_err(|_| ProtocolFailureKind::Execution)?;
-        let first_line = text
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .ok_or(ProtocolFailureKind::Execution)?;
-        let resp =
-            AdapterResponse::decode_line(first_line).map_err(|_| ProtocolFailureKind::Execution)?;
-        Ok((status.success(), resp))
     };
 
-    let waited = tokio::select! {
-        biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                terminate_child(&mut child, ctx.shutdown_grace).await;
-                return StepRunOutcome::Cancelled;
-            }
-            return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
-        }
-        result = async {
-            match ctx.timeout_ms {
-                Some(ms) => match timeout(Duration::from_millis(ms), exchange).await {
-                    Ok(inner) => inner,
-                    Err(_) => Err(ProtocolFailureKind::Timeout),
-                },
-                None => exchange.await,
-            }
-        } => result,
-    };
+    drop(stdout);
 
     match waited {
-        Ok((child_ok, resp)) => {
+        Ok(None) => {
+            terminate_child(&mut child, ctx.shutdown_grace).await;
+            StepRunOutcome::Cancelled
+        }
+        Ok(Some((child_ok, resp))) => {
             if !resp.outputs.is_empty() {
                 let _ = append_sanitized_outputs(ctx.output_path, &resp.outputs).await;
             }
@@ -671,5 +695,101 @@ mod tests {
             None
         );
         assert_eq!(strip_verbatim_drive_str("/tmp/tools/adapter.sh"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_adapter_rejects_oversized_stdout_without_deadlock_and_respects_timeout() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let tools = ws.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+
+        // 1. Adapter that floods stdout past MAX_ADAPTER_MESSAGE_BYTES without waiting on stdin.
+        let flood_bin = tools.join("flood.sh");
+        let flood_bytes = MAX_ADAPTER_MESSAGE_BYTES + 4096;
+        std::fs::write(
+            &flood_bin,
+            format!("#!/bin/sh\nhead -c {flood_bytes} /dev/zero | tr '\\0' 'A'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&flood_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let flood_sha =
+            kat0_pipeline_engine::sha256::hex_prefix(&std::fs::read(&flood_bin).unwrap(), 32);
+
+        let flood_cfg = ExternalAdapterConfig {
+            path: "tools/flood.sh".to_owned(),
+            sha256: flood_sha,
+            capabilities: std::collections::BTreeSet::new(),
+        };
+        let mut adapters = BTreeMap::new();
+        adapters.insert("flood".to_owned(), flood_cfg);
+
+        // 2. Adapter that ignores stdin and sleeps indefinitely; timeout_ms must abort it.
+        let hang_bin = tools.join("hang.sh");
+        std::fs::write(&hang_bin, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hang_sha =
+            kat0_pipeline_engine::sha256::hex_prefix(&std::fs::read(&hang_bin).unwrap(), 32);
+        adapters.insert(
+            "hang".to_owned(),
+            ExternalAdapterConfig {
+                path: "tools/hang.sh".to_owned(),
+                sha256: hang_sha,
+                capabilities: std::collections::BTreeSet::new(),
+            },
+        );
+
+        let output_path = ws.join("output.env");
+        let env = BTreeMap::new();
+        let (_tx, mut cancel_rx) = watch::channel(false);
+
+        let flood_ctx = AdapterRunContext {
+            job_id: "j1",
+            step_id: "s1",
+            cwd: ws,
+            workspace_root: ws,
+            output_path: &output_path,
+            env: &env,
+            timeout_ms: Some(10_000),
+            shutdown_grace: Duration::from_millis(200),
+            external_adapters: &adapters,
+        };
+        let started = std::time::Instant::now();
+        let outcome = run_adapter_step("flood", &BTreeMap::new(), &flood_ctx, &mut cancel_rx).await;
+        assert!(
+            matches!(
+                outcome,
+                StepRunOutcome::Failed(ProtocolFailureKind::Execution)
+            ),
+            "oversized stdout should fail with Execution without waiting for timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "oversized stdout handler took too long ({:?}), possible pipe deadlock",
+            started.elapsed()
+        );
+
+        let hang_ctx = AdapterRunContext {
+            timeout_ms: Some(150),
+            ..flood_ctx
+        };
+        let started_hang = std::time::Instant::now();
+        let outcome_hang =
+            run_adapter_step("hang", &BTreeMap::new(), &hang_ctx, &mut cancel_rx).await;
+        assert!(
+            matches!(
+                outcome_hang,
+                StepRunOutcome::Failed(ProtocolFailureKind::Timeout)
+            ),
+            "stalled adapter must fail with Timeout"
+        );
+        assert!(
+            started_hang.elapsed() < Duration::from_secs(3),
+            "stalled adapter exceeded timeout window ({:?})",
+            started_hang.elapsed()
+        );
     }
 }

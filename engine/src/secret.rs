@@ -261,6 +261,11 @@ impl SecretRedactor {
         self.secrets.is_empty()
     }
 
+    /// Returns the UTF-8 byte length of the longest registered secret, or `0` when empty.
+    pub fn max_secret_len(&self) -> usize {
+        self.secrets.first().map_or(0, SecretString::len)
+    }
+
     /// Replaces every registered secret occurrence in `text` with [`REDACTED_MARKER`].
     pub fn redact(&self, text: &str) -> String {
         if self.secrets.is_empty() || text.is_empty() {
