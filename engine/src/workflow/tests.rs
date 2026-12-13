@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use kat0_pipeline_protocol::limits::MAX_WORKFLOW_BYTES;
+
 use super::*;
 
 const SAMPLE_TOML: &str = r#"

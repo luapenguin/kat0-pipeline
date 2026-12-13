@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::{
+    ffi::OsString,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
+use kat0_pipeline_engine::{ShardSpec, ShardStrategy};
 use kat0_pipeline_protocol::model::Status;
 
 use super::*;
