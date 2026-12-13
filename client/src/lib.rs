@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! Client-side WebAssembly (Leptos CSR) pipeline report and live SSE viewer.
+//!
+//! Hydrates the `#panel` container from the embedded `<script id="run-data" type="application/json">`
+//! snapshot and, when `data-live="true"` is present, subscribes to `/events` (with `/snapshot`
+//! fallback) to render live pipeline state transitions without external network access.
+
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
 
 use kat0_pipeline_protocol::model::{
@@ -19,6 +26,18 @@ use components::{
 };
 use graph::pipeline;
 
+/// Hydrates the pipeline report panel into the `#panel` DOM element from the embedded
+/// `#run-data` JSON snapshot.
+///
+/// When `#panel` has `data-live="true"`, the mounted view opens a same-origin SSE stream to
+/// `/events` (falling back to `/snapshot`) to apply live run updates; otherwise it renders in
+/// strictly offline mode.
+///
+/// # Errors
+///
+/// Returns a [`JsValue`] error string when `#panel` or `#run-data` is missing from the DOM,
+/// `#panel` is not an `HtmlElement`, the snapshot JSON fails to deserialize, or the pipeline
+/// definition fails protocol validation.
 #[wasm_bindgen(js_name = hydrate)]
 pub fn mount_report() -> Result<(), JsValue> {
     let document = document();

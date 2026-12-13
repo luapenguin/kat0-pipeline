@@ -88,8 +88,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedWatch, String> {
     let mut workflow_path: Option<PathBuf> = None;
     let mut index = 0;
 
-    while index < args.len() {
-        let flag = &args[index];
+    while let Some(flag) = args.get(index) {
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(ParsedWatch::Help),
             Some("--paths" | "--path") => {

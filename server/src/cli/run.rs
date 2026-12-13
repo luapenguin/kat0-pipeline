@@ -76,8 +76,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
     let mut junit_path: Option<PathBuf> = None;
     let mut index = 0;
 
-    while index < args.len() {
-        let flag = &args[index];
+    while let Some(flag) = args.get(index) {
         if flag == "--" {
             index += 1;
             break;
@@ -209,7 +208,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedRun, String> {
                 .to_owned(),
         );
     };
-    let child_args = args[index + 1..].to_vec();
+    let child_args = args.get(index + 1..).unwrap_or_default().to_vec();
     Ok(ParsedRun::Command(RunCommand {
         ui,
         write_html,

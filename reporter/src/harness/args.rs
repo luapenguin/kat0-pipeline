@@ -63,8 +63,8 @@ impl HarnessArgs {
     pub fn parse(args: &[OsString]) -> Result<Self, String> {
         let mut parsed = Self::default();
         let mut index = 0;
-        while index < args.len() {
-            match args[index].to_str() {
+        while let Some(arg) = args.get(index) {
+            match arg.to_str() {
                 Some("--list") => {
                     parsed.list = true;
                     index += 1;

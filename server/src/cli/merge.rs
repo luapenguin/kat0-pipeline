@@ -53,8 +53,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedMerge, String> {
     let mut write_html = true;
     let mut index = 0;
 
-    while index < args.len() {
-        let arg = &args[index];
+    while let Some(arg) = args.get(index) {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedMerge::Help),
             Some("--no-html") => {

@@ -80,8 +80,8 @@ fn parse_set(args: &[OsString]) -> Result<ParsedVault, String> {
     let mut source: Option<VaultValueSource> = None;
     let mut idx = 0;
 
-    while idx < args.len() {
-        match args[idx].to_str() {
+    while let Some(arg) = args.get(idx) {
+        match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedVault::Help),
             Some("--vault") => {
                 let val = args
@@ -138,8 +138,8 @@ fn parse_set(args: &[OsString]) -> Result<ParsedVault, String> {
 fn parse_list(args: &[OsString]) -> Result<ParsedVault, String> {
     let mut vault_path = PathBuf::from(DEFAULT_VAULT_PATH);
     let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].to_str() {
+    while let Some(arg) = args.get(idx) {
+        match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedVault::Help),
             Some("--vault") => {
                 let val = args
@@ -163,8 +163,8 @@ fn parse_remove(args: &[OsString]) -> Result<ParsedVault, String> {
     let mut vault_path = PathBuf::from(DEFAULT_VAULT_PATH);
     let mut name: Option<String> = None;
     let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].to_str() {
+    while let Some(arg) = args.get(idx) {
+        match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedVault::Help),
             Some("--vault") => {
                 let val = args

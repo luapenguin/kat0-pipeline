@@ -37,7 +37,7 @@ async fn alternate_flow() -> TestResult<Value> {
     let fixture = workspace_root().join("server/fixtures/web_regression.json");
     let bytes = tokio::fs::read(fixture).await?;
     let mut document: Value = serde_json::from_slice(&bytes)?;
-    if document["schema_version"] != 2 {
+    if document.get("schema_version") != Some(&json!(2)) {
         return Err("Canonical fixture must be a v2 snapshot".into());
     }
 
@@ -55,14 +55,18 @@ async fn alternate_flow() -> TestResult<Value> {
         .and_then(|column| column.get_mut("jobs"))
         .and_then(Value::as_array_mut)
         .ok_or("Missing Regression stage jobs")?;
-    regression.retain(|job| job["id"] == "browse-orgs");
+    regression.retain(|job| job.get("id") == Some(&json!("browse-orgs")));
     let jobs = snapshot
         .get_mut("jobs")
         .and_then(Value::as_object_mut)
         .ok_or("Missing jobs map in snapshot")?;
     jobs.retain(|id, _| matches!(id.as_str(), "prepare-env" | "browse-orgs"));
-    snapshot["definition"]["title"] = json!(TITLE);
-    snapshot["definition"]["description"] = json!(DESCRIPTION);
+    let definition = snapshot
+        .get_mut("definition")
+        .and_then(Value::as_object_mut)
+        .ok_or("Missing definition in snapshot")?;
+    definition.insert("title".into(), json!(TITLE));
+    definition.insert("description".into(), json!(DESCRIPTION));
     Ok(document)
 }
 
@@ -129,7 +133,9 @@ async fn check_updates(page: &Page, path: &Path, document: &mut Value) -> TestRe
         .await?;
     check_metrics(page.locator(PAGINATION), "Running", "6.5 s").await?;
 
-    document["snapshot"]["elapsed_ms"] = json!(49_300);
+    *document
+        .pointer_mut("/snapshot/elapsed_ms")
+        .ok_or("Missing /snapshot/elapsed_ms")? = json!(49_300);
     replace_snapshot(path, document)?;
     check_run(page, "Running", "49.3 s").await?;
     check_metrics(page.locator(BROWSE_DETAIL), "Running", "9.3 s").await?;

@@ -147,12 +147,11 @@ pub(super) async fn run_single_step(
         StepCommand::Shell(script) => build_shell_command(script),
         StepCommand::Argv { program, args } => {
             if program == "kat0-pipeline"
-                && args.len() == 4
-                && args[0] == "output"
-                && args[1] == "set"
+                && let [sub, action, key, value] = args.as_slice()
+                && sub == "output"
+                && action == "set"
             {
-                return match crate::cli::output::write_output_entry(output_path, &args[2], &args[3])
-                {
+                return match crate::cli::output::write_output_entry(output_path, key, value) {
                     Ok(()) => StepRunOutcome::Passed,
                     Err(err) => {
                         let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
@@ -534,7 +533,9 @@ pub(super) async fn pump_redacted_chunks<R, F>(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        pending.extend_from_slice(&chunk[..read]);
+        if let Some(bytes) = chunk.get(..read) {
+            pending.extend_from_slice(bytes);
+        }
 
         // Flush complete `\n`-terminated lines immediately so live logs stay responsive.
         while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {

@@ -177,23 +177,34 @@ fn expand_and_run_dynamic(document: &mut Value) {
 }
 
 fn finish_dynamic(document: &mut Value) {
-    document["summary"]["cases_passed"] = json!(2);
-    document["summary"]["duration_ms"] = json!(500);
-    let snap = &mut document["snapshot"];
-    snap["status"] = json!("passed");
-    snap["elapsed_ms"] = json!(500);
-    snap["jobs"]["test_pkg__alpha"] = json!({
-        "row": { "status": "passed", "started_ms": 160, "duration_ms": 140 },
-        "steps": {
-            "run": { "status": "passed", "started_ms": 160, "duration_ms": 140 }
+    if let Some(summary) = document.get_mut("summary").and_then(Value::as_object_mut) {
+        summary.insert("cases_passed".into(), json!(2));
+        summary.insert("duration_ms".into(), json!(500));
+    }
+    if let Some(snap) = document.get_mut("snapshot").and_then(Value::as_object_mut) {
+        snap.insert("status".into(), json!("passed"));
+        snap.insert("elapsed_ms".into(), json!(500));
+        if let Some(jobs) = snap.get_mut("jobs").and_then(Value::as_object_mut) {
+            jobs.insert(
+                "test_pkg__alpha".into(),
+                json!({
+                    "row": { "status": "passed", "started_ms": 160, "duration_ms": 140 },
+                    "steps": {
+                        "run": { "status": "passed", "started_ms": 160, "duration_ms": 140 }
+                    }
+                }),
+            );
+            jobs.insert(
+                "test_pkg__beta".into(),
+                json!({
+                    "row": { "status": "passed", "started_ms": 300, "duration_ms": 200 },
+                    "steps": {
+                        "run": { "status": "passed", "started_ms": 300, "duration_ms": 200 }
+                    }
+                }),
+            );
         }
-    });
-    snap["jobs"]["test_pkg__beta"] = json!({
-        "row": { "status": "passed", "started_ms": 300, "duration_ms": 200 },
-        "steps": {
-            "run": { "status": "passed", "started_ms": 300, "duration_ms": 200 }
-        }
-    });
+    }
 }
 
 fn replace_snapshot(path: &Path, document: &Value) -> TestResult {

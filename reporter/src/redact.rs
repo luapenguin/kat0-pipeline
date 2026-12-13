@@ -109,8 +109,11 @@ fn redact_bearer_tokens(input: &str) -> String {
     while cursor < bytes.len() {
         let remaining = &input[cursor..];
         if remaining.len() > 7
-            && remaining.as_bytes()[..6].eq_ignore_ascii_case(b"bearer")
-            && remaining.as_bytes()[6] == b' '
+            && remaining
+                .as_bytes()
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer"))
+            && remaining.as_bytes().get(6) == Some(&b' ')
         {
             out.push_str(&remaining[..7]);
             let after_prefix = &remaining[7..];

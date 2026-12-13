@@ -52,8 +52,7 @@ fn parse_set(args: &[OsString]) -> Result<ParsedOutput, String> {
     let mut positional: Vec<String> = Vec::new();
     let mut index = 0usize;
 
-    while index < args.len() {
-        let arg = &args[index];
+    while let Some(arg) = args.get(index) {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedOutput::Help),
             Some("--file") => {
@@ -64,7 +63,7 @@ fn parse_set(args: &[OsString]) -> Result<ParsedOutput, String> {
                 index += 2;
             }
             Some("--") => {
-                for tail in &args[index + 1..] {
+                for tail in args.get(index + 1..).unwrap_or_default() {
                     let text = tail
                         .to_str()
                         .ok_or_else(|| "Output key/value must be valid UTF-8".to_owned())?;

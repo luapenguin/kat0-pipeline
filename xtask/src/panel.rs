@@ -24,6 +24,7 @@ const MAX_TOTAL_ASSET_BYTES: usize = 5 * 1024 * 1024;
 type TaskResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AssetEntry {
     file: String,
     bytes: usize,
@@ -31,6 +32,7 @@ struct AssetEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AssetManifest {
     schema_version: u32,
     total_bytes: usize,
@@ -96,11 +98,10 @@ pub fn build_and_stage() -> TaskResult {
         manifest.total_bytes
     );
     for entry in &manifest.assets {
+        let short_sha = entry.sha256.get(..12).unwrap_or(entry.sha256.as_str());
         println!(
-            "  {} — {} bytes (sha256:{})",
-            entry.file,
-            entry.bytes,
-            &entry.sha256[..12]
+            "  {} — {} bytes (sha256:{short_sha})",
+            entry.file, entry.bytes
         );
     }
     Ok(())
@@ -125,13 +126,11 @@ pub fn verify(rebuild: bool) -> TaskResult {
             let mut details = String::new();
             for (staged, actual) in manifest.assets.iter().zip(&expected.assets) {
                 if staged != actual {
+                    let staged_sha = staged.sha256.get(..12).unwrap_or(staged.sha256.as_str());
+                    let actual_sha = actual.sha256.get(..12).unwrap_or(actual.sha256.as_str());
                     details.push_str(&format!(
-                        "\n  {}: manifest={} bytes ({}), actual={} bytes ({})",
-                        staged.file,
-                        staged.bytes,
-                        &staged.sha256[..12],
-                        actual.bytes,
-                        &actual.sha256[..12],
+                        "\n  {}: manifest={} bytes ({staged_sha}), actual={} bytes ({actual_sha})",
+                        staged.file, staged.bytes, actual.bytes,
                     ));
                 }
             }
@@ -280,14 +279,16 @@ fn normalize_wasm_split_marker(wasm: &mut [u8]) {
     const HASH_LEN: usize = 16;
 
     let mut offset = 0;
-    while let Some(pos) = wasm[offset..]
-        .windows(PREFIX.len())
-        .position(|window| window == PREFIX)
-    {
+    while let Some(pos) = wasm.get(offset..).and_then(|tail| {
+        tail.windows(PREFIX.len())
+            .position(|window| window == PREFIX)
+    }) {
         let start = offset + pos + PREFIX.len();
         let end = start + HASH_LEN;
-        if end <= wasm.len() && wasm[start..end].iter().all(u8::is_ascii_hexdigit) {
-            wasm[start..end].fill(b'0');
+        if let Some(hash_slice) = wasm.get_mut(start..end)
+            && hash_slice.iter().all(u8::is_ascii_hexdigit)
+        {
+            hash_slice.fill(b'0');
             offset = end;
         } else {
             offset = start;
@@ -491,5 +492,23 @@ mod tests {
         normalize_wasm_split_marker(&mut b);
         assert_eq!(a, b);
         assert_eq!(a, b"\0asm_WASM_SPLIT_MARKER_0000000000000000version");
+    }
+
+    #[test]
+    fn asset_manifest_and_entry_reject_unknown_fields() {
+        let unknown_manifest_field = r#"{
+            "schema_version": 1,
+            "total_bytes": 1,
+            "assets": [{"file": "panel.js", "bytes": 1, "sha256": "00"}],
+            "extra": true
+        }"#;
+        assert!(serde_json::from_str::<AssetManifest>(unknown_manifest_field).is_err());
+
+        let unknown_entry_field = r#"{
+            "schema_version": 1,
+            "total_bytes": 1,
+            "assets": [{"file": "panel.js", "bytes": 1, "sha256": "00", "unexpected": 1}]
+        }"#;
+        assert!(serde_json::from_str::<AssetManifest>(unknown_entry_field).is_err());
     }
 }

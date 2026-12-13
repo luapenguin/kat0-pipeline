@@ -95,10 +95,13 @@ impl ActiveJobServices {
             let program = self.resolve_program(&cmd_plan.program);
             // Send SIGKILL immediately before `rm -f` so containers whose PID 1 ignores SIGTERM
             // terminate in milliseconds rather than waiting for an engine's 10s stop timeout.
-            if cmd_plan.args.len() == 3 && cmd_plan.args[0] == "rm" && cmd_plan.args[1] == "-f" {
+            if let [cmd, flag, container] = cmd_plan.args.as_slice()
+                && cmd == "rm"
+                && flag == "-f"
+            {
                 let mut kill_cmd = Command::new(&program);
                 kill_cmd
-                    .args(["kill", &cmd_plan.args[2]])
+                    .args(["kill", container.as_str()])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -133,10 +136,13 @@ impl Drop for ActiveJobServices {
         // daemon can never hang `Drop` indefinitely.
         for cmd_plan in self.teardown_commands.iter().rev() {
             let program = self.resolve_program(&cmd_plan.program);
-            if cmd_plan.args.len() == 3 && cmd_plan.args[0] == "rm" && cmd_plan.args[1] == "-f" {
+            if let [cmd, flag, container] = cmd_plan.args.as_slice()
+                && cmd == "rm"
+                && flag == "-f"
+            {
                 let mut kill_cmd = std::process::Command::new(&program);
                 kill_cmd
-                    .args(["kill", &cmd_plan.args[2]])
+                    .args(["kill", container.as_str()])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
@@ -595,7 +601,9 @@ async fn read_bounded_oci_stream<R: AsyncRead + Unpin>(mut stream: R, max_bytes:
             Ok(n) => {
                 if out.len() < max_bytes {
                     let keep = (max_bytes - out.len()).min(n);
-                    out.extend_from_slice(&buf[..keep]);
+                    if let Some(bytes) = buf.get(..keep) {
+                        out.extend_from_slice(bytes);
+                    }
                 }
             }
         }

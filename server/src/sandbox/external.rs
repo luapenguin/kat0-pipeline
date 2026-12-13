@@ -247,14 +247,19 @@ pub(crate) async fn run_external_sandbox_driver(
             let mut chunk = [0u8; 2048];
             while raw.len() < read_cap {
                 let to_read = (read_cap - raw.len()).min(chunk.len());
+                let Some(read_buf) = chunk.get_mut(..to_read) else {
+                    break;
+                };
                 let n = stdout
-                    .read(&mut chunk[..to_read])
+                    .read(read_buf)
                     .await
                     .map_err(|_| ProtocolFailureKind::Execution)?;
                 if n == 0 {
                     break;
                 }
-                raw.extend_from_slice(&chunk[..n]);
+                if let Some(bytes) = chunk.get(..n) {
+                    raw.extend_from_slice(bytes);
+                }
             }
             // Reject oversized stdout immediately before `child.wait()` so a noisy driver cannot
             // deadlock on a full pipe buffer.

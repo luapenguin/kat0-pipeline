@@ -48,7 +48,10 @@ struct SparseIndexEntry {
 pub(super) fn sparse_index_rel_path(crate_name: &str) -> ReleaseResult<String> {
     if crate_name.is_empty()
         || crate_name.len() > 64
-        || !crate_name.as_bytes()[0].is_ascii_alphanumeric()
+        || !crate_name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
         || !crate_name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))

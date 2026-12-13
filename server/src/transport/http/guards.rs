@@ -55,11 +55,8 @@ pub(super) async fn security_guard(
     if (matches!(path, "/events" | "/snapshot")
         || path.starts_with("/artifacts/")
         || path.starts_with("/assets/"))
-        && let Some(fetch_site) = request
-            .headers()
-            .get(&SEC_FETCH_SITE)
-            .and_then(|value| value.to_str().ok())
-        && !matches!(fetch_site, "same-origin" | "none")
+        && let Some(fetch_site) = request.headers().get(&SEC_FETCH_SITE)
+        && !matches!(fetch_site.as_bytes(), b"same-origin" | b"none")
     {
         return apply_security_headers(StatusCode::FORBIDDEN.into_response(), &security.csp);
     }

@@ -301,7 +301,13 @@ impl FixtureRegistry {
                     )
                     .into());
                 };
-                let dep_fixture = &self.fixtures[dep_idx];
+                let Some(dep_fixture) = self.fixtures.get(dep_idx) else {
+                    return Err(format!(
+                        "Fixture {} references invalid dependency index {dep_idx}",
+                        fixture.type_name
+                    )
+                    .into());
+                };
                 if dep_fixture.scope > fixture.scope {
                     return Err(format!(
                         "Invalid fixture scope dependency: {} ({:?}) cannot depend on narrower {} ({:?})",
@@ -309,8 +315,12 @@ impl FixtureRegistry {
                     )
                     .into());
                 }
-                dependents[dep_idx].push(idx);
-                indegree[idx] += 1;
+                if let Some(dep_list) = dependents.get_mut(dep_idx) {
+                    dep_list.push(idx);
+                }
+                if let Some(deg) = indegree.get_mut(idx) {
+                    *deg += 1;
+                }
             }
         }
 
@@ -324,10 +334,14 @@ impl FixtureRegistry {
         let mut topo = Vec::with_capacity(count);
         while let Some(current) = ready.pop_front() {
             topo.push(current);
-            for &child in &dependents[current] {
-                indegree[child] -= 1;
-                if indegree[child] == 0 {
-                    ready.push_back(child);
+            if let Some(children) = dependents.get(current) {
+                for &child in children {
+                    if let Some(deg) = indegree.get_mut(child) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.push_back(child);
+                        }
+                    }
                 }
             }
         }
@@ -336,7 +350,7 @@ impl FixtureRegistry {
                 .fixtures
                 .iter()
                 .enumerate()
-                .filter(|(idx, _)| indegree[*idx] > 0)
+                .filter(|(idx, _)| indegree.get(*idx).copied().unwrap_or(0) > 0)
                 .map(|(_, f)| f.type_name)
                 .collect();
             return Err(format!(
@@ -348,8 +362,9 @@ impl FixtureRegistry {
 
         let mut by_scope: BTreeMap<FixtureScope, Vec<usize>> = BTreeMap::new();
         for idx in topo {
-            let scope = self.fixtures[idx].scope;
-            by_scope.entry(scope).or_default().push(idx);
+            if let Some(fixture) = self.fixtures.get(idx) {
+                by_scope.entry(fixture.scope).or_default().push(idx);
+            }
         }
 
         Ok(Arc::new(FixturePlan {
@@ -440,7 +455,9 @@ impl FixtureScopeGuard {
 
         let indices = plan.by_scope.get(&scope).cloned().unwrap_or_default();
         for idx in indices {
-            let fixture = &plan.fixtures[idx];
+            let Some(fixture) = plan.fixtures.get(idx) else {
+                continue;
+            };
             let ctx = FixtureContext {
                 meta: meta.clone(),
                 values: guard.values.clone(),

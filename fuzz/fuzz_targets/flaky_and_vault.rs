@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #![no_main]
+#![forbid(unsafe_code)]
 
 use kat0_pipeline_engine::{
     QuarantinePolicy, SecretRedactor, SecretString, validate_secret_name, validate_secret_value,
