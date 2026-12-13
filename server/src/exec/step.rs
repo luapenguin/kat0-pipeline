@@ -115,17 +115,28 @@ pub(crate) fn build_shell_command(script: &str) -> Command {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct NativeStepContext<'a> {
+    pub(super) job_id: &'a str,
+    pub(super) step: &'a CompiledStep,
+    pub(super) cwd: &'a Path,
+    pub(super) output_path: &'a Path,
+    pub(super) job_secret_env: &'a BTreeMap<String, SecretString>,
+    pub(super) service_env: &'a BTreeMap<String, String>,
+}
+
 pub(super) async fn run_single_step(
-    job_id: &str,
-    step: &CompiledStep,
-    cwd: &Path,
-    output_path: &Path,
-    job_secret_env: &BTreeMap<String, SecretString>,
-    service_env: &BTreeMap<String, String>,
+    step_ctx: &NativeStepContext<'_>,
     runtime: &JobRuntimeContext,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
+    let NativeStepContext {
+        job_id,
+        step,
+        cwd,
+        output_path,
+        job_secret_env,
+        service_env,
+    } = *step_ctx;
     let mut merged_env = service_env.clone();
     for (key, secret) in job_secret_env {
         merged_env.insert(key.clone(), secret.expose_secret().to_owned());
@@ -274,21 +285,36 @@ pub(super) async fn run_single_step(
     outcome
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SandboxedStepContext<'a> {
+    pub(super) job_id: &'a str,
+    pub(super) sandbox: &'a SandboxSpec,
+    pub(super) working_subdir: Option<&'a str>,
+    pub(super) step: &'a CompiledStep,
+    pub(super) attempt: u16,
+    pub(super) output_host_dir: &'a Path,
+    pub(super) artifacts_host_dir: &'a Path,
+    pub(super) job_secret_env: &'a BTreeMap<String, SecretString>,
+    pub(super) service_env: &'a BTreeMap<String, String>,
+    pub(super) service_network: Option<&'a str>,
+}
+
 pub(super) async fn run_sandboxed_step(
-    job_id: &str,
-    sandbox: &SandboxSpec,
-    working_subdir: Option<&str>,
-    step: &CompiledStep,
-    attempt: u16,
-    output_host_dir: &Path,
-    artifacts_host_dir: &Path,
-    job_secret_env: &BTreeMap<String, SecretString>,
-    service_env: &BTreeMap<String, String>,
-    service_network: Option<&str>,
+    step_ctx: &SandboxedStepContext<'_>,
     runtime: &JobRuntimeContext,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
+    let SandboxedStepContext {
+        job_id,
+        sandbox,
+        working_subdir,
+        step,
+        attempt,
+        output_host_dir,
+        artifacts_host_dir,
+        job_secret_env,
+        service_env,
+        service_network,
+    } = *step_ctx;
     let command_argv = match &step.command {
         StepCommand::Shell(script) => {
             vec![

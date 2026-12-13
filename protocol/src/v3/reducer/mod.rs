@@ -253,15 +253,15 @@ impl RunState {
                 at_ms,
                 kind,
                 reason,
-            } => self.finish_step(
-                &job_id,
-                case_id.as_deref(),
-                &step_id,
+            } => self.finish_step(transitions::StepFinishParams {
+                job_id: &job_id,
+                case_id: case_id.as_deref(),
+                step_id: &step_id,
                 status,
                 at_ms,
                 kind,
                 reason,
-            )?,
+            })?,
             Event::CaseFinished {
                 job_id,
                 case_id,

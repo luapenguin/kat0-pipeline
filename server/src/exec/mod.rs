@@ -20,7 +20,7 @@ mod workflow;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -182,13 +182,8 @@ impl LiveEmitter {
 }
 
 /// Loads, validates, and executes a declarative TOML or JSON workflow file.
-pub(crate) async fn execute(options: ExecOptions) -> RunResult {
-    if let OutputTarget::FlatDir(dir) = &options.output {
-        validate_flat_output_dir(dir).await?;
-    }
-    if let Some(junit_path) = &options.junit_path {
-        junit::validate_target(junit_path).await?;
-    }
+pub(crate) async fn execute(mut options: ExecOptions) -> RunResult {
+    validate_exec_targets(&options).await?;
 
     let (workspace_root, root_rel_path) =
         resolve_workspace_root(&options.workflow_path, options.workspace_root.as_deref())?;
@@ -206,80 +201,26 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
 
     let (_ephemeral_store_guard, artifact_store) =
         init_artifact_store(options.artifact_store.as_deref(), &workflow)?;
-    let history_store = match &options.history_db {
-        Some(path) => Some(HistoryStore::open(path)?),
-        None => None,
-    };
+    let history_store = options
+        .history_db
+        .as_deref()
+        .map(HistoryStore::open)
+        .transpose()?;
 
-    let all_declared_secrets: BTreeSet<String> = workflow
-        .jobs
-        .values()
-        .flat_map(|job| job.allowed_secrets.iter().cloned())
-        .chain(
-            workflow
-                .dynamic_templates
-                .values()
-                .flat_map(|tpl| tpl.job.secrets.iter().cloned()),
-        )
-        .collect();
-    let mut secret_chain = ChainedSecretProvider::new();
-    let mut initial_redactor = SecretRedactor::new();
-    if let Some(vault_path) = options.vault_path.clone() {
-        let vault_key = options.vault_key.clone();
-        let (vault, master_key) = tokio::task::spawn_blocking(move || match vault_key {
-            Some(key) => {
-                let vault = EncryptedVaultProvider::open(&vault_path, key.clone())?;
-                Ok::<_, kat0_pipeline_engine::EngineError>((vault, Some(key)))
-            }
-            None => {
-                let vault = EncryptedVaultProvider::open_from_env(&vault_path)?;
-                let key = std::env::var(VAULT_KEY_ENV).ok().map(SecretString::new);
-                Ok((vault, key))
-            }
-        })
-        .await
-        .map_err(|err| format!("Vault open task failed: {err}"))??;
-        if let Some(key) = master_key {
-            initial_redactor.register(&key);
-        }
-        secret_chain.push(Box::new(vault));
-    }
-    secret_chain.push(Box::new(EnvAllowlistProvider::new(all_declared_secrets)?));
-    let secret_provider = Arc::new(secret_chain);
-    let redactor = Arc::new(Mutex::new(initial_redactor));
+    let (secret_provider, redactor) = init_secret_pipeline(
+        &workflow,
+        options.vault_path.clone(),
+        options.vault_key.clone(),
+    )
+    .await?;
     let secret_audits = Arc::new(Mutex::new(Vec::<SecretAuditRecord>::new()));
     let recorded_artifacts = Arc::new(Mutex::new(Vec::<ArtifactDescriptor>::new()));
     let step_error_notes = Arc::new(Mutex::new(StepErrorNotes::new()));
 
     let run_started_unix_ms = current_unix_ms();
     let run_id = crate::runner::next_run_id(run_started_unix_ms);
-    let external_adapters = Arc::new(workflow.adapters.clone());
-    let external_sandbox_drivers = Arc::new(workflow.sandbox_drivers.clone());
-    let (parent_run_id, mut selected_jobs) =
-        resolve_rerun_selection(&options, &workflow, history_store.as_ref()).await?;
-    if let Some(git_ref) = &options.changed_since {
-        let changed_paths = resolve_changed_paths(&workspace_root, git_ref).await?;
-        let impact = compute_impact_selection(&workflow, &changed_paths)?;
-        selected_jobs = Some(match selected_jobs {
-            Some(existing) => {
-                let intersection: BTreeSet<String> = existing
-                    .intersection(&impact.selected_jobs)
-                    .cloned()
-                    .collect();
-                expand_transitive_needs(&workflow, &intersection)
-            }
-            None => impact.selected_jobs,
-        });
-    }
-    let shard_excluded_jobs = resolve_shard_exclusions(
-        &workflow.plan,
-        options.shard,
-        options.shard_strategy,
-        options.shard_timings.as_deref(),
-        history_store.as_ref(),
-        selected_jobs.as_ref(),
-    )
-    .await?;
+    let (parent_run_id, selected_jobs, shard_excluded_jobs) =
+        resolve_job_selection(&options, &workflow, &workspace_root, history_store.as_ref()).await?;
 
     let workers = options.workers_override.unwrap_or(workflow.workers).max(1);
     let fail_fast = options.fail_fast_override.unwrap_or(workflow.fail_fast);
@@ -289,56 +230,22 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
     env_ctx.remove(VAULT_KEY_ENV);
     env_ctx.extend(workflow.env.clone());
 
-    let bundle = match options.bundle {
+    let bundle = match options.bundle.take() {
         Some(prebuilt) => Some(prebuilt),
         None if options.ui.uses_browser() => Some(Arc::new(Bundle::embedded()?)),
         None => None,
     };
 
-    let definition = workflow.plan.definition().clone();
-    let start_event = Event::RunStarted {
-        schema_version: SCHEMA_VERSION,
-        definition,
-        workers: Some(workers),
-    };
-    let state = RunState::start(start_event)?;
+    let mut emitter = start_live_emitter(
+        &options,
+        &workflow,
+        workers,
+        &run_id,
+        bundle.as_ref(),
+        artifact_store.as_ref(),
+    )?;
 
-    let mut terminal = (!options.json_output && options.ui.uses_terminal())
-        .then(|| TerminalPresenter::stdout_with_options(options.verbose));
-    if let Some(term) = terminal.as_mut() {
-        term.on_start(&state);
-    }
-
-    let browser = if options.ui.uses_browser()
-        && let Some(bundle_ref) = bundle.as_ref()
-    {
-        match BrowserSession::start_with_artifacts(
-            Arc::new(state.snapshot().clone()),
-            Arc::clone(bundle_ref),
-            options.open_browser,
-            artifact_store
-                .as_ref()
-                .map(|store| (Arc::clone(store), run_id.clone())),
-        ) {
-            Ok(session) => Some(session),
-            Err(error) => {
-                eprintln!("[kat0-pipeline] Live browser viewer unavailable: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let started_at = Instant::now();
-    let mut emitter = LiveEmitter {
-        state,
-        terminal,
-        browser,
-        started_at,
-    };
-
-    let mut scheduler = workflow.plan.scheduler(SchedulerOptions {
+    let scheduler = workflow.plan.scheduler(SchedulerOptions {
         max_workers: workers,
         fail_fast,
         retry_budget: workflow.retry_budget.clone(),
@@ -349,30 +256,16 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
         shard_excluded_jobs,
     });
 
-    let sandbox_runner: Arc<dyn SandboxRunner> = {
-        #[cfg(test)]
-        {
-            options
-                .sandbox_runner
-                .clone()
-                .unwrap_or_else(|| Arc::new(ProcessSandboxRunner::new()))
-        }
-        #[cfg(not(test))]
-        {
-            Arc::new(ProcessSandboxRunner::new())
-        }
-    };
-
     let job_runtime = Arc::new(JobRuntimeContext {
         run_id: run_id.clone(),
         workspace_root: workspace_root.clone(),
-        started_at,
+        started_at: emitter.started_at,
         shutdown_grace: options.shutdown_grace,
         strict_digests: options.strict_digests,
         json_output: options.json_output,
-        sandbox_runner,
-        external_adapters,
-        external_sandbox_drivers,
+        sandbox_runner: build_sandbox_runner(&options),
+        external_adapters: Arc::new(workflow.adapters.clone()),
+        external_sandbox_drivers: Arc::new(workflow.sandbox_drivers.clone()),
         artifact_store,
         secret_provider,
         redactor: Arc::clone(&redactor),
@@ -381,211 +274,16 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
         step_error_notes: Arc::clone(&step_error_notes),
     });
 
-    let (msg_tx, mut msg_rx) = mpsc::channel::<WorkerMsg>(512);
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let mut external_cancel = options.external_cancel;
-    let mut in_flight: JoinSet<()> = JoinSet::new();
-    let mut interrupted = false;
-    let mut expanded_templates: BTreeSet<String> = BTreeSet::new();
-    let mut expansion_error: Option<String> = None;
-
-    loop {
-        for action in scheduler.poll() {
-            match action {
-                ScheduleAction::Skip { job_id, reason } => {
-                    let at_ms = emitter.now_ms();
-                    emitter.apply(Event::JobFinished {
-                        job_id,
-                        status: TerminalStatus::Skipped,
-                        at_ms,
-                        kind: None,
-                        reason: Some(reason),
-                    })?;
-                }
-                ScheduleAction::Start { job_id, attempt } => {
-                    let Some(compiled_job) = workflow.jobs.get(&job_id).cloned() else {
-                        continue;
-                    };
-                    let eval_ctx = scheduler.eval_context_for(&job_id);
-                    let at_ms = emitter.now_ms();
-                    emitter.apply(Event::JobStarted {
-                        job_id: job_id.clone(),
-                        at_ms,
-                        attempt: (attempt > 1).then_some(attempt),
-                    })?;
-                    spawn_job_attempt(
-                        &mut in_flight,
-                        compiled_job,
-                        eval_ctx,
-                        Arc::clone(&job_runtime),
-                        msg_tx.clone(),
-                        cancel_rx.clone(),
-                    );
-                }
-            }
-        }
-
-        if in_flight.is_empty() && scheduler.is_complete() {
-            break;
-        }
-
-        tokio::select! {
-            biased;
-            () = signal::next_shutdown_signal(), if !interrupted => {
-                interrupted = true;
-                scheduler.mark_cancelled();
-                let _ = cancel_tx.send(true);
-                eprintln!(
-                    "[kat0-pipeline] Cancellation requested; waiting up to {}ms for active steps to exit.",
-                    options.shutdown_grace.as_millis()
-                );
-            }
-            () = wait_external_cancel(&mut external_cancel), if !interrupted => {
-                interrupted = true;
-                scheduler.mark_cancelled();
-                let _ = cancel_tx.send(true);
-                eprintln!(
-                    "[kat0-pipeline] Run cancelled; waiting up to {}ms for active steps to exit.",
-                    options.shutdown_grace.as_millis()
-                );
-            }
-            Some(msg) = msg_rx.recv() => {
-                match msg {
-                    WorkerMsg::Event(event) => {
-                        let event = clamp_event_clock(event, emitter.now_ms());
-                        if let Err(error) = emitter.apply(event) {
-                            eprintln!("[kat0-pipeline] Ignored invalid transition: {error}");
-                        }
-                    }
-                    WorkerMsg::JobDone { job_id, outcome } => {
-                        let at_ms = emitter.now_ms();
-                        let terminal_status = status_to_terminal(outcome.status);
-                        let kind = (terminal_status == TerminalStatus::Failed)
-                            .then(|| outcome.failure_kind.unwrap_or(ProtocolFailureKind::Execution));
-                        emitter.apply(Event::JobFinished {
-                            job_id: job_id.clone(),
-                            status: terminal_status,
-                            at_ms,
-                            kind,
-                            reason: None,
-                        })?;
-
-                        let completed_status = outcome.status;
-                        let completed_outputs = outcome.outputs.clone();
-                        if let Some(decision) = scheduler.record_outcome(&job_id, outcome)? {
-                            if decision.delay_ms > 0 {
-                                let delay = Duration::from_millis(decision.delay_ms);
-                                let mut cancel_wait = cancel_rx.clone();
-                                tokio::select! {
-                                    () = sleep(delay) => {}
-                                    _ = cancel_wait.changed() => {}
-                                }
-                            }
-                            if let Some(next_attempt) = scheduler.begin_retry(&job_id)?
-                                && let Some(compiled_job) = workflow.jobs.get(&job_id).cloned()
-                            {
-                                let eval_ctx = scheduler.eval_context_for(&job_id);
-                                let retry_ms = emitter.now_ms();
-                                emitter.apply(Event::JobStarted {
-                                    job_id: job_id.clone(),
-                                    at_ms: retry_ms,
-                                    attempt: Some(next_attempt),
-                                })?;
-                                spawn_job_attempt(
-                                    &mut in_flight,
-                                    compiled_job,
-                                    eval_ctx,
-                                    Arc::clone(&job_runtime),
-                                    msg_tx.clone(),
-                                    cancel_rx.clone(),
-                                );
-                            }
-                        } else if completed_status == Status::Passed
-                            && !interrupted
-                            && expansion_error.is_none()
-                        {
-                            let matching_templates: Vec<_> = workflow
-                                .dynamic_templates
-                                .values()
-                                .filter(|tpl| {
-                                    tpl.source_job_id == job_id
-                                        && !expanded_templates.contains(&tpl.template_id)
-                                })
-                                .cloned()
-                                .collect();
-                            for tpl in matching_templates {
-                                let Some(raw_json) = completed_outputs.get(&tpl.output_key) else {
-                                    continue;
-                                };
-                                match scheduler.expand_from_output(&job_id, &tpl, raw_json) {
-                                    Ok(expanded) => {
-                                        if options.strict_digests {
-                                            for dyn_job in expanded.compiled_jobs.values() {
-                                                let strict_res = dyn_job
-                                                    .sandbox
-                                                    .validate(true)
-                                                    .and_then(|()| {
-                                                        validate_job_services(
-                                                            &dyn_job.id,
-                                                            &dyn_job.services,
-                                                            &dyn_job.sandbox,
-                                                            true,
-                                                        )
-                                                    });
-                                                if let Err(err) = strict_res {
-                                                    let msg = scrub_with_redactor(
-                                                        &redactor,
-                                                        &format!(
-                                                            "Dynamic job {:?} failed strict-digests validation: {err}",
-                                                            dyn_job.id
-                                                        ),
-                                                    );
-                                                    eprintln!("[kat0-pipeline] {msg}");
-                                                    expansion_error = Some(msg);
-                                                    scheduler.mark_cancelled();
-                                                    let _ = cancel_tx.send(true);
-                                                    break;
-                                                }
-                                            }
-                                            if expansion_error.is_some() {
-                                                break;
-                                            }
-                                        }
-                                        emitter.apply(expanded.event)?;
-                                        workflow.jobs.extend(expanded.compiled_jobs);
-                                        expanded_templates.insert(tpl.template_id);
-                                    }
-                                    Err(err) => {
-                                        let msg = scrub_with_redactor(
-                                            &redactor,
-                                            &format!(
-                                                "Dynamic expansion for template {:?} from job {job_id:?} failed: {err}",
-                                                tpl.template_id
-                                            ),
-                                        );
-                                        eprintln!("[kat0-pipeline] {msg}");
-                                        expansion_error = Some(msg);
-                                        scheduler.mark_cancelled();
-                                        let _ = cancel_tx.send(true);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
-        }
-    }
-
-    drop(msg_tx);
-    while let Some(msg) = msg_rx.recv().await {
-        if let WorkerMsg::Event(event) = msg {
-            let event = clamp_event_clock(event, emitter.now_ms());
-            let _ = emitter.apply(event);
-        }
-    }
+    let external_cancel = options.external_cancel.take();
+    let (interrupted, expansion_error, overall_status) = run_exec_loop(
+        &mut workflow,
+        scheduler,
+        &mut emitter,
+        job_runtime,
+        &options,
+        external_cancel,
+    )
+    .await?;
 
     let (git_sha, git_branch) = tokio::join!(
         detect_git_metadata(&workspace_root, &["rev-parse", "HEAD"]),
@@ -596,7 +294,7 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
     let final_outcome = if expansion_error.is_some() {
         RunOutcome::Failed
     } else {
-        match scheduler.overall_status() {
+        match overall_status {
             Status::Passed => RunOutcome::Passed,
             Status::Cancelled => RunOutcome::Cancelled,
             _ => RunOutcome::Failed,
@@ -662,6 +360,437 @@ pub(crate) async fn execute(options: ExecOptions) -> RunResult {
         expansion_error,
     })
     .await
+}
+
+async fn validate_exec_targets(options: &ExecOptions) -> RunResult {
+    if let OutputTarget::FlatDir(dir) = &options.output {
+        validate_flat_output_dir(dir).await?;
+    }
+    if let Some(junit_path) = &options.junit_path {
+        junit::validate_target(junit_path).await?;
+    }
+    Ok(())
+}
+
+async fn init_secret_pipeline(
+    workflow: &kat0_pipeline_engine::CompiledWorkflow,
+    vault_path: Option<PathBuf>,
+    vault_key: Option<SecretString>,
+) -> Result<
+    (Arc<ChainedSecretProvider>, Arc<Mutex<SecretRedactor>>),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let all_declared_secrets: BTreeSet<String> = workflow
+        .jobs
+        .values()
+        .flat_map(|job| job.allowed_secrets.iter().cloned())
+        .chain(
+            workflow
+                .dynamic_templates
+                .values()
+                .flat_map(|tpl| tpl.job.secrets.iter().cloned()),
+        )
+        .collect();
+    let mut secret_chain = ChainedSecretProvider::new();
+    let mut initial_redactor = SecretRedactor::new();
+    if let Some(vault_path) = vault_path {
+        let (vault, master_key) = tokio::task::spawn_blocking(move || match vault_key {
+            Some(key) => {
+                let vault = EncryptedVaultProvider::open(&vault_path, key.clone())?;
+                Ok::<_, kat0_pipeline_engine::EngineError>((vault, Some(key)))
+            }
+            None => {
+                let vault = EncryptedVaultProvider::open_from_env(&vault_path)?;
+                let key = std::env::var(VAULT_KEY_ENV).ok().map(SecretString::new);
+                Ok((vault, key))
+            }
+        })
+        .await
+        .map_err(|err| format!("Vault open task failed: {err}"))??;
+        if let Some(key) = master_key {
+            initial_redactor.register(&key);
+        }
+        secret_chain.push(Box::new(vault));
+    }
+    secret_chain.push(Box::new(EnvAllowlistProvider::new(all_declared_secrets)?));
+    Ok((
+        Arc::new(secret_chain),
+        Arc::new(Mutex::new(initial_redactor)),
+    ))
+}
+
+type ExecSelection = (Option<String>, Option<BTreeSet<String>>, BTreeSet<String>);
+
+async fn resolve_job_selection(
+    options: &ExecOptions,
+    workflow: &kat0_pipeline_engine::CompiledWorkflow,
+    workspace_root: &Path,
+    history_store: Option<&HistoryStore>,
+) -> Result<ExecSelection, Box<dyn std::error::Error + Send + Sync>> {
+    let (parent_run_id, mut selected_jobs) =
+        resolve_rerun_selection(options, workflow, history_store).await?;
+    if let Some(git_ref) = &options.changed_since {
+        let changed_paths = resolve_changed_paths(workspace_root, git_ref).await?;
+        let impact = compute_impact_selection(workflow, &changed_paths)?;
+        selected_jobs = Some(match selected_jobs {
+            Some(existing) => {
+                let intersection: BTreeSet<String> = existing
+                    .intersection(&impact.selected_jobs)
+                    .cloned()
+                    .collect();
+                expand_transitive_needs(workflow, &intersection)
+            }
+            None => impact.selected_jobs,
+        });
+    }
+    let shard_excluded_jobs = resolve_shard_exclusions(
+        &workflow.plan,
+        options.shard,
+        options.shard_strategy,
+        options.shard_timings.as_deref(),
+        history_store,
+        selected_jobs.as_ref(),
+    )
+    .await?;
+    Ok((parent_run_id, selected_jobs, shard_excluded_jobs))
+}
+
+fn start_live_emitter(
+    options: &ExecOptions,
+    workflow: &kat0_pipeline_engine::CompiledWorkflow,
+    workers: u16,
+    run_id: &str,
+    bundle: Option<&Arc<Bundle>>,
+    artifact_store: Option<&Arc<kat0_pipeline_store::LocalCasStore>>,
+) -> Result<LiveEmitter, Box<dyn std::error::Error + Send + Sync>> {
+    let definition = workflow.plan.definition().clone();
+    let start_event = Event::RunStarted {
+        schema_version: SCHEMA_VERSION,
+        definition,
+        workers: Some(workers),
+    };
+    let state = RunState::start(start_event)?;
+
+    let mut terminal = (!options.json_output && options.ui.uses_terminal())
+        .then(|| TerminalPresenter::stdout_with_options(options.verbose));
+    if let Some(term) = terminal.as_mut() {
+        term.on_start(&state);
+    }
+
+    let browser = if options.ui.uses_browser()
+        && let Some(bundle_ref) = bundle
+    {
+        match BrowserSession::start_with_artifacts(
+            Arc::new(state.snapshot().clone()),
+            Arc::clone(bundle_ref),
+            options.open_browser,
+            artifact_store.map(|store| (Arc::clone(store), run_id.to_owned())),
+        ) {
+            Ok(session) => Some(session),
+            Err(error) => {
+                eprintln!("[kat0-pipeline] Live browser viewer unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(LiveEmitter {
+        state,
+        terminal,
+        browser,
+        started_at: Instant::now(),
+    })
+}
+
+fn build_sandbox_runner(options: &ExecOptions) -> Arc<dyn SandboxRunner> {
+    #[cfg(test)]
+    {
+        options
+            .sandbox_runner
+            .clone()
+            .unwrap_or_else(|| Arc::new(ProcessSandboxRunner::new()))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = options;
+        Arc::new(ProcessSandboxRunner::new())
+    }
+}
+
+struct ExecLoopCtx<'a> {
+    workflow: &'a mut kat0_pipeline_engine::CompiledWorkflow,
+    scheduler: kat0_pipeline_engine::DagScheduler,
+    emitter: &'a mut LiveEmitter,
+    job_runtime: Arc<JobRuntimeContext>,
+    msg_tx: mpsc::Sender<WorkerMsg>,
+    cancel_tx: watch::Sender<bool>,
+    cancel_rx: watch::Receiver<bool>,
+    in_flight: JoinSet<()>,
+    interrupted: bool,
+    expanded_templates: BTreeSet<String>,
+    expansion_error: Option<String>,
+    strict_digests: bool,
+}
+
+async fn run_exec_loop(
+    workflow: &mut kat0_pipeline_engine::CompiledWorkflow,
+    scheduler: kat0_pipeline_engine::DagScheduler,
+    emitter: &mut LiveEmitter,
+    job_runtime: Arc<JobRuntimeContext>,
+    options: &ExecOptions,
+    mut external_cancel: Option<watch::Receiver<bool>>,
+) -> Result<(bool, Option<String>, Status), Box<dyn std::error::Error + Send + Sync>> {
+    let (msg_tx, mut msg_rx) = mpsc::channel::<WorkerMsg>(512);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let mut loop_ctx = ExecLoopCtx {
+        workflow,
+        scheduler,
+        emitter,
+        job_runtime,
+        msg_tx,
+        cancel_tx,
+        cancel_rx,
+        in_flight: JoinSet::new(),
+        interrupted: false,
+        expanded_templates: BTreeSet::new(),
+        expansion_error: None,
+        strict_digests: options.strict_digests,
+    };
+
+    loop {
+        dispatch_ready_jobs(&mut loop_ctx)?;
+        if loop_ctx.in_flight.is_empty() && loop_ctx.scheduler.is_complete() {
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            () = signal::next_shutdown_signal(), if !loop_ctx.interrupted => {
+                trigger_exec_cancellation(
+                    &mut loop_ctx,
+                    "[kat0-pipeline] Cancellation requested; waiting up to {}ms for active steps to exit.",
+                    options.shutdown_grace,
+                );
+            }
+            () = wait_external_cancel(&mut external_cancel), if !loop_ctx.interrupted => {
+                trigger_exec_cancellation(
+                    &mut loop_ctx,
+                    "[kat0-pipeline] Run cancelled; waiting up to {}ms for active steps to exit.",
+                    options.shutdown_grace,
+                );
+            }
+            Some(msg) = msg_rx.recv() => {
+                handle_worker_message(&mut loop_ctx, msg).await?;
+            }
+            Some(_) = loop_ctx.in_flight.join_next(), if !loop_ctx.in_flight.is_empty() => {}
+        }
+    }
+
+    let overall_status = loop_ctx.scheduler.overall_status();
+    let interrupted = loop_ctx.interrupted;
+    let expansion_error = loop_ctx.expansion_error;
+    drop(loop_ctx.msg_tx);
+    while let Some(msg) = msg_rx.recv().await {
+        if let WorkerMsg::Event(event) = msg {
+            let event = clamp_event_clock(event, loop_ctx.emitter.now_ms());
+            let _ = loop_ctx.emitter.apply(event);
+        }
+    }
+    Ok((interrupted, expansion_error, overall_status))
+}
+
+fn trigger_exec_cancellation(ctx: &mut ExecLoopCtx<'_>, label: &str, shutdown_grace: Duration) {
+    ctx.interrupted = true;
+    ctx.scheduler.mark_cancelled();
+    let _ = ctx.cancel_tx.send(true);
+    let formatted = label.replace("{}", &shutdown_grace.as_millis().to_string());
+    eprintln!("{formatted}");
+}
+
+fn dispatch_ready_jobs(ctx: &mut ExecLoopCtx<'_>) -> RunResult {
+    for action in ctx.scheduler.poll() {
+        match action {
+            ScheduleAction::Skip { job_id, reason } => {
+                let at_ms = ctx.emitter.now_ms();
+                ctx.emitter.apply(Event::JobFinished {
+                    job_id,
+                    status: TerminalStatus::Skipped,
+                    at_ms,
+                    kind: None,
+                    reason: Some(reason),
+                })?;
+            }
+            ScheduleAction::Start { job_id, attempt } => {
+                let Some(compiled_job) = ctx.workflow.jobs.get(&job_id).cloned() else {
+                    continue;
+                };
+                let eval_ctx = ctx.scheduler.eval_context_for(&job_id);
+                let at_ms = ctx.emitter.now_ms();
+                ctx.emitter.apply(Event::JobStarted {
+                    job_id: job_id.clone(),
+                    at_ms,
+                    attempt: (attempt > 1).then_some(attempt),
+                })?;
+                spawn_job_attempt(
+                    &mut ctx.in_flight,
+                    compiled_job,
+                    eval_ctx,
+                    Arc::clone(&ctx.job_runtime),
+                    ctx.msg_tx.clone(),
+                    ctx.cancel_rx.clone(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_worker_message(ctx: &mut ExecLoopCtx<'_>, msg: WorkerMsg) -> RunResult {
+    match msg {
+        WorkerMsg::Event(event) => {
+            let event = clamp_event_clock(event, ctx.emitter.now_ms());
+            if let Err(error) = ctx.emitter.apply(event) {
+                eprintln!("[kat0-pipeline] Ignored invalid transition: {error}");
+            }
+        }
+        WorkerMsg::JobDone { job_id, outcome } => {
+            let at_ms = ctx.emitter.now_ms();
+            let terminal_status = status_to_terminal(outcome.status);
+            let kind = (terminal_status == TerminalStatus::Failed).then(|| {
+                outcome
+                    .failure_kind
+                    .unwrap_or(ProtocolFailureKind::Execution)
+            });
+            ctx.emitter.apply(Event::JobFinished {
+                job_id: job_id.clone(),
+                status: terminal_status,
+                at_ms,
+                kind,
+                reason: None,
+            })?;
+
+            let completed_status = outcome.status;
+            let completed_outputs = outcome.outputs.clone();
+            if let Some(decision) = ctx.scheduler.record_outcome(&job_id, outcome)? {
+                schedule_job_retry(ctx, &job_id, decision.delay_ms).await?;
+            } else if completed_status == Status::Passed
+                && !ctx.interrupted
+                && ctx.expansion_error.is_none()
+            {
+                expand_dynamic_templates(ctx, &job_id, &completed_outputs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn schedule_job_retry(ctx: &mut ExecLoopCtx<'_>, job_id: &str, delay_ms: u64) -> RunResult {
+    if delay_ms > 0 {
+        let delay = Duration::from_millis(delay_ms);
+        let mut cancel_wait = ctx.cancel_rx.clone();
+        tokio::select! {
+            () = sleep(delay) => {}
+            _ = cancel_wait.changed() => {}
+        }
+    }
+    if let Some(next_attempt) = ctx.scheduler.begin_retry(job_id)?
+        && let Some(compiled_job) = ctx.workflow.jobs.get(job_id).cloned()
+    {
+        let eval_ctx = ctx.scheduler.eval_context_for(job_id);
+        let retry_ms = ctx.emitter.now_ms();
+        ctx.emitter.apply(Event::JobStarted {
+            job_id: job_id.to_owned(),
+            at_ms: retry_ms,
+            attempt: Some(next_attempt),
+        })?;
+        spawn_job_attempt(
+            &mut ctx.in_flight,
+            compiled_job,
+            eval_ctx,
+            Arc::clone(&ctx.job_runtime),
+            ctx.msg_tx.clone(),
+            ctx.cancel_rx.clone(),
+        );
+    }
+    Ok(())
+}
+
+fn expand_dynamic_templates(
+    ctx: &mut ExecLoopCtx<'_>,
+    job_id: &str,
+    completed_outputs: &BTreeMap<String, String>,
+) -> RunResult {
+    let matching_templates: Vec<_> = ctx
+        .workflow
+        .dynamic_templates
+        .values()
+        .filter(|tpl| {
+            tpl.source_job_id == job_id && !ctx.expanded_templates.contains(&tpl.template_id)
+        })
+        .cloned()
+        .collect();
+    for tpl in matching_templates {
+        let Some(raw_json) = completed_outputs.get(&tpl.output_key) else {
+            continue;
+        };
+        match ctx.scheduler.expand_from_output(job_id, &tpl, raw_json) {
+            Ok(expanded) => {
+                if ctx.strict_digests
+                    && let Err(msg) = validate_expanded_strict_digests(
+                        &expanded.compiled_jobs,
+                        &ctx.job_runtime.redactor,
+                    )
+                {
+                    eprintln!("[kat0-pipeline] {msg}");
+                    ctx.expansion_error = Some(msg);
+                    ctx.scheduler.mark_cancelled();
+                    let _ = ctx.cancel_tx.send(true);
+                    break;
+                }
+                ctx.emitter.apply(expanded.event)?;
+                ctx.workflow.jobs.extend(expanded.compiled_jobs);
+                ctx.expanded_templates.insert(tpl.template_id);
+            }
+            Err(err) => {
+                let msg = scrub_with_redactor(
+                    &ctx.job_runtime.redactor,
+                    &format!(
+                        "Dynamic expansion for template {:?} from job {job_id:?} failed: {err}",
+                        tpl.template_id
+                    ),
+                );
+                eprintln!("[kat0-pipeline] {msg}");
+                ctx.expansion_error = Some(msg);
+                ctx.scheduler.mark_cancelled();
+                let _ = ctx.cancel_tx.send(true);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_expanded_strict_digests(
+    compiled_jobs: &BTreeMap<String, kat0_pipeline_engine::CompiledJob>,
+    redactor: &Arc<Mutex<SecretRedactor>>,
+) -> Result<(), String> {
+    for dyn_job in compiled_jobs.values() {
+        let strict_res = dyn_job.sandbox.validate(true).and_then(|()| {
+            validate_job_services(&dyn_job.id, &dyn_job.services, &dyn_job.sandbox, true)
+        });
+        if let Err(err) = strict_res {
+            return Err(scrub_with_redactor(
+                redactor,
+                &format!(
+                    "Dynamic job {:?} failed strict-digests validation: {err}",
+                    dyn_job.id
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn wait_external_cancel(rx: &mut Option<watch::Receiver<bool>>) {

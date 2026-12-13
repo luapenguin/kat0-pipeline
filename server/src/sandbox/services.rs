@@ -177,43 +177,39 @@ fn run_bounded_sync_teardown(cmd: &mut std::process::Command, budget: Duration) 
     }
 }
 
-/// Starts all declared ephemeral service containers for `job_id`, awaits their readiness probes
-/// with reactive cancellation, and returns an [`ActiveJobServices`] guard ready for step
+/// Parameters required to start a job's declared ephemeral service containers.
+pub(crate) struct JobServicesRequest<'a> {
+    pub(crate) run_id: &'a str,
+    pub(crate) job_id: &'a str,
+    pub(crate) services: &'a BTreeMap<String, ServiceContainerSpec>,
+    pub(crate) job_sandbox: &'a SandboxSpec,
+    pub(crate) strict_digests: bool,
+    pub(crate) redactor: &'a Arc<Mutex<SecretRedactor>>,
+}
+
+/// Starts all declared ephemeral service containers for `request.job_id`, awaits their readiness
+/// probes with reactive cancellation, and returns an [`ActiveJobServices`] guard ready for step
 /// execution.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_job_services(
-    run_id: &str,
-    job_id: &str,
-    services: &BTreeMap<String, ServiceContainerSpec>,
-    job_sandbox: &SandboxSpec,
-    strict_digests: bool,
-    redactor: &Arc<Mutex<SecretRedactor>>,
+    request: &JobServicesRequest<'_>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<ActiveJobServices, ServiceStartError> {
-    start_job_services_impl(
+    start_job_services_impl(request, cancel_rx, None).await
+}
+
+async fn start_job_services_impl(
+    request: &JobServicesRequest<'_>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    program_override: Option<PathBuf>,
+) -> Result<ActiveJobServices, ServiceStartError> {
+    let JobServicesRequest {
         run_id,
         job_id,
         services,
         job_sandbox,
         strict_digests,
         redactor,
-        cancel_rx,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn start_job_services_impl(
-    run_id: &str,
-    job_id: &str,
-    services: &BTreeMap<String, ServiceContainerSpec>,
-    job_sandbox: &SandboxSpec,
-    strict_digests: bool,
-    redactor: &Arc<Mutex<SecretRedactor>>,
-    cancel_rx: &mut watch::Receiver<bool>,
-    program_override: Option<PathBuf>,
-) -> Result<ActiveJobServices, ServiceStartError> {
+    } = *request;
     let plan = ServiceLifecyclePlan::build(run_id, job_id, services, job_sandbox, strict_digests)
         .map_err(|err| ServiceStartError::Failed {
         kind: ProtocolFailureKind::Startup,

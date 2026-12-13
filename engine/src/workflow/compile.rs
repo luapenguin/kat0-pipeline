@@ -17,23 +17,48 @@ use crate::{
 
 use super::{CompiledJob, CompiledStep, StepCommand, WorkflowJob, WorkflowStep};
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ConcreteJobInput<'a> {
+    pub(super) job_id: &'a str,
+    pub(super) title: String,
+    pub(super) job: &'a WorkflowJob,
+    pub(super) resolved_needs: &'a [String],
+    pub(super) matrix_group: Option<String>,
+    pub(super) matrix_values: BTreeMap<String, String>,
+    pub(super) matrix_max_parallel: Option<u16>,
+    pub(super) matrix_fail_fast: Option<bool>,
+    pub(super) origin: JobOrigin,
+}
+
+pub(super) struct WorkflowCompileEnv<'a> {
+    pub(super) workflow_env: &'a BTreeMap<String, String>,
+    pub(super) default_timeout_ms: Option<u64>,
+    pub(super) adapters: &'a BTreeMap<String, ExternalAdapterConfig>,
+    pub(super) sandbox_drivers: &'a BTreeMap<String, ExternalSandboxDriverConfig>,
+    pub(super) default_sandbox: Option<&'a SandboxSpec>,
+}
+
 pub(super) fn compile_concrete_job(
-    job_id: &str,
-    title: String,
-    job: &WorkflowJob,
-    resolved_needs: &[String],
-    matrix_group: Option<String>,
-    matrix_values: BTreeMap<String, String>,
-    matrix_max_parallel: Option<u16>,
-    matrix_fail_fast: Option<bool>,
-    origin: JobOrigin,
-    workflow_env: &BTreeMap<String, String>,
-    default_timeout_ms: Option<u64>,
-    adapters: &BTreeMap<String, ExternalAdapterConfig>,
-    sandbox_drivers: &BTreeMap<String, ExternalSandboxDriverConfig>,
-    default_sandbox: Option<&SandboxSpec>,
+    input: ConcreteJobInput<'_>,
+    env: &WorkflowCompileEnv<'_>,
 ) -> Result<(DagJobSpec, CompiledJob), EngineError> {
+    let ConcreteJobInput {
+        job_id,
+        title,
+        job,
+        resolved_needs,
+        matrix_group,
+        matrix_values,
+        matrix_max_parallel,
+        matrix_fail_fast,
+        origin,
+    } = input;
+    let WorkflowCompileEnv {
+        workflow_env,
+        default_timeout_ms,
+        adapters,
+        sandbox_drivers,
+        default_sandbox,
+    } = *env;
     if job.steps.is_empty() {
         return Err(EngineError::new(format!(
             "Workflow job {job_id:?} must define at least one step"

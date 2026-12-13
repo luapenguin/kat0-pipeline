@@ -127,20 +127,43 @@ pub(super) fn apply_timeout(job: JobReporter<'_>, timeout: Option<Duration>) -> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct DagExecutionConfig<'a> {
+    pub(super) args: &'a HarnessArgs,
+    pub(super) workers: u16,
+    pub(super) step_timeout: Option<Duration>,
+    pub(super) default_case_retry: &'a RetryPolicy,
+    pub(super) retry_budget: RetryBudget,
+    pub(super) vars: BTreeMap<String, String>,
+    pub(super) rerun_selection: Option<Arc<RerunSelection>>,
+    pub(super) shard_owned_cases: Option<Arc<BTreeSet<String>>>,
+}
+
+struct JobAttemptConfig<'a> {
+    args: &'a HarnessArgs,
+    step_timeout: Option<Duration>,
+    default_case_retry: &'a RetryPolicy,
+    rerun_selection: Option<&'a RerunSelection>,
+    shard_owned_cases: Option<&'a BTreeSet<String>>,
+    attempt: u16,
+    mark_failed_on_err: bool,
+}
+
 pub(super) async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
     reporter: &Reporter,
     ctx: &Arc<Ctx>,
     jobs: Vec<RegisteredJob<Ctx>>,
-    args: &HarnessArgs,
-    workers: u16,
-    step_timeout: Option<Duration>,
-    default_case_retry: &RetryPolicy,
-    retry_budget: RetryBudget,
-    vars: BTreeMap<String, String>,
-    rerun_selection: Option<Arc<RerunSelection>>,
-    shard_owned_cases: Option<Arc<BTreeSet<String>>>,
+    config: DagExecutionConfig<'_>,
 ) -> RunResult {
+    let DagExecutionConfig {
+        args,
+        workers,
+        step_timeout,
+        default_case_retry,
+        retry_budget,
+        vars,
+        rerun_selection,
+        shard_owned_cases,
+    } = config;
     if jobs.is_empty() {
         return Ok(());
     }
@@ -236,13 +259,15 @@ pub(super) async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
                             &reporter_clone,
                             &ctx_clone,
                             &job,
-                            &args_clone,
-                            step_timeout,
-                            &default_case_retry_clone,
-                            rerun_clone.as_deref(),
-                            shard_clone.as_deref(),
-                            attempt,
-                            !will_possibly_retry,
+                            &JobAttemptConfig {
+                                args: &args_clone,
+                                step_timeout,
+                                default_case_retry: &default_case_retry_clone,
+                                rerun_selection: rerun_clone.as_deref(),
+                                shard_owned_cases: shard_clone.as_deref(),
+                                attempt,
+                                mark_failed_on_err: !will_possibly_retry,
+                            },
                         )
                         .await;
                         (job_id, res)
@@ -293,13 +318,15 @@ pub(super) async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
                                     &reporter_clone,
                                     &ctx_clone,
                                     &job,
-                                    &args_clone,
-                                    step_timeout,
-                                    &default_case_retry_clone,
-                                    rerun_clone.as_deref(),
-                                    shard_clone.as_deref(),
-                                    next_attempt,
-                                    is_final,
+                                    &JobAttemptConfig {
+                                        args: &args_clone,
+                                        step_timeout,
+                                        default_case_retry: &default_case_retry_clone,
+                                        rerun_selection: rerun_clone.as_deref(),
+                                        shard_owned_cases: shard_clone.as_deref(),
+                                        attempt: next_attempt,
+                                        mark_failed_on_err: is_final,
+                                    },
                                 )
                                 .await;
                                 (job_id, res)
@@ -316,19 +343,21 @@ pub(super) async fn run_dag_jobs<Ctx: Send + Sync + 'static>(
     combined
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_single_job_attempt<Ctx: Send + Sync + 'static>(
     reporter: &Reporter,
     ctx: &Arc<Ctx>,
     job: &RegisteredJob<Ctx>,
-    args: &HarnessArgs,
-    step_timeout: Option<Duration>,
-    default_case_retry: &RetryPolicy,
-    rerun_selection: Option<&RerunSelection>,
-    shard_owned_cases: Option<&BTreeSet<String>>,
-    attempt: u16,
-    mark_failed_on_err: bool,
+    config: &JobAttemptConfig<'_>,
 ) -> RunResult {
+    let JobAttemptConfig {
+        args,
+        step_timeout,
+        default_case_retry,
+        rerun_selection,
+        shard_owned_cases,
+        attempt,
+        mark_failed_on_err,
+    } = *config;
     let filter_matched: Vec<&RegisteredCase<Ctx>> = job
         .cases
         .iter()

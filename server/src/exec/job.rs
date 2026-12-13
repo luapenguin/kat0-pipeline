@@ -28,8 +28,8 @@ use tokio::{
 };
 
 use crate::sandbox::{
-    SandboxRunner, ServiceStartError, prepare_sandbox_exchange_dir, restrict_dir_permissions,
-    start_job_services,
+    JobServicesRequest, SandboxRunner, ServiceStartError, prepare_sandbox_exchange_dir,
+    restrict_dir_permissions, start_job_services,
 };
 
 use super::{
@@ -38,7 +38,10 @@ use super::{
     current_unix_ms,
     diagnostics::{StepErrorNotes, lock_recover, record_step_error_note, scrub_with_redactor},
     elapsed_since,
-    step::{StepRunOutcome, read_job_outputs, run_sandboxed_step, run_single_step},
+    step::{
+        NativeStepContext, SandboxedStepContext, StepRunOutcome, read_job_outputs,
+        run_sandboxed_step, run_single_step,
+    },
 };
 
 pub(super) struct JobRuntimeContext {
@@ -78,37 +81,38 @@ pub(super) fn spawn_job_attempt(
     });
 }
 
-async fn run_compiled_job(
-    job: &CompiledJob,
-    eval_ctx: &EvalContext,
-    runtime: &Arc<JobRuntimeContext>,
-    tx: &mpsc::Sender<WorkerMsg>,
-    mut cancel_rx: watch::Receiver<bool>,
-) -> JobOutcome {
-    let staging_dir = match tempfile::Builder::new().prefix("kat0-job-").tempdir() {
-        Ok(dir) => dir,
-        Err(_) => return JobOutcome::failed(ProtocolFailureKind::Startup),
-    };
-    if restrict_dir_permissions(staging_dir.path()).is_err() {
-        return JobOutcome::failed(ProtocolFailureKind::Startup);
-    }
-    let (output_dir_path, artifacts_dir_path) = if !job.sandbox.backend.is_native() {
-        let Ok(out_dir) = prepare_sandbox_exchange_dir(staging_dir.path(), "out") else {
-            return JobOutcome::failed(ProtocolFailureKind::Startup);
-        };
-        let Ok(art_dir) = prepare_sandbox_exchange_dir(staging_dir.path(), "art") else {
-            return JobOutcome::failed(ProtocolFailureKind::Startup);
-        };
-        (out_dir, Some(art_dir))
-    } else {
-        (staging_dir.path().to_path_buf(), None)
-    };
-    let output_path = output_dir_path.join("output.env");
+struct PreparedJobWorkspace {
+    _staging_dir: tempfile::TempDir,
+    output_dir_path: PathBuf,
+    artifacts_dir_path: Option<PathBuf>,
+    output_path: PathBuf,
+    cwd: PathBuf,
+}
 
-    let cwd = match &job.working_dir {
-        Some(rel) => match resolve_job_working_dir(&runtime.workspace_root, rel) {
-            Ok(dir) => dir,
-            Err(err) => {
+impl PreparedJobWorkspace {
+    fn prepare(
+        job: &CompiledJob,
+        runtime: &JobRuntimeContext,
+    ) -> Result<Self, ProtocolFailureKind> {
+        let staging_dir = tempfile::Builder::new()
+            .prefix("kat0-job-")
+            .tempdir()
+            .map_err(|_| ProtocolFailureKind::Startup)?;
+        if restrict_dir_permissions(staging_dir.path()).is_err() {
+            return Err(ProtocolFailureKind::Startup);
+        }
+        let (output_dir_path, artifacts_dir_path) = if !job.sandbox.backend.is_native() {
+            let out_dir = prepare_sandbox_exchange_dir(staging_dir.path(), "out")
+                .map_err(|_| ProtocolFailureKind::Startup)?;
+            let art_dir = prepare_sandbox_exchange_dir(staging_dir.path(), "art")
+                .map_err(|_| ProtocolFailureKind::Startup)?;
+            (out_dir, Some(art_dir))
+        } else {
+            (staging_dir.path().to_path_buf(), None)
+        };
+        let output_path = output_dir_path.join("output.env");
+        let cwd = match &job.working_dir {
+            Some(rel) => resolve_job_working_dir(&runtime.workspace_root, rel).map_err(|err| {
                 let msg = scrub_with_redactor(&runtime.redactor, &err);
                 eprintln!(
                     "[kat0-pipeline] Invalid working_dir for job {:?}: {msg}",
@@ -121,89 +125,275 @@ async fn run_compiled_job(
                     None,
                     &msg,
                 );
-                return JobOutcome::failed(ProtocolFailureKind::Startup);
-            }
-        },
-        None => runtime.workspace_root.clone(),
-    };
+                ProtocolFailureKind::Startup
+            })?,
+            None => runtime.workspace_root.clone(),
+        };
+        Ok(Self {
+            _staging_dir: staging_dir,
+            output_dir_path,
+            artifacts_dir_path,
+            output_path,
+            cwd,
+        })
+    }
+}
 
+fn resolve_job_secrets(
+    job: &CompiledJob,
+    runtime: &JobRuntimeContext,
+) -> Result<BTreeMap<String, SecretString>, ProtocolFailureKind> {
+    if job.allowed_secrets.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let now_ms = current_unix_ms();
+    match runtime
+        .secret_provider
+        .resolve_for_job(&job.id, &job.allowed_secrets, now_ms)
+    {
+        Ok((resolved, audits)) => {
+            {
+                let mut guard = lock_recover(&runtime.redactor);
+                for secret in resolved.values() {
+                    guard.register(secret);
+                }
+            }
+            lock_recover(&runtime.secret_audits).extend(audits);
+            Ok(resolved)
+        }
+        Err(err) => {
+            let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
+            eprintln!(
+                "[kat0-pipeline] Failed to resolve declared secrets for job {:?}: {msg}",
+                job.id
+            );
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                &job.id,
+                None,
+                &msg,
+            );
+            Err(ProtocolFailureKind::Startup)
+        }
+    }
+}
+
+async fn start_services_for_job(
+    job: &CompiledJob,
+    runtime: &JobRuntimeContext,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<crate::sandbox::ActiveJobServices>, JobOutcome> {
+    if job.services.is_empty() {
+        return Ok(None);
+    }
+    match start_job_services(
+        &JobServicesRequest {
+            run_id: &runtime.run_id,
+            job_id: &job.id,
+            services: &job.services,
+            job_sandbox: &job.sandbox,
+            strict_digests: runtime.strict_digests,
+            redactor: &runtime.redactor,
+        },
+        cancel_rx,
+    )
+    .await
+    {
+        Ok(active) => Ok(Some(active)),
+        Err(ServiceStartError::Cancelled) => Err(JobOutcome::cancelled()),
+        Err(ServiceStartError::Failed { kind, message }) => {
+            eprintln!("[kat0-pipeline] {message}");
+            record_step_error_note(
+                &runtime.step_error_notes,
+                &runtime.redactor,
+                &job.id,
+                None,
+                &message,
+            );
+            Err(JobOutcome::failed(kind))
+        }
+    }
+}
+
+struct StepExecutionEnv<'a> {
+    workspace: &'a PreparedJobWorkspace,
+    job_secret_env: &'a BTreeMap<String, SecretString>,
+    service_env: &'a BTreeMap<String, String>,
+    service_network: Option<&'a str>,
+}
+
+async fn run_step_with_retries(
+    job: &CompiledJob,
+    step: &kat0_pipeline_engine::CompiledStep,
+    env: &StepExecutionEnv<'_>,
+    runtime: &JobRuntimeContext,
+    tx: &mpsc::Sender<WorkerMsg>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<JobOutcome> {
+    let mut attempt = 1u16;
+    loop {
+        let start_ms = elapsed_since(runtime.started_at);
+        let _ = tx
+            .send(WorkerMsg::Event(Event::StepStarted {
+                job_id: job.id.clone(),
+                case_id: None,
+                step_id: step.id.clone(),
+                title: None,
+                at_ms: start_ms,
+                attempt: (attempt > 1).then_some(attempt),
+            }))
+            .await;
+
+        let step_outcome = if !job.sandbox.backend.is_native() {
+            run_sandboxed_step(
+                &SandboxedStepContext {
+                    job_id: &job.id,
+                    sandbox: &job.sandbox,
+                    working_subdir: job.working_dir.as_deref(),
+                    step,
+                    attempt,
+                    output_host_dir: &env.workspace.output_dir_path,
+                    artifacts_host_dir: env
+                        .workspace
+                        .artifacts_dir_path
+                        .as_deref()
+                        .unwrap_or(&env.workspace.output_dir_path),
+                    job_secret_env: env.job_secret_env,
+                    service_env: env.service_env,
+                    service_network: env.service_network,
+                },
+                runtime,
+                cancel_rx,
+            )
+            .await
+        } else {
+            run_single_step(
+                &NativeStepContext {
+                    job_id: &job.id,
+                    step,
+                    cwd: &env.workspace.cwd,
+                    output_path: &env.workspace.output_path,
+                    job_secret_env: env.job_secret_env,
+                    service_env: env.service_env,
+                },
+                runtime,
+                cancel_rx,
+            )
+            .await
+        };
+        let finish_ms = elapsed_since(runtime.started_at);
+
+        match step_outcome {
+            StepRunOutcome::Passed => {
+                emit_step_finished(
+                    tx,
+                    &job.id,
+                    &step.id,
+                    TerminalStatus::Passed,
+                    finish_ms,
+                    None,
+                )
+                .await;
+                return None;
+            }
+            StepRunOutcome::Cancelled => {
+                emit_step_finished(
+                    tx,
+                    &job.id,
+                    &step.id,
+                    TerminalStatus::Cancelled,
+                    finish_ms,
+                    None,
+                )
+                .await;
+                return Some(JobOutcome::cancelled());
+            }
+            StepRunOutcome::Failed(kind) => {
+                emit_step_finished(
+                    tx,
+                    &job.id,
+                    &step.id,
+                    TerminalStatus::Failed,
+                    finish_ms,
+                    Some(kind),
+                )
+                .await;
+                if !*cancel_rx.borrow() && step.retry.should_retry(attempt, kind) {
+                    let delay_ms = step.retry.delay_ms(attempt);
+                    if delay_ms > 0 {
+                        tokio::select! {
+                            () = sleep(Duration::from_millis(delay_ms)) => {}
+                            _ = cancel_rx.changed() => {
+                                return Some(JobOutcome::cancelled());
+                            }
+                        }
+                    }
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+                return Some(JobOutcome::failed(kind));
+            }
+        }
+    }
+}
+
+async fn emit_step_finished(
+    tx: &mpsc::Sender<WorkerMsg>,
+    job_id: &str,
+    step_id: &str,
+    status: TerminalStatus,
+    at_ms: u64,
+    kind: Option<ProtocolFailureKind>,
+) {
+    let _ = tx
+        .send(WorkerMsg::Event(Event::StepFinished {
+            job_id: job_id.to_owned(),
+            case_id: None,
+            step_id: step_id.to_owned(),
+            status,
+            at_ms,
+            kind,
+            reason: None,
+        }))
+        .await;
+}
+
+async fn run_compiled_job(
+    job: &CompiledJob,
+    eval_ctx: &EvalContext,
+    runtime: &Arc<JobRuntimeContext>,
+    tx: &mpsc::Sender<WorkerMsg>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> JobOutcome {
+    let workspace = match PreparedJobWorkspace::prepare(job, runtime) {
+        Ok(ws) => ws,
+        Err(kind) => return JobOutcome::failed(kind),
+    };
     if let Err(kind) = download_job_artifacts(job, runtime).await {
         return JobOutcome::failed(kind);
     }
-
-    let mut job_secret_env: BTreeMap<String, SecretString> = BTreeMap::new();
-    if !job.allowed_secrets.is_empty() {
-        let now_ms = current_unix_ms();
-        match runtime
-            .secret_provider
-            .resolve_for_job(&job.id, &job.allowed_secrets, now_ms)
-        {
-            Ok((resolved, audits)) => {
-                {
-                    let mut guard = lock_recover(&runtime.redactor);
-                    for secret in resolved.values() {
-                        guard.register(secret);
-                    }
-                }
-                lock_recover(&runtime.secret_audits).extend(audits);
-                job_secret_env.extend(resolved);
-            }
-            Err(err) => {
-                let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
-                eprintln!(
-                    "[kat0-pipeline] Failed to resolve declared secrets for job {:?}: {msg}",
-                    job.id
-                );
-                record_step_error_note(
-                    &runtime.step_error_notes,
-                    &runtime.redactor,
-                    &job.id,
-                    None,
-                    &msg,
-                );
-                return JobOutcome::failed(ProtocolFailureKind::Startup);
-            }
-        }
-    }
-
-    let active_services = if !job.services.is_empty() {
-        match start_job_services(
-            &runtime.run_id,
-            &job.id,
-            &job.services,
-            &job.sandbox,
-            runtime.strict_digests,
-            &runtime.redactor,
-            &mut cancel_rx,
-        )
-        .await
-        {
-            Ok(active) => Some(active),
-            Err(ServiceStartError::Cancelled) => return JobOutcome::cancelled(),
-            Err(ServiceStartError::Failed { kind, message }) => {
-                eprintln!("[kat0-pipeline] {message}");
-                record_step_error_note(
-                    &runtime.step_error_notes,
-                    &runtime.redactor,
-                    &job.id,
-                    None,
-                    &message,
-                );
-                return JobOutcome::failed(kind);
-            }
-        }
-    } else {
-        None
+    let job_secret_env = match resolve_job_secrets(job, runtime) {
+        Ok(env) => env,
+        Err(kind) => return JobOutcome::failed(kind),
+    };
+    let active_services = match start_services_for_job(job, runtime, &mut cancel_rx).await {
+        Ok(active) => active,
+        Err(outcome) => return outcome,
     };
 
     let empty_service_env = BTreeMap::new();
-    let service_env = active_services
-        .as_ref()
-        .map_or(&empty_service_env, |svc| svc.injected_env());
-    let service_network = active_services
-        .as_ref()
-        .filter(|_| job.sandbox.backend.is_oci())
-        .map(|svc| svc.network_name());
+    let step_env = StepExecutionEnv {
+        workspace: &workspace,
+        job_secret_env: &job_secret_env,
+        service_env: active_services
+            .as_ref()
+            .map_or(&empty_service_env, |svc| svc.injected_env()),
+        service_network: active_services
+            .as_ref()
+            .filter(|_| job.sandbox.backend.is_oci())
+            .map(|svc| svc.network_name()),
+    };
 
     let mut step_failure: Option<JobOutcome> = None;
     for step in &job.steps {
@@ -228,113 +418,8 @@ async fn run_compiled_job(
                 .await;
             continue;
         }
-
-        let mut attempt = 1u16;
-        loop {
-            let start_ms = elapsed_since(runtime.started_at);
-            let _ = tx
-                .send(WorkerMsg::Event(Event::StepStarted {
-                    job_id: job.id.clone(),
-                    case_id: None,
-                    step_id: step.id.clone(),
-                    title: None,
-                    at_ms: start_ms,
-                    attempt: (attempt > 1).then_some(attempt),
-                }))
-                .await;
-
-            let step_outcome = if !job.sandbox.backend.is_native() {
-                run_sandboxed_step(
-                    &job.id,
-                    &job.sandbox,
-                    job.working_dir.as_deref(),
-                    step,
-                    attempt,
-                    &output_dir_path,
-                    artifacts_dir_path.as_deref().unwrap_or(&output_dir_path),
-                    &job_secret_env,
-                    service_env,
-                    service_network,
-                    runtime,
-                    &mut cancel_rx,
-                )
-                .await
-            } else {
-                run_single_step(
-                    &job.id,
-                    step,
-                    &cwd,
-                    &output_path,
-                    &job_secret_env,
-                    service_env,
-                    runtime,
-                    &mut cancel_rx,
-                )
-                .await
-            };
-            let finish_ms = elapsed_since(runtime.started_at);
-
-            match step_outcome {
-                StepRunOutcome::Passed => {
-                    let _ = tx
-                        .send(WorkerMsg::Event(Event::StepFinished {
-                            job_id: job.id.clone(),
-                            case_id: None,
-                            step_id: step.id.clone(),
-                            status: TerminalStatus::Passed,
-                            at_ms: finish_ms,
-                            kind: None,
-                            reason: None,
-                        }))
-                        .await;
-                    break;
-                }
-                StepRunOutcome::Cancelled => {
-                    let _ = tx
-                        .send(WorkerMsg::Event(Event::StepFinished {
-                            job_id: job.id.clone(),
-                            case_id: None,
-                            step_id: step.id.clone(),
-                            status: TerminalStatus::Cancelled,
-                            at_ms: finish_ms,
-                            kind: None,
-                            reason: None,
-                        }))
-                        .await;
-                    step_failure = Some(JobOutcome::cancelled());
-                    break;
-                }
-                StepRunOutcome::Failed(kind) => {
-                    let _ = tx
-                        .send(WorkerMsg::Event(Event::StepFinished {
-                            job_id: job.id.clone(),
-                            case_id: None,
-                            step_id: step.id.clone(),
-                            status: TerminalStatus::Failed,
-                            at_ms: finish_ms,
-                            kind: Some(kind),
-                            reason: None,
-                        }))
-                        .await;
-                    if !*cancel_rx.borrow() && step.retry.should_retry(attempt, kind) {
-                        let delay_ms = step.retry.delay_ms(attempt);
-                        if delay_ms > 0 {
-                            tokio::select! {
-                                () = sleep(Duration::from_millis(delay_ms)) => {}
-                                _ = cancel_rx.changed() => {
-                                    step_failure = Some(JobOutcome::cancelled());
-                                    break;
-                                }
-                            }
-                        }
-                        attempt = attempt.saturating_add(1);
-                        continue;
-                    }
-                    step_failure = Some(JobOutcome::failed(kind));
-                    break;
-                }
-            }
-        }
+        step_failure =
+            run_step_with_retries(job, step, &step_env, runtime, tx, &mut cancel_rx).await;
         if step_failure.is_some() {
             break;
         }
@@ -343,16 +428,18 @@ async fn run_compiled_job(
     if let Some(active) = active_services {
         active.shutdown().await;
     }
-
     if let Some(outcome) = step_failure {
         return outcome;
     }
-
-    if let Err(kind) = upload_job_artifacts(job, artifacts_dir_path.as_deref(), runtime).await {
+    if let Err(kind) =
+        upload_job_artifacts(job, workspace.artifacts_dir_path.as_deref(), runtime).await
+    {
         return JobOutcome::failed(kind);
     }
 
-    let raw_outputs = read_job_outputs(&output_path).await.unwrap_or_default();
+    let raw_outputs = read_job_outputs(&workspace.output_path)
+        .await
+        .unwrap_or_default();
     let outputs: BTreeMap<String, String> = raw_outputs
         .into_iter()
         .map(|(k, v)| (k, scrub_with_redactor(&runtime.redactor, &v)))

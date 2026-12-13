@@ -116,12 +116,14 @@ async fn service_manager_starts_probes_readiness_and_tears_down_zero_orphans_on_
 
     let (_tx, mut rx) = watch::channel(false);
     let active = start_job_services_impl(
-        "r1",
-        "j1",
-        &services_ok,
-        &SandboxSpec::default(),
-        false,
-        &redactor,
+        &JobServicesRequest {
+            run_id: "r1",
+            job_id: "j1",
+            services: &services_ok,
+            job_sandbox: &SandboxSpec::default(),
+            strict_digests: false,
+            redactor: &redactor,
+        },
         &mut rx,
         Some(fake_cli.clone()),
     )
@@ -197,12 +199,14 @@ async fn service_manager_starts_probes_readiness_and_tears_down_zero_orphans_on_
         },
     );
     let err = start_job_services_impl(
-        "r2",
-        "jfail",
-        &services_fail,
-        &SandboxSpec::default(),
-        false,
-        &redactor,
+        &JobServicesRequest {
+            run_id: "r2",
+            job_id: "jfail",
+            services: &services_fail,
+            job_sandbox: &SandboxSpec::default(),
+            strict_digests: false,
+            redactor: &redactor,
+        },
         &mut rx,
         Some(fake_cli.clone()),
     )
@@ -261,12 +265,14 @@ async fn service_manager_starts_probes_readiness_and_tears_down_zero_orphans_on_
         },
     );
     let timeout_err = start_job_services_impl(
-        "r3",
-        "jtime",
-        &services_timeout,
-        &SandboxSpec::default(),
-        false,
-        &redactor,
+        &JobServicesRequest {
+            run_id: "r3",
+            job_id: "jtime",
+            services: &services_timeout,
+            job_sandbox: &SandboxSpec::default(),
+            strict_digests: false,
+            redactor: &redactor,
+        },
         &mut rx,
         Some(fake_timeout_cli.clone()),
     )
@@ -294,12 +300,14 @@ async fn service_manager_starts_probes_readiness_and_tears_down_zero_orphans_on_
         let _ = cancel_tx.send(true);
     });
     let cancel_err = start_job_services_impl(
-        "r4",
-        "jcancel",
-        &services_cancel,
-        &SandboxSpec::default(),
-        false,
-        &redactor,
+        &JobServicesRequest {
+            run_id: "r4",
+            job_id: "jcancel",
+            services: &services_cancel,
+            job_sandbox: &SandboxSpec::default(),
+            strict_digests: false,
+            redactor: &redactor,
+        },
         &mut cancel_rx,
         Some(fake_timeout_cli),
     )
@@ -333,12 +341,14 @@ async fn service_manager_starts_probes_readiness_and_tears_down_zero_orphans_on_
         },
     );
     let active_oci = start_job_services_impl(
-        "r5",
-        "joci",
-        &services_oci,
-        &oci_sb,
-        false,
-        &redactor,
+        &JobServicesRequest {
+            run_id: "r5",
+            job_id: "joci",
+            services: &services_oci,
+            job_sandbox: &oci_sb,
+            strict_digests: false,
+            redactor: &redactor,
+        },
         &mut rx,
         Some(fake_cli),
     )
