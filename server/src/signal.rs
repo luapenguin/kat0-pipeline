@@ -2,8 +2,9 @@
 
 //! Platform-isolated graceful shutdown signal handling and child termination without `unsafe`.
 
-use std::time::Duration;
+use std::{process::Command as StdCommand, time::Duration};
 
+use kat0_pipeline_store::VAULT_KEY_ENV;
 use tokio::process::{Child, Command};
 
 /// Default grace period given to an orchestrated child to run its `Cleanup` stage after `SIGINT`/`SIGTERM`.
@@ -11,16 +12,27 @@ pub(crate) const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 /// Upper bound accepted for `--shutdown-grace-ms`.
 pub(crate) const MAX_SHUTDOWN_GRACE_MS: u64 = 120_000;
 
+/// Removes sensitive orchestrator-only variables (such as [`VAULT_KEY_ENV`]) from a child
+/// [`Command`] environment so native steps, adapters, and external sandbox drivers never inherit
+/// the vault master passphrase accidentally.
+pub(crate) fn scrub_child_env(command: &mut Command) {
+    command.env_remove(VAULT_KEY_ENV);
+}
+
+/// Synchronous counterpart of [`scrub_child_env`] for [`std::process::Command`] invocations
+/// (such as browser openers, Git metadata queries, or synchronous teardown fallbacks).
+pub(crate) fn scrub_std_child_env(command: &mut StdCommand) {
+    command.env_remove(VAULT_KEY_ENV);
+}
+
 /// Places the child process in its own process group on Unix so a final `SIGKILL` escalation
-/// reaps any orphaned grandchild processes (browsers, upstream servers, test fixtures).
+/// reaps any orphaned grandchild processes (browsers, upstream servers, test fixtures), and
+/// scrubs orchestrator-only secrets from the inherited environment.
 pub(crate) fn configure_child_command(command: &mut Command) {
+    scrub_child_env(command);
     #[cfg(unix)]
     {
         command.process_group(0);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = command;
     }
 }
 

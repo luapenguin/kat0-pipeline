@@ -735,3 +735,161 @@ steps = [
     );
     assert_eq!(observed_cwd, expected_sub);
 }
+
+#[tokio::test]
+async fn read_job_outputs_parses_regular_file_and_drops_oversized_file() {
+    use kat0_pipeline_protocol::limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES};
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid_path = dir.path().join("valid.env");
+    std_fs::write(&valid_path, "KEY_A=hello\nKEY_B=world\n").unwrap();
+    let parsed = super::step::read_job_outputs(&valid_path).await.unwrap();
+    assert_eq!(parsed.get("KEY_A").map(String::as_str), Some("hello"));
+    assert_eq!(parsed.get("KEY_B").map(String::as_str), Some("world"));
+
+    // Oversized file must be rejected cleanly without unbounded allocation.
+    let max_bytes = MAX_JOB_OUTPUTS * (MAX_OUTPUT_VALUE_BYTES + 128);
+    let big_path = dir.path().join("oversized.env");
+    std_fs::write(&big_path, vec![b'A'; max_bytes + 1024]).unwrap();
+    let dropped = super::step::read_job_outputs(&big_path).await.unwrap();
+    assert!(
+        dropped.is_empty(),
+        "oversized output file should return empty map without OOM"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_job_outputs_rejects_symlink_and_fifo_without_blocking() {
+    use std::{os::unix::fs::symlink, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret_file = outside.path().join("host_secret.env");
+    std_fs::write(&secret_file, "HOST_SECRET=do-not-read-me\n").unwrap();
+
+    // 1. Symlink pointing outside the staging directory must be rejected via O_NOFOLLOW.
+    let link_path = dir.path().join("output.env");
+    symlink(&secret_file, &link_path).unwrap();
+    let link_res = super::step::read_job_outputs(&link_path).await;
+    assert!(
+        link_res.is_err(),
+        "symlink output.env must be rejected, got {link_res:?}"
+    );
+
+    // 2. Named pipe (FIFO) with no writer must fail immediately instead of hanging forever.
+    let fifo_path = dir.path().join("fifo.env");
+    let mkfifo_status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo should be available on Unix");
+    assert!(mkfifo_status.success(), "mkfifo failed");
+
+    let fifo_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        super::step::read_job_outputs(&fifo_path),
+    )
+    .await
+    .expect("read_job_outputs must not block on a FIFO");
+    let err = fifo_res.expect_err("FIFO output.env must be rejected as non-regular file");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn resolve_job_working_dir_validates_confinement_and_rejects_escapes() {
+    let ws = tempfile::tempdir().unwrap();
+    let sub = ws.path().join("packages/app");
+    std_fs::create_dir_all(&sub).unwrap();
+    let regular_file = ws.path().join("README.md");
+    std_fs::write(&regular_file, "hello").unwrap();
+
+    let ok = super::job::resolve_job_working_dir(ws.path(), "packages/app").unwrap();
+    assert_eq!(
+        std_fs::canonicalize(ok).unwrap(),
+        std_fs::canonicalize(&sub).unwrap()
+    );
+
+    assert!(super::job::resolve_job_working_dir(ws.path(), "../escape").is_err());
+    assert!(super::job::resolve_job_working_dir(ws.path(), "missing/dir").is_err());
+    assert!(super::job::resolve_job_working_dir(ws.path(), "README.md").is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let link = ws.path().join("escape_link");
+        symlink(outside.path(), &link).unwrap();
+        assert!(super::job::resolve_job_working_dir(ws.path(), "escape_link").is_err());
+
+        std_fs::create_dir_all(outside.path().join("nested")).unwrap();
+        assert!(super::job::resolve_job_working_dir(ws.path(), "escape_link/nested").is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_rejects_symlink_working_dir_escape_and_blocks_artifact_download() {
+    use std::os::unix::fs::symlink;
+
+    let outer = tempfile::tempdir().unwrap();
+    let outside = outer.path().join("outside");
+    let ws = outer.path().join("workspace");
+    std_fs::create_dir_all(&outside).unwrap();
+    std_fs::create_dir_all(&ws).unwrap();
+
+    // Symlink inside workspace pointing outside.
+    symlink(&outside, ws.join("escape_sub")).unwrap();
+    std_fs::write(ws.join("payload.txt"), "artifact-body").unwrap();
+
+    let wf_path = ws.join("kat0-pipeline.toml");
+    std_fs::write(
+        &wf_path,
+        r#"
+schema_version = 1
+title = "Working Dir Symlink Escape"
+
+[jobs.producer]
+title = "Upload artifact"
+steps = [
+  { id = "prep", title = "Confirm payload", run = "test -f payload.txt" },
+]
+[jobs.producer.artifacts]
+upload = [{ name = "bundle", path = "payload.txt" }]
+
+[jobs.consumer]
+title = "Attempt working_dir symlink escape"
+needs = ["producer"]
+working_dir = "escape_sub"
+steps = [
+  { id = "touch", title = "Must not run", run = "touch ran.marker" },
+]
+[jobs.consumer.artifacts]
+download = [{ from_job = "producer", name = "bundle", into = "loot.txt" }]
+"#,
+    )
+    .unwrap();
+
+    let report_dir = outer.path().join("report");
+    let cas_dir = outer.path().join("cas");
+    let mut opts = ExecOptions::with_output(wf_path, OutputTarget::FlatDir(report_dir.clone()));
+    opts.workspace_root = Some(ws.clone());
+    opts.artifact_store = Some(cas_dir);
+    opts.write_html = false;
+
+    assert!(
+        execute(opts).await.is_err(),
+        "workflow with symlink working_dir must fail"
+    );
+
+    let snap = v2::decode(&std_fs::read(report_dir.join("snapshot.json")).unwrap()).unwrap();
+    assert_eq!(snap.job_status("producer"), Some(Status::Passed));
+    assert_eq!(snap.job_status("consumer"), Some(Status::Failed));
+    assert!(
+        !outside.join("loot.txt").exists(),
+        "artifact must never be downloaded outside workspace via symlink working_dir"
+    );
+    assert!(
+        !outside.join("ran.marker").exists(),
+        "step must never execute inside symlink working_dir outside workspace"
+    );
+}

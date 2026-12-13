@@ -32,7 +32,8 @@ use tokio::{process::Command, sync::watch, time::timeout};
 
 use crate::{
     exec::{
-        StepRunOutcome, pump_redacted_stream, pump_redacted_stream_with_capture, terminate_child,
+        StepRunOutcome, pump_redacted_stream, pump_redacted_stream_with_capture,
+        scrub_with_redactor, terminate_child,
     },
     signal,
 };
@@ -249,10 +250,7 @@ pub(super) fn store_captured_stderr(
     if trimmed.is_empty() {
         return;
     }
-    let scrubbed = redactor
-        .lock()
-        .map(|guard| guard.redact(trimmed))
-        .unwrap_or_else(|_| trimmed.to_owned());
+    let scrubbed = scrub_with_redactor(redactor, trimmed);
     if let Ok(mut guard) = slot.lock() {
         *guard = Some(scrubbed);
     }

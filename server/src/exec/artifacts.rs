@@ -42,7 +42,6 @@ pub(super) fn init_artifact_store(
 
 pub(super) fn download_job_artifacts(
     job: &CompiledJob,
-    cwd: &Path,
     runtime: &JobRuntimeContext,
 ) -> Result<(), ProtocolFailureKind> {
     if job.artifacts.download.is_empty() {
@@ -97,7 +96,8 @@ pub(super) fn download_job_artifacts(
                 return Err(ProtocolFailureKind::Startup);
             }
         };
-        match store.download_to_workspace(&desc, cwd, &dl.into) {
+        let target_rel = compose_workspace_rel_path(job.working_dir.as_deref(), &dl.into);
+        match store.download_to_workspace(&desc, &runtime.workspace_root, &target_rel) {
             Ok(dest) => {
                 #[cfg(unix)]
                 if !job.sandbox.backend.is_native() {
@@ -145,7 +145,6 @@ pub(super) fn download_job_artifacts(
 
 pub(super) fn upload_job_artifacts(
     job: &CompiledJob,
-    cwd: &Path,
     artifacts_dir: Option<&Path>,
     runtime: &JobRuntimeContext,
 ) -> Result<(), ProtocolFailureKind> {
@@ -172,15 +171,21 @@ pub(super) fn upload_job_artifacts(
         let ttl_secs = up
             .retention_days
             .map(|days| u64::from(days).saturating_mul(86_400));
-        let upload_root = artifacts_dir
-            .filter(|dir| dir.join(&up.path).exists())
-            .unwrap_or(cwd);
+        let (upload_root, upload_rel) = match artifacts_dir
+            .filter(|dir| std::fs::symlink_metadata(dir.join(&up.path)).is_ok())
+        {
+            Some(dir) => (dir, up.path.clone()),
+            None => (
+                runtime.workspace_root.as_path(),
+                compose_workspace_rel_path(job.working_dir.as_deref(), &up.path),
+            ),
+        };
         match store.upload_from_workspace(
             ArtifactPutRequest {
                 run_id: &runtime.run_id,
                 job_id: &job.id,
                 name: &up.name,
-                original_rel_path: &up.path,
+                original_rel_path: &upload_rel,
                 created_at_ms: now_ms,
                 ttl_secs,
             },
@@ -209,4 +214,14 @@ pub(super) fn upload_job_artifacts(
         }
     }
     Ok(())
+}
+
+fn compose_workspace_rel_path(working_dir: Option<&str>, rel: &str) -> String {
+    match working_dir
+        .map(|dir| dir.trim_end_matches('/'))
+        .filter(|dir| !dir.is_empty())
+    {
+        Some(dir) => format!("{dir}/{rel}"),
+        None => rel.to_owned(),
+    }
 }

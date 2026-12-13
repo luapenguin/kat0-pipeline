@@ -76,6 +76,7 @@ fn open_in_default_browser(url: &str) {
         return;
     }
     let mut command = browser_command(url);
+    crate::signal::scrub_std_child_env(&mut command);
     let spawned = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

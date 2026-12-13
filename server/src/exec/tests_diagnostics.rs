@@ -810,3 +810,75 @@ steps = [{{ id = "run", title = "Check API", run = {fail_cmd:?} }}]
     assert!(html.contains("\"source_line\":42"));
     assert!(html.contains(&sha_green));
 }
+
+#[test]
+fn poisoned_redactor_mutex_recovers_fail_closed_and_keeps_redacting() {
+    use kat0_pipeline_protocol::builder::PipelineBuilder;
+
+    let redactor = Arc::new(Mutex::new(SecretRedactor::new()));
+    redactor
+        .lock()
+        .unwrap()
+        .register(&SecretString::new("alpha-secret-token-99"));
+
+    // Deliberately poison the mutex from another thread.
+    let poison_handle = Arc::clone(&redactor);
+    let _ = std::thread::spawn(move || {
+        let _guard = poison_handle.lock().unwrap();
+        panic!("intentional panic to poison SecretRedactor mutex");
+    })
+    .join();
+    assert!(
+        redactor.lock().is_err(),
+        "mutex must be poisoned before recovery check"
+    );
+
+    // Registering a new secret and scrubbing through `lock_recover` must stay fail-closed.
+    super::diagnostics::lock_recover(&redactor)
+        .register(&SecretString::new("beta-secret-token-88"));
+    let scrubbed = super::diagnostics::scrub_with_redactor(
+        &redactor,
+        "exposed alpha-secret-token-99 and beta-secret-token-88",
+    );
+    assert!(
+        !scrubbed.contains("alpha-secret-token-99"),
+        "pre-existing secret leaked after mutex poison: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("beta-secret-token-88"),
+        "newly registered secret leaked after mutex poison: {scrubbed}"
+    );
+
+    // Preflight JSON builder must also redact through the poisoned mutex.
+    let def = PipelineBuilder::new("Poison alpha-secret-token-99", "Check beta-secret-token-88")
+        .stage("Test", |stage| {
+            stage.test_job("api", "API beta-secret-token-88", |job| {
+                job.step("auth", "Check alpha-secret-token-99");
+            });
+        })
+        .build()
+        .unwrap();
+    let mut state = RunState::start(Event::RunStarted {
+        schema_version: SCHEMA_VERSION,
+        definition: def,
+        workers: Some(1),
+    })
+    .unwrap();
+    state
+        .apply(Event::RunFinished {
+            status: RunOutcome::Passed,
+            elapsed_ms: 10,
+        })
+        .unwrap();
+    let json = build_redacted_preflight_json(
+        &state,
+        Path::new("kat0-pipeline.toml"),
+        None,
+        Path::new("out/snapshot.json"),
+        None,
+        &redactor,
+    )
+    .unwrap();
+    assert!(!json.contains("alpha-secret-token-99"), "{json}");
+    assert!(!json.contains("beta-secret-token-88"), "{json}");
+}

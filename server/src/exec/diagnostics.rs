@@ -6,7 +6,7 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use kat0_pipeline_engine::{
@@ -22,11 +22,15 @@ use kat0_pipeline_store::HistoryStore;
 
 pub(super) type StepErrorNotes = BTreeMap<(String, Option<String>), String>;
 
-pub(super) fn scrub_with_redactor(redactor: &Mutex<SecretRedactor>, text: &str) -> String {
-    match redactor.lock() {
-        Ok(guard) => guard.redact(text),
-        Err(_) => text.to_owned(),
-    }
+/// Acquires a [`Mutex`] guard fail-closed, recovering the inner state if another task panicked
+/// while holding the lock so security-sensitive components (such as [`SecretRedactor`]) never
+/// degrade to fail-open behavior.
+pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn scrub_with_redactor(redactor: &Mutex<SecretRedactor>, text: &str) -> String {
+    lock_recover(redactor).redact(text)
 }
 
 pub(super) fn record_step_error_note(
@@ -188,9 +192,7 @@ fn redact_preflight_summary(summary: &mut PreflightSummary, redactor: &Arc<Mutex
         }
     }
     if !summary.diagnostics.is_empty() {
-        summary.diagnostics = match redactor.lock() {
-            Ok(guard) => redact_diagnostics(&summary.diagnostics, &guard),
-            Err(_) => redact_diagnostics(&summary.diagnostics, &SecretRedactor::new()),
-        };
+        let guard = lock_recover(redactor);
+        summary.diagnostics = redact_diagnostics(&summary.diagnostics, &guard);
     }
 }

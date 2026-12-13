@@ -603,22 +603,24 @@ fn detect_terminal_width() -> usize {
         return cols;
     }
     #[cfg(unix)]
-    if let Ok(tty) = File::open("/dev/tty")
-        && let Ok(output) = Command::new("stty")
-            .arg("size")
+    if let Ok(tty) = File::open("/dev/tty") {
+        let mut cmd = Command::new("stty");
+        cmd.arg("size")
             .stdin(Stdio::from(tty))
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        && output.status.success()
-        && let Ok(text) = std::str::from_utf8(&output.stdout)
-        && let Some(cols) = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|value| value.parse::<usize>().ok())
-        && cols >= MIN_TTY_WIDTH
-    {
-        return cols;
+            .stderr(Stdio::null());
+        crate::signal::scrub_std_child_env(&mut cmd);
+        if let Ok(output) = cmd.output()
+            && output.status.success()
+            && let Ok(text) = std::str::from_utf8(&output.stdout)
+            && let Some(cols) = text
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<usize>().ok())
+            && cols >= MIN_TTY_WIDTH
+        {
+            return cols;
+        }
     }
     DEFAULT_TTY_WIDTH
 }

@@ -50,7 +50,7 @@ tokio = { workspace = true, features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["process"] }
+rustix = { version = "1", default-features = false, features = ["process", "fs"] }
 
 [dev-dependencies]
 kat0-pipeline-reporter.workspace = true

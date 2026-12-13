@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Security
+
+- `kat0-pipeline` (`server`):
+  - Hardened per-job `output.env` ingestion (`read_job_outputs`) with `rustix::fs` `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `fstat` regular-file verification on Unix (`symlink_metadata` on Windows), and bounded `.take()` reads (`<= MAX_JOB_OUTPUTS * (MAX_OUTPUT_VALUE_BYTES + 128)`) to prevent container-to-host symlink exfiltration, FIFO deadlocks, and unbounded memory reads.
+  - Isolated `KAT0_PIPELINE_VAULT_KEY` by scrubbing it from every spawned child process environment (`signal::scrub_child_env` / `scrub_std_child_env`), removing it from workflow `EvalContext.env`, and registering the vault master key in `SecretRedactor` (both for explicit keys and `open_from_env`).
+  - Enforced workspace confinement and non-symlink directory validation on job `working_dir` prior to step execution and CAS artifact transfers, passing the workspace root with composed relative paths to `LocalCasStore`.
+  - Replaced all fail-open `SecretRedactor` mutex locks in production with fail-closed `PoisonError::into_inner` recovery (`lock_recover`), preventing a panicked thread from disabling secret redaction.
+
+### Changed
+
+- `kat0-pipeline` (`server`):
+  - `KAT0_PIPELINE_VAULT_KEY` is no longer exposed in workflow expression `EvalContext.env` (`env.KAT0_PIPELINE_VAULT_KEY`).
+
 ## [0.21.0] - 2026-12-12
 
 ### Added
