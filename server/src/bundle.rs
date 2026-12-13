@@ -5,6 +5,7 @@ use std::{
     path::Path,
 };
 
+use axum::body::Bytes;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kat0_pipeline_engine::sha256;
 use kat0_pipeline_protocol::model::Snapshot;
@@ -79,8 +80,8 @@ pub(crate) struct Bundle {
     offline: RenderedTemplate,
     live: RenderedTemplate,
     loader_csp_hash: String,
-    panel_js: Vec<u8>,
-    panel_wasm: Vec<u8>,
+    panel_js: Bytes,
+    panel_wasm: Bytes,
 }
 
 impl std::fmt::Debug for Bundle {
@@ -96,7 +97,12 @@ impl std::fmt::Debug for Bundle {
 impl Bundle {
     /// Builds the self-contained panel bundle from assets embedded at compile time.
     pub(crate) fn embedded() -> RunResult<Self> {
-        Self::from_assets(TEMPLATE, PANEL_JS, PANEL_WASM, PANEL_CSS)
+        Self::from_assets(
+            TEMPLATE,
+            Bytes::from_static(PANEL_JS),
+            Bytes::from_static(PANEL_WASM),
+            PANEL_CSS,
+        )
     }
 
     /// Returns the CSP SHA-256 source expression (`'sha256-<base64>'`) for the live HTTP loader
@@ -105,14 +111,16 @@ impl Bundle {
         &self.loader_csp_hash
     }
 
-    /// Returns the raw JavaScript module bytes served at `/assets/panel.js` in live HTTP mode.
-    pub(crate) fn panel_js(&self) -> &[u8] {
-        &self.panel_js
+    /// Returns a zero-copy handle to the JavaScript module bytes served at `/assets/panel.js`
+    /// in live HTTP mode.
+    pub(crate) fn panel_js(&self) -> Bytes {
+        self.panel_js.clone()
     }
 
-    /// Returns the raw WebAssembly bytes served at `/assets/panel.wasm` in live HTTP mode.
-    pub(crate) fn panel_wasm(&self) -> &[u8] {
-        &self.panel_wasm
+    /// Returns a zero-copy handle to the WebAssembly bytes served at `/assets/panel.wasm`
+    /// in live HTTP mode.
+    pub(crate) fn panel_wasm(&self) -> Bytes {
+        self.panel_wasm.clone()
     }
 
     /// Renders a 100% self-contained offline HTML report embedding JS/WASM/CSS as `data:` URLs.
@@ -144,11 +152,17 @@ impl Bundle {
 
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
-        Self::from_assets(TEMPLATE, b"js", b"\0asm", b"css").unwrap()
+        Self::from_assets(
+            TEMPLATE,
+            Bytes::from_static(b"js"),
+            Bytes::from_static(b"\0asm"),
+            b"css",
+        )
+        .unwrap()
     }
 
-    fn from_assets(template: &str, js: &[u8], wasm: &[u8], css: &[u8]) -> RunResult<Self> {
-        let offline_loader = offline_inline_loader(js, wasm)?;
+    fn from_assets(template: &str, js: Bytes, wasm: Bytes, css: &[u8]) -> RunResult<Self> {
+        let offline_loader = offline_inline_loader(&js, &wasm)?;
         let offline = RenderedTemplate::from_template(template, css, &offline_loader)?;
 
         let (live_loader, loader_csp_hash) = live_inline_loader();
@@ -158,8 +172,8 @@ impl Bundle {
             offline,
             live,
             loader_csp_hash,
-            panel_js: js.to_vec(),
-            panel_wasm: wasm.to_vec(),
+            panel_js: js,
+            panel_wasm: wasm,
         })
     }
 }
@@ -266,7 +280,13 @@ mod tests {
 
     #[test]
     fn embeds_assets_into_template_without_external_preloads() {
-        let bundle = Bundle::from_assets(TEMPLATE, b"js", b"\0asm", b"css").unwrap();
+        let bundle = Bundle::from_assets(
+            TEMPLATE,
+            Bytes::from_static(b"js"),
+            Bytes::from_static(b"\0asm"),
+            b"css",
+        )
+        .unwrap();
         let expected_offline_loader = concat!(
             r#"<script type="module">import("data:text/javascript;base64,anM=")"#,
             r#".then((mod)=>mod.default({module_or_path:"data:application/wasm;base64,AGFzbQ=="})"#,
@@ -285,15 +305,16 @@ mod tests {
             STANDARD.encode(sha256::digest(LIVE_LOADER_BODY.as_bytes()))
         );
         assert_eq!(bundle.loader_csp_hash(), expected_hash);
-        assert_eq!(bundle.panel_js(), b"js");
-        assert_eq!(bundle.panel_wasm(), b"\0asm");
+        assert_eq!(bundle.panel_js().as_ref(), b"js");
+        assert_eq!(bundle.panel_wasm().as_ref(), b"\0asm");
     }
 
     #[test]
     fn requires_unique_template_markers_and_snapshot_after_panel() {
         let panel = format!(r#"{PANEL_PREFIX}false""#);
         let data = format!("{DATA_TAG}{SNAPSHOT_SLOT}{SCRIPT_END}");
-        let assemble = |template: &str| Bundle::from_assets(template, b"", b"", b"");
+        let assemble =
+            |template: &str| Bundle::from_assets(template, Bytes::new(), Bytes::new(), b"");
         for marker in [CSS_SLOT, LOADER_SLOT, panel.as_str(), data.as_str()] {
             assert!(assemble(&TEMPLATE.replace(marker, "")).is_err(), "{marker}");
             let duplicate = TEMPLATE.replace(marker, &marker.repeat(2));
@@ -305,7 +326,7 @@ mod tests {
 
     #[test]
     fn snapshot_round_trips_without_leaving_the_json_element() {
-        let bundle = Bundle::from_assets(TEMPLATE, b"", b"", b"").unwrap();
+        let bundle = Bundle::from_assets(TEMPLATE, Bytes::new(), Bytes::new(), b"").unwrap();
         let snapshot = serde_json::json!({"title": "</ScRiPt><!-- café __RUN_SNAPSHOT__"});
         let offline = bundle.render_json(&snapshot.to_string(), false);
         let live = bundle.render_json(&snapshot.to_string(), true);
@@ -352,7 +373,13 @@ mod tests {
 
     #[tokio::test]
     async fn publishes_complete_offline_html_for_a_failed_execution() {
-        let bundle = Bundle::from_assets(TEMPLATE, b"js", b"\0asm", b"css").unwrap();
+        let bundle = Bundle::from_assets(
+            TEMPLATE,
+            Bytes::from_static(b"js"),
+            Bytes::from_static(b"\0asm"),
+            b"css",
+        )
+        .unwrap();
         let definition = snapshot("Failed run").definition().clone();
         let snapshot = Snapshot::from_parts(
             definition,
@@ -384,7 +411,7 @@ mod tests {
 
     #[tokio::test]
     async fn publication_leaves_an_existing_report_untouched_and_removes_staging() {
-        let bundle = Bundle::from_assets(TEMPLATE, b"", b"", b"").unwrap();
+        let bundle = Bundle::from_assets(TEMPLATE, Bytes::new(), Bytes::new(), b"").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.html");
         fs::write(&path, b"previous report").await.unwrap();
@@ -404,7 +431,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_publishers_leave_one_complete_report() {
-        let bundle = Bundle::from_assets(TEMPLATE, b"", b"", b"").unwrap();
+        let bundle = Bundle::from_assets(TEMPLATE, Bytes::new(), Bytes::new(), b"").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.html");
         let (first, second) = (snapshot("First"), snapshot("Second"));

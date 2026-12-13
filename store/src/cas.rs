@@ -693,7 +693,13 @@ fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, EngineErro
                 path.display()
             )));
         }
-        hasher.update(&buf[..read]);
+        let Some(chunk) = buf.get(..read) else {
+            return Err(EngineError::new(format!(
+                "Read count {read} exceeded streaming buffer while hashing {}",
+                path.display()
+            )));
+        };
+        hasher.update(chunk);
     }
     Ok(encode_sha256_hex(&hasher.finalize()))
 }
@@ -732,8 +738,13 @@ fn stream_hash_to_staged_file(
                 "Artifact {artifact_name:?} exceeds maximum single-artifact quota ({max_bytes} bytes)"
             )));
         }
-        hasher.update(&buf[..read]);
-        tmp.write_all(&buf[..read]).map_err(|err| {
+        let Some(chunk) = buf.get(..read) else {
+            return Err(EngineError::new(format!(
+                "Read count {read} exceeded streaming buffer for artifact {artifact_name:?}"
+            )));
+        };
+        hasher.update(chunk);
+        tmp.write_all(chunk).map_err(|err| {
             EngineError::new(format!(
                 "Failed to write staged bytes for artifact {artifact_name:?}: {err}"
             ))
@@ -849,7 +860,10 @@ fn resolve_no_symlink_inside_workspace(
 
 fn create_rel_parents_no_symlink(workspace_root: &Path, rel_path: &str) -> Result<(), EngineError> {
     let segments: Vec<&str> = rel_path.split('/').collect();
-    if segments.len() <= 1 {
+    let Some((_, parents)) = segments.split_last() else {
+        return Ok(());
+    };
+    if parents.is_empty() {
         return Ok(());
     }
     let mut current = fs::canonicalize(workspace_root).map_err(|err| {
@@ -858,7 +872,7 @@ fn create_rel_parents_no_symlink(workspace_root: &Path, rel_path: &str) -> Resul
             workspace_root.display()
         ))
     })?;
-    for segment in &segments[..segments.len() - 1] {
+    for segment in parents {
         current.push(segment);
         match fs::symlink_metadata(&current) {
             Ok(meta) => {

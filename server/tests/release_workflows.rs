@@ -52,10 +52,10 @@ fn write_probe_script(path: &Path) -> TestResult {
 fn read_probe_lines(file: &Path) -> TestResult<(PathBuf, PathBuf)> {
     let raw = fs::read_to_string(file)?;
     let lines: Vec<&str> = raw.lines().map(str::trim).collect();
-    if lines.len() != 2 {
+    let [first, second] = lines.as_slice() else {
         return Err(format!("expected 2 lines in {file:?}, got {raw:?}").into());
-    }
-    Ok((PathBuf::from(lines[0]), PathBuf::from(lines[1])))
+    };
+    Ok((PathBuf::from(first), PathBuf::from(second)))
 }
 
 /// Contract Test 7 (PR 1A):

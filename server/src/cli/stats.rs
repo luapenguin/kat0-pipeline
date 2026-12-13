@@ -53,8 +53,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedStats, String> {
     let mut json = false;
     let mut idx = 0;
 
-    while idx < args.len() {
-        match args[idx].to_str() {
+    while let Some(arg) = args.get(idx) {
+        match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedStats::Help),
             Some("--flaky") => {
                 flaky = true;

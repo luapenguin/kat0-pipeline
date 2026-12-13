@@ -188,7 +188,7 @@ fn panel_js_response(bundle: &Bundle) -> Response {
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        bundle.panel_js().to_vec(),
+        bundle.panel_js(),
     )
         .into_response()
 }
@@ -199,7 +199,7 @@ fn panel_wasm_response(bundle: &Bundle) -> Response {
             (header::CONTENT_TYPE, "application/wasm"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        bundle.panel_wasm().to_vec(),
+        bundle.panel_wasm(),
     )
         .into_response()
 }

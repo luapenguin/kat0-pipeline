@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #![no_main]
+#![forbid(unsafe_code)]
 
 use kat0_pipeline_protocol::{
     model::Attachment,

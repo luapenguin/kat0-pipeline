@@ -68,8 +68,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExportRelease, String> {
     let mut force = false;
     let mut index = 0usize;
 
-    while index < args.len() {
-        let arg = &args[index];
+    while let Some(arg) = args.get(index) {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedExportRelease::Help),
             Some("--github") => {

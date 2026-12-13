@@ -155,7 +155,9 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             reader.consume(take);
             return Ok(LineRead::TooLong);
         }
-        out.extend_from_slice(&available[..take]);
+        if let Some(chunk) = available.get(..take) {
+            out.extend_from_slice(chunk);
+        }
         reader.consume(take);
         if newline_pos.is_some() {
             return Ok(LineRead::Line);

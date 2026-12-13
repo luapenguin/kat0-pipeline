@@ -146,8 +146,8 @@ pub fn parse_args(args: &[&str]) -> TaskResult<CiAction> {
 
     let mut selected = Vec::new();
     let mut index = 0;
-    while index < args.len() {
-        match args[index] {
+    while let Some(&arg) = args.get(index) {
+        match arg {
             "--only" => {
                 let raw = args
                     .get(index + 1)

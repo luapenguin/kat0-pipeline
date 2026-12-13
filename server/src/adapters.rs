@@ -301,14 +301,19 @@ async fn run_builtin_http(
         let mut chunk = [0u8; 4096];
         while buf.len() < MAX_HTTP_PROBE_RESPONSE_BYTES {
             let to_read = (MAX_HTTP_PROBE_RESPONSE_BYTES - buf.len()).min(chunk.len());
+            let Some(read_buf) = chunk.get_mut(..to_read) else {
+                break;
+            };
             let read_len = stream
-                .read(&mut chunk[..to_read])
+                .read(read_buf)
                 .await
                 .map_err(|_| ProtocolFailureKind::Execution)?;
             if read_len == 0 {
                 break;
             }
-            buf.extend_from_slice(&chunk[..read_len]);
+            if let Some(bytes) = chunk.get(..read_len) {
+                buf.extend_from_slice(bytes);
+            }
         }
 
         let response_text = String::from_utf8_lossy(&buf);
@@ -451,14 +456,19 @@ async fn run_external_adapter(
             let mut chunk = [0u8; 2048];
             while raw.len() < read_cap {
                 let to_read = (read_cap - raw.len()).min(chunk.len());
+                let Some(read_buf) = chunk.get_mut(..to_read) else {
+                    break;
+                };
                 let n = stdout
-                    .read(&mut chunk[..to_read])
+                    .read(read_buf)
                     .await
                     .map_err(|_| ProtocolFailureKind::Execution)?;
                 if n == 0 {
                     break;
                 }
-                raw.extend_from_slice(&chunk[..n]);
+                if let Some(bytes) = chunk.get(..n) {
+                    raw.extend_from_slice(bytes);
+                }
             }
             // Reject oversized stdout immediately before `child.wait()` so a noisy adapter
             // cannot deadlock on a full pipe buffer.
@@ -562,11 +572,9 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
 #[cfg(any(windows, test))]
 fn strip_verbatim_drive_str(raw: &str) -> Option<&str> {
     let rest = raw.strip_prefix(r"\\?\")?;
-    let bytes = rest.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-        Some(rest)
-    } else {
-        None
+    match rest.as_bytes() {
+        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => Some(rest),
+        _ => None,
     }
 }
 

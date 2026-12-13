@@ -27,8 +27,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedExport, String> {
     let mut snapshot_path: Option<PathBuf> = None;
     let mut index = 0;
 
-    while index < args.len() {
-        let arg = &args[index];
+    while let Some(arg) = args.get(index) {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(ParsedExport::Help),
             Some("--junit") => {

@@ -262,10 +262,13 @@ pub(super) fn store_captured_stderr(
 async fn run_forced_cleanup(program: &Path, args: &[String]) {
     // On OCI engines (notably Podman), `rm -f` sends SIGTERM with a 10s stop timeout when PID 1
     // has no trap; sending `kill` (SIGKILL) first guarantees immediate removal.
-    if args.len() == 3 && args[0] == "rm" && args[1] == "-f" {
+    if let [cmd, flag, container] = args
+        && cmd == "rm"
+        && flag == "-f"
+    {
         let mut kill_cmd = Command::new(program);
         kill_cmd
-            .args(["kill", &args[2]])
+            .args(["kill", container.as_str()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

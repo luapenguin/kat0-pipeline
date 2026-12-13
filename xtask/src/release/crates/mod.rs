@@ -147,7 +147,8 @@ fn publish_sequential_fallback(
         let output = runner.run_capture(cwd, "cargo", &arg_refs)?;
         if !output.success {
             if is_auth_failure(&output) {
-                return Err(format_oidc_reauth_error(version, &pending[idx..], &output).into());
+                let remaining = pending.get(idx..).unwrap_or_default();
+                return Err(format_oidc_reauth_error(version, remaining, &output).into());
             }
             return Err(format_command_failure("cargo", &arg_refs, &output).into());
         }

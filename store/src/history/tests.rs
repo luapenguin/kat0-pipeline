@@ -490,3 +490,202 @@ fn record_run_rejects_duplicate_run_id_fail_fast() {
     assert_eq!(detail.run.status, Status::Passed);
     assert_eq!(detail.jobs.len(), 1);
 }
+
+fn extract_sql_in_literals(ddl: &str, column_prefix: &str) -> Vec<String> {
+    let start = ddl
+        .find(column_prefix)
+        .unwrap_or_else(|| panic!("missing `{column_prefix}` in DDL: {ddl}"));
+    let after_prefix = &ddl[start + column_prefix.len()..];
+    let in_idx = after_prefix
+        .find("IN (")
+        .unwrap_or_else(|| panic!("missing `IN (` after `{column_prefix}` in DDL: {ddl}"));
+    let list_start = &after_prefix[in_idx + "IN (".len()..];
+    let close_idx = list_start
+        .find(')')
+        .unwrap_or_else(|| panic!("unterminated `IN (...)` after `{column_prefix}` in DDL"));
+    list_start[..close_idx]
+        .split(',')
+        .map(|item| item.trim().trim_matches('\'').to_owned())
+        .collect()
+}
+
+#[test]
+fn sql_check_constraints_match_protocol_enum_variants_and_reject_invalid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::open(dir.path().join("parity.db")).unwrap();
+
+    let statuses = [
+        Status::Pending,
+        Status::Running,
+        Status::Passed,
+        Status::Failed,
+        Status::Skipped,
+        Status::Cancelled,
+    ];
+    let expected_statuses: Vec<String> = statuses
+        .iter()
+        .map(|&status| {
+            let text = status_to_str(status);
+            assert_eq!(str_to_status(text), status);
+            let wire = serde_json::to_value(status).unwrap();
+            assert_eq!(wire.as_str(), Some(text));
+            text.to_owned()
+        })
+        .collect();
+
+    let failure_kinds = [
+        FailureKind::Startup,
+        FailureKind::Assertion,
+        FailureKind::Timeout,
+        FailureKind::Execution,
+    ];
+    let expected_failure_kinds: Vec<String> = failure_kinds
+        .iter()
+        .map(|&kind| {
+            let text = failure_kind_to_str(kind);
+            assert_eq!(str_to_failure_kind(text), Some(kind));
+            let wire = serde_json::to_value(kind).unwrap();
+            assert_eq!(wire.as_str(), Some(text));
+            text.to_owned()
+        })
+        .collect();
+
+    let skip_reasons = [
+        SkipReason::ConditionFalse,
+        SkipReason::DependencyFailed,
+        SkipReason::FailFast,
+        SkipReason::Filtered,
+        SkipReason::ShardExcluded,
+    ];
+    let expected_skip_reasons: Vec<String> = skip_reasons
+        .iter()
+        .map(|&reason| {
+            let text = skip_reason_to_str(reason);
+            assert_eq!(str_to_skip_reason(text), Some(reason));
+            let wire = serde_json::to_value(reason).unwrap();
+            assert_eq!(wire.as_str(), Some(text));
+            text.to_owned()
+        })
+        .collect();
+
+    let conn = store.lock_conn();
+    let table_ddl = |table: &str| -> String {
+        conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+
+    let runs_ddl = table_ddl("runs");
+    assert_eq!(
+        extract_sql_in_literals(&runs_ddl, "status TEXT NOT NULL CHECK"),
+        expected_statuses
+    );
+
+    for table in ["job_runs", "case_runs"] {
+        let ddl = table_ddl(table);
+        assert_eq!(
+            extract_sql_in_literals(&ddl, "status TEXT NOT NULL CHECK"),
+            expected_statuses,
+            "{table}.status CHECK mismatch"
+        );
+        assert_eq!(
+            extract_sql_in_literals(&ddl, "failure_kind TEXT CHECK"),
+            expected_failure_kinds,
+            "{table}.failure_kind CHECK mismatch"
+        );
+        assert_eq!(
+            extract_sql_in_literals(&ddl, "skip_reason TEXT CHECK"),
+            expected_skip_reasons,
+            "{table}.skip_reason CHECK mismatch"
+        );
+    }
+
+    // Verify SQLite enforces every CHECK constraint at runtime for both valid and invalid literals.
+    for (idx, status) in expected_statuses.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO runs (
+                 run_id, started_at_ms, duration_ms, status, title, description, trigger,
+                 cases_total, cases_passed, cases_failed, cases_skipped, cases_cancelled,
+                 cases_flaky, retries_total, jobs_skipped
+             ) VALUES (?1, 1, 1, ?2, 't', 'd', 'exec', 0, 0, 0, 0, 0, 0, 0, 0)",
+            rusqlite::params![format!("run-status-{idx}"), status],
+        )
+        .unwrap();
+    }
+    assert!(
+        conn.execute(
+            "INSERT INTO runs (
+                 run_id, started_at_ms, duration_ms, status, title, description, trigger,
+                 cases_total, cases_passed, cases_failed, cases_skipped, cases_cancelled,
+                 cases_flaky, retries_total, jobs_skipped
+             ) VALUES ('run-bad-status', 1, 1, 'bogus', 't', 'd', 'exec', 0, 0, 0, 0, 0, 0, 0, 0)",
+            [],
+        )
+        .is_err()
+    );
+
+    for (idx, kind) in expected_failure_kinds.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO job_runs (run_id, job_id, title, is_test, status, attempt_count, flaky, failure_kind)
+             VALUES ('run-status-0', ?1, 'j', 1, 'failed', 1, 0, ?2)",
+            rusqlite::params![format!("job-fk-{idx}"), kind],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO case_runs (run_id, job_id, case_id, title, status, attempt_count, flaky, failure_kind)
+             VALUES ('run-status-0', ?1, 'c1', 'c', 'failed', 1, 0, ?2)",
+            rusqlite::params![format!("job-fk-{idx}"), kind],
+        )
+        .unwrap();
+    }
+    assert!(
+        conn.execute(
+            "INSERT INTO job_runs (run_id, job_id, title, is_test, status, attempt_count, flaky, failure_kind)
+             VALUES ('run-status-0', 'job-bad-fk', 'j', 1, 'failed', 1, 0, 'invalid_kind')",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO case_runs (run_id, job_id, case_id, title, status, attempt_count, flaky, failure_kind)
+             VALUES ('run-status-0', 'job-fk-0', 'case-bad-fk', 'c', 'failed', 1, 0, 'invalid_kind')",
+            [],
+        )
+        .is_err()
+    );
+
+    for (idx, reason) in expected_skip_reasons.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO job_runs (run_id, job_id, title, is_test, status, attempt_count, flaky, skip_reason)
+             VALUES ('run-status-0', ?1, 'j', 1, 'skipped', 0, 0, ?2)",
+            rusqlite::params![format!("job-sr-{idx}"), reason],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO case_runs (run_id, job_id, case_id, title, status, attempt_count, flaky, skip_reason)
+             VALUES ('run-status-0', ?1, 'c1', 'c', 'skipped', 0, 0, ?2)",
+            rusqlite::params![format!("job-sr-{idx}"), reason],
+        )
+        .unwrap();
+    }
+    assert!(
+        conn.execute(
+            "INSERT INTO job_runs (run_id, job_id, title, is_test, status, attempt_count, flaky, skip_reason)
+             VALUES ('run-status-0', 'job-bad-sr', 'j', 1, 'skipped', 0, 0, 'invalid_reason')",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO case_runs (run_id, job_id, case_id, title, status, attempt_count, flaky, skip_reason)
+             VALUES ('run-status-0', 'job-sr-0', 'case-bad-sr', 'c', 'skipped', 0, 0, 'invalid_reason')",
+            [],
+        )
+        .is_err()
+    );
+}

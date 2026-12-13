@@ -97,7 +97,13 @@ pub(crate) fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
         if read == 0 {
             break;
         }
-        hasher.update(&buf[..read]);
+        let Some(chunk) = buf.get(..read) else {
+            return Err(format!(
+                "Read count {read} exceeded streaming buffer while verifying {}",
+                path.display()
+            ));
+        };
+        hasher.update(chunk);
     }
     Ok(hasher.finalize())
 }

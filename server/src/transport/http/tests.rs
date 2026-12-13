@@ -683,3 +683,37 @@ async fn artifact_download_runs_off_executor_without_blocking_snapshot_endpoint(
 
     server.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn rejects_non_utf8_sec_fetch_site_header_on_protected_endpoints() {
+    let (_tx, rx) = watch::channel(published(Status::Running, 50));
+    let bundle = Arc::new(Bundle::for_test());
+    let hash = bundle.loader_csp_hash().to_owned();
+    let server = LocalServer::start(Some(&hash), move |shutdown| {
+        live_routes(rx, bundle, shutdown)
+    })
+    .unwrap();
+
+    let host = server.origin().strip_prefix("http://").unwrap();
+    for path in [
+        "/events",
+        "/snapshot",
+        "/assets/panel.js",
+        "/assets/panel.wasm",
+    ] {
+        let mut client = TcpStream::connect(host).await.unwrap();
+        let mut raw_req =
+            format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: ").into_bytes();
+        raw_req.extend_from_slice(&[0xff, 0xfe]);
+        raw_req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+        client.write_all(&raw_req).await.unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "expected 403 for non-UTF-8 Sec-Fetch-Site on {path}, got: {resp}"
+        );
+    }
+
+    server.close().await.unwrap();
+}

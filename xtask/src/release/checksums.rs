@@ -116,14 +116,14 @@ pub(super) fn verify_and_write_sums(paths: &ReleasePaths, tag: &str) -> ReleaseR
         let sidecar_name = release_layout::release_digest_filename(artifact_name);
         let sidecar_raw = fs::read_to_string(dist_dir.join(&sidecar_name))?;
         let lines: Vec<&str> = sidecar_raw.lines().collect();
-        if lines.len() != 1 {
+        let [line] = lines.as_slice() else {
             return Err(format!(
                 "Sidecar {sidecar_name:?} must contain exactly 1 checksum line, found {}",
                 lines.len()
             )
             .into());
-        }
-        let (expected_hex, recorded_name) = parse_checksum_line(lines[0])?;
+        };
+        let (expected_hex, recorded_name) = parse_checksum_line(line)?;
         if recorded_name != *artifact_name {
             return Err(format!(
                 "Sidecar {sidecar_name:?} references {recorded_name:?}, expected {artifact_name:?}"
