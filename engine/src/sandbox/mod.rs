@@ -46,8 +46,7 @@ pub use self::{
     },
     services::{
         DEFAULT_SERVICE_ENGINE_CLI, PlannedService, ServiceCommandPlan, ServiceContainerSpec,
-        ServiceLifecyclePlan, ServiceReadyCheck, service_env_prefix, validate_job_services,
-        validate_service_name,
+        ServiceLifecyclePlan, ServiceReadyCheck, validate_job_services, validate_service_name,
     },
 };
 

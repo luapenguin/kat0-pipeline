@@ -37,7 +37,7 @@ use crate::{
         browser::{BrowserSession, DEFAULT_GRACE_PERIOD},
         terminal::TerminalPresenter,
     },
-    validate::{self, Failure, FailureKind, FailureSite},
+    validate::{self, Failure, FailureSite, ValidationFailureKind},
     wire,
 };
 
@@ -400,7 +400,7 @@ struct RunnerPublishContext<'a> {
 async fn publish_run_artifacts(mut ctx: RunnerPublishContext<'_>) -> RunResult {
     if let Err(error) = write_snapshot_atomic(&ctx.snapshot_path, ctx.state.snapshot()).await {
         ctx.failures.push(Failure {
-            kind: FailureKind::ReportWrite,
+            kind: ValidationFailureKind::ReportWrite,
             site: FailureSite::Report(ctx.snapshot_path.clone()),
             cause: error,
         });
@@ -418,7 +418,7 @@ async fn publish_run_artifacts(mut ctx: RunnerPublishContext<'_>) -> RunResult {
         let xml = junit::render(ctx.state.snapshot(), ctx.state.failures());
         if let Err(error) = junit::write_atomic(junit_path, &xml).await {
             ctx.failures.push(Failure {
-                kind: FailureKind::ReportWrite,
+                kind: ValidationFailureKind::ReportWrite,
                 site: FailureSite::Report(junit_path.clone()),
                 cause: error,
             });
@@ -583,13 +583,13 @@ pub(crate) fn collect_failures(
 
     if interrupted || state.snapshot().status == Status::Cancelled {
         failures.push(Failure {
-            kind: FailureKind::Execution,
+            kind: ValidationFailureKind::Execution,
             site: FailureSite::Run,
             cause: "Execution cancelled".into(),
         });
     } else if state.snapshot().status == Status::Failed && failures.is_empty() {
         failures.push(Failure {
-            kind: FailureKind::Execution,
+            kind: ValidationFailureKind::Execution,
             site: FailureSite::Run,
             cause: "Execution finished with failures".into(),
         });
@@ -600,7 +600,7 @@ pub(crate) fn collect_failures(
         && failures.is_empty()
     {
         failures.push(Failure {
-            kind: FailureKind::Execution,
+            kind: ValidationFailureKind::Execution,
             site: FailureSite::Run,
             cause: format!("Producer exited with non-zero status ({status})").into(),
         });
@@ -610,10 +610,10 @@ pub(crate) fn collect_failures(
 
 fn map_recorded_failure(entry: &RecordedFailure) -> Failure {
     let kind = match entry.kind {
-        ProtocolFailureKind::Startup => FailureKind::Startup,
-        ProtocolFailureKind::Assertion => FailureKind::Assertion,
-        ProtocolFailureKind::Timeout => FailureKind::Timeout,
-        ProtocolFailureKind::Execution | _ => FailureKind::Execution,
+        ProtocolFailureKind::Startup => ValidationFailureKind::Startup,
+        ProtocolFailureKind::Assertion => ValidationFailureKind::Assertion,
+        ProtocolFailureKind::Timeout => ValidationFailureKind::Timeout,
+        ProtocolFailureKind::Execution | _ => ValidationFailureKind::Execution,
     };
     let step = match (&entry.case_id, &entry.step_id) {
         (Some(case_id), Some(step_id)) => Some(format!("{case_id}/{step_id}")),

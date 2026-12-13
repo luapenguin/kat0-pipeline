@@ -12,6 +12,17 @@ pub(crate) const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 /// Upper bound accepted for `--shutdown-grace-ms`.
 pub(crate) const MAX_SHUTDOWN_GRACE_MS: u64 = 120_000;
 
+/// Minimal host environment allowlist forwarded to workspace-pinned external adapters and
+/// external sandbox drivers after `.env_clear()` (least-privilege execution).
+pub(crate) const EXTERNAL_HOST_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "TMPDIR",
+    "SystemRoot",
+    "USERPROFILE",
+];
+
 /// Removes sensitive orchestrator-only variables (such as [`VAULT_KEY_ENV`]) from a child
 /// [`Command`] environment so native steps, adapters, and external sandbox drivers never inherit
 /// the vault master passphrase accidentally.
@@ -30,6 +41,23 @@ pub(crate) fn scrub_std_child_env(command: &mut StdCommand) {
 /// scrubs orchestrator-only secrets from the inherited environment.
 pub(crate) fn configure_child_command(command: &mut Command) {
     scrub_child_env(command);
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+}
+
+/// Configures a workspace-pinned external adapter or external sandbox driver with least-privilege
+/// host environment isolation (`.env_clear()` + [`EXTERNAL_HOST_ENV_ALLOWLIST`]) and Unix
+/// process-group isolation. Callers append explicitly declared step/job variables afterwards and
+/// finish with [`scrub_child_env`] so [`VAULT_KEY_ENV`] can never leak.
+pub(crate) fn configure_isolated_external_command(command: &mut Command) {
+    command.env_clear();
+    for &key in EXTERNAL_HOST_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     #[cfg(unix)]
     {
         command.process_group(0);

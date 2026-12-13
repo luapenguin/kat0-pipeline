@@ -8,7 +8,6 @@
 
 use std::{
     collections::BTreeMap,
-    error::Error,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -16,7 +15,7 @@ use std::{
 
 use serde::Deserialize;
 
-type TaskResult<T = ()> = Result<T, Box<dyn Error>>;
+use crate::TaskResult;
 
 const SPDX_HEADER: &str = "// SPDX-License-Identifier: AGPL-3.0-only";
 

@@ -23,7 +23,7 @@ pub struct ImpactSelection {
 }
 
 /// Validates a list of job-level `paths` or `paths_ignore` glob filters.
-pub fn validate_job_path_filters(
+pub(crate) fn validate_job_path_filters(
     job_id: &str,
     field: &str,
     patterns: &[String],
@@ -68,7 +68,7 @@ fn validate_relative_posix_pattern(
 }
 
 /// Validates and normalizes a list of changed repository-relative POSIX paths (`<= MAX_CHANGED_PATHS`).
-pub fn validate_changed_paths(changed_paths: &[String]) -> Result<Vec<String>, EngineError> {
+pub(crate) fn validate_changed_paths(changed_paths: &[String]) -> Result<Vec<String>, EngineError> {
     if changed_paths.len() > MAX_CHANGED_PATHS {
         return Err(EngineError::new(format!(
             "Changed path list has {} entries (maximum {MAX_CHANGED_PATHS})",

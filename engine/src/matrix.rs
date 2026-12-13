@@ -379,7 +379,7 @@ impl MatrixSpec {
 }
 
 /// Replaces `${{ matrix.<key> }}` and `${matrix.<key>}` placeholders with values from `matrix`.
-pub fn interpolate_matrix(template: &str, matrix: &BTreeMap<String, String>) -> String {
+pub(crate) fn interpolate_matrix(template: &str, matrix: &BTreeMap<String, String>) -> String {
     if !template.contains("${") || matrix.is_empty() {
         return template.to_owned();
     }

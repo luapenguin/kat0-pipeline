@@ -55,6 +55,20 @@ fn current_unix_ms() -> u64 {
 }
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<(), EngineError> {
+    // SQLite forbids toggling `PRAGMA foreign_keys` inside a transaction; disable around the
+    // table-rebuilding migration transaction (per SQLite's 12-step ALTER TABLE procedure) and
+    // unconditionally re-enable afterwards.
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")
+        .map_err(sql_err("Failed to suspend foreign keys for migration"))?;
+    let outcome = migrate_in_tx(conn);
+    let restore = conn
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(sql_err("Failed to restore foreign keys after migration"));
+    outcome?;
+    restore
+}
+
+fn migrate_in_tx(conn: &mut Connection) -> Result<(), EngineError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_err("Failed to begin history migration transaction"))?;
@@ -202,6 +216,173 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), EngineError> {
             params![applied_at_ms],
         )
         .map_err(sql_err("Failed to record history migration v4"))?;
+    }
+    if current < 5 {
+        tx.execute_batch(
+            "CREATE TABLE runs_v5 (
+                 run_id TEXT PRIMARY KEY,
+                 started_at_ms INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 title TEXT NOT NULL,
+                 description TEXT NOT NULL,
+                 git_sha TEXT,
+                 git_branch TEXT,
+                 trigger TEXT NOT NULL,
+                 snapshot_path TEXT,
+                 parent_run_id TEXT,
+                 cases_total INTEGER NOT NULL,
+                 cases_passed INTEGER NOT NULL,
+                 cases_failed INTEGER NOT NULL,
+                 cases_skipped INTEGER NOT NULL,
+                 cases_cancelled INTEGER NOT NULL,
+                 cases_flaky INTEGER NOT NULL,
+                 retries_total INTEGER NOT NULL,
+                 jobs_skipped INTEGER NOT NULL
+             ) STRICT;
+             INSERT INTO runs_v5 (
+                 run_id, started_at_ms, duration_ms, status, title, description,
+                 git_sha, git_branch, trigger, snapshot_path, parent_run_id,
+                 cases_total, cases_passed, cases_failed, cases_skipped, cases_cancelled,
+                 cases_flaky, retries_total, jobs_skipped
+             )
+             SELECT
+                 run_id, started_at_ms, duration_ms, status, title, description,
+                 git_sha, git_branch, trigger, snapshot_path, parent_run_id,
+                 cases_total, cases_passed, cases_failed, cases_skipped, cases_cancelled,
+                 cases_flaky, retries_total, jobs_skipped
+             FROM runs;
+
+             CREATE TABLE job_runs_v5 (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 is_test INTEGER NOT NULL CHECK (is_test IN (0, 1)),
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 started_ms INTEGER,
+                 duration_ms INTEGER,
+                 attempt_count INTEGER NOT NULL,
+                 flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
+                 failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
+                 skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+                 origin_kind TEXT NOT NULL DEFAULT 'static',
+                 parent_job_id TEXT,
+                 payload_sha256 TEXT,
+                 PRIMARY KEY (run_id, job_id),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             INSERT INTO job_runs_v5 (
+                 run_id, job_id, title, is_test, status, started_ms, duration_ms,
+                 attempt_count, flaky, failure_kind, skip_reason,
+                 origin_kind, parent_job_id, payload_sha256
+             )
+             SELECT
+                 run_id, job_id, title, is_test, status, started_ms, duration_ms,
+                 attempt_count, flaky, failure_kind, skip_reason,
+                 origin_kind, parent_job_id, payload_sha256
+             FROM job_runs;
+
+             CREATE TABLE case_runs_v5 (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 case_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 started_ms INTEGER,
+                 duration_ms INTEGER,
+                 attempt_count INTEGER NOT NULL,
+                 flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
+                 failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
+                 skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+                 PRIMARY KEY (run_id, job_id, case_id),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             INSERT INTO case_runs_v5 (
+                 run_id, job_id, case_id, title, status, started_ms, duration_ms,
+                 attempt_count, flaky, failure_kind, skip_reason
+             )
+             SELECT
+                 run_id, job_id, case_id, title, status, started_ms, duration_ms,
+                 attempt_count, flaky, failure_kind, skip_reason
+             FROM case_runs;
+
+             CREATE TABLE run_artifacts_v5 (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 sha256 TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 original_rel_path TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 ttl_secs INTEGER,
+                 PRIMARY KEY (run_id, job_id, name),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             INSERT INTO run_artifacts_v5 (
+                 run_id, job_id, name, sha256, size_bytes, original_rel_path,
+                 created_at_ms, ttl_secs
+             )
+             SELECT
+                 run_id, job_id, name, sha256, size_bytes, original_rel_path,
+                 created_at_ms, ttl_secs
+             FROM run_artifacts;
+
+             CREATE TABLE secret_audit_v5 (
+                 id INTEGER PRIMARY KEY,
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 secret_name TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 accessed_at_ms INTEGER NOT NULL,
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             INSERT INTO secret_audit_v5 (
+                 id, run_id, job_id, secret_name, provider, accessed_at_ms
+             )
+             SELECT
+                 id, run_id, job_id, secret_name, provider, accessed_at_ms
+             FROM secret_audit;
+
+             DROP TABLE secret_audit;
+             DROP TABLE run_artifacts;
+             DROP TABLE case_runs;
+             DROP TABLE job_runs;
+             DROP TABLE runs;
+
+             ALTER TABLE runs_v5 RENAME TO runs;
+             ALTER TABLE job_runs_v5 RENAME TO job_runs;
+             ALTER TABLE case_runs_v5 RENAME TO case_runs;
+             ALTER TABLE run_artifacts_v5 RENAME TO run_artifacts;
+             ALTER TABLE secret_audit_v5 RENAME TO secret_audit;
+
+             CREATE INDEX idx_runs_started ON runs(started_at_ms DESC);
+             CREATE INDEX idx_runs_status ON runs(status);
+             CREATE INDEX idx_case_runs_lookup ON case_runs(job_id, case_id);
+             CREATE INDEX idx_secret_audit_run ON secret_audit(run_id);",
+        )
+        .map_err(sql_err("Failed to apply history migration v5"))?;
+
+        let fk_violation: Option<String> = tx
+            .query_row("PRAGMA foreign_key_check", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(sql_err("Failed to verify foreign keys after migration v5"))?;
+        if let Some(table) = fk_violation {
+            return Err(EngineError::new(format!(
+                "Foreign key integrity check failed in table {table:?} during history migration v5"
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (5, ?1)",
+            params![applied_at_ms],
+        )
+        .map_err(sql_err("Failed to record history migration v5"))?;
     }
 
     tx.commit()

@@ -689,3 +689,249 @@ fn sql_check_constraints_match_protocol_enum_variants_and_reject_invalid_values(
         .is_err()
     );
 }
+
+#[test]
+fn migrates_populated_v4_database_to_v5_strict_preserving_rows_and_indexes_and_blocks_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_v4.db");
+    let payload_sha = "b".repeat(64);
+    let artifact_sha = "c".repeat(64);
+
+    // Seed a real v4 schema database (non-STRICT + AUTOINCREMENT on secret_audit).
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+             CREATE TABLE runs (
+                 run_id TEXT PRIMARY KEY,
+                 started_at_ms INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 title TEXT NOT NULL,
+                 description TEXT NOT NULL,
+                 git_sha TEXT,
+                 git_branch TEXT,
+                 trigger TEXT NOT NULL,
+                 snapshot_path TEXT,
+                 parent_run_id TEXT,
+                 cases_total INTEGER NOT NULL,
+                 cases_passed INTEGER NOT NULL,
+                 cases_failed INTEGER NOT NULL,
+                 cases_skipped INTEGER NOT NULL,
+                 cases_cancelled INTEGER NOT NULL,
+                 cases_flaky INTEGER NOT NULL,
+                 retries_total INTEGER NOT NULL,
+                 jobs_skipped INTEGER NOT NULL
+             );
+             CREATE INDEX idx_runs_started ON runs(started_at_ms DESC);
+             CREATE INDEX idx_runs_status ON runs(status);
+             CREATE TABLE job_runs (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 is_test INTEGER NOT NULL CHECK (is_test IN (0, 1)),
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 started_ms INTEGER,
+                 duration_ms INTEGER,
+                 attempt_count INTEGER NOT NULL,
+                 flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
+                 failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
+                 skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+                 origin_kind TEXT NOT NULL DEFAULT 'static',
+                 parent_job_id TEXT,
+                 payload_sha256 TEXT,
+                 PRIMARY KEY (run_id, job_id),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             );
+             CREATE TABLE case_runs (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 case_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 started_ms INTEGER,
+                 duration_ms INTEGER,
+                 attempt_count INTEGER NOT NULL,
+                 flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
+                 failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
+                 skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+                 PRIMARY KEY (run_id, job_id, case_id),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             );
+             CREATE INDEX idx_case_runs_lookup ON case_runs(job_id, case_id);
+             CREATE TABLE run_artifacts (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 sha256 TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 original_rel_path TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 ttl_secs INTEGER,
+                 PRIMARY KEY (run_id, job_id, name),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             );
+             CREATE TABLE secret_audit (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 secret_name TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 accessed_at_ms INTEGER NOT NULL,
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             );
+             CREATE INDEX idx_secret_audit_run ON secret_audit(run_id);
+             INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 100), (2, 100), (3, 100), (4, 100);",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO runs (
+                 run_id, started_at_ms, duration_ms, status, title, description,
+                 git_sha, git_branch, trigger, snapshot_path, parent_run_id,
+                 cases_total, cases_passed, cases_failed, cases_skipped, cases_cancelled,
+                 cases_flaky, retries_total, jobs_skipped
+             ) VALUES ('run-v4-1', 1000, 250, 'failed', 'Legacy v4', 'Desc',
+                       'deadbeef', 'main', 'exec', '/tmp/snap.json', NULL,
+                       1, 0, 1, 0, 0, 0, 1, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO job_runs (
+                 run_id, job_id, title, is_test, status, started_ms, duration_ms,
+                 attempt_count, flaky, failure_kind, skip_reason,
+                 origin_kind, parent_job_id, payload_sha256
+             ) VALUES ('run-v4-1', 'dyn_job', 'Dynamic Job', 1, 'failed', 10, 240,
+                       2, 0, 'assertion', NULL, 'dynamic', 'plan', ?1)",
+            rusqlite::params![&payload_sha],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO case_runs (
+                 run_id, job_id, case_id, title, status, started_ms, duration_ms,
+                 attempt_count, flaky, failure_kind, skip_reason
+             ) VALUES ('run-v4-1', 'dyn_job', 'login', 'Login', 'failed', 10, 240,
+                       2, 0, 'assertion', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run_artifacts (
+                 run_id, job_id, name, sha256, size_bytes, original_rel_path, created_at_ms, ttl_secs
+             ) VALUES ('run-v4-1', 'dyn_job', 'trace.zip', ?1, 128, 'traces/trace.zip', 1050, 3600)",
+            rusqlite::params![&artifact_sha],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO secret_audit (run_id, job_id, secret_name, provider, accessed_at_ms)
+             VALUES ('run-v4-1', 'dyn_job', 'DEPLOY_TOKEN', 'vault', 1005)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Open with HistoryStore -> must migrate v4 -> v5 atomically and preserve 100% of rows & indexes.
+    let store = HistoryStore::open(&db_path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 5);
+
+    let detail = store.get_run("run-v4-1").unwrap().unwrap();
+    assert_eq!(detail.run.status, Status::Failed);
+    assert_eq!(detail.run.git_sha.as_deref(), Some("deadbeef"));
+    assert_eq!(detail.jobs.len(), 1);
+    assert_eq!(
+        detail.jobs[0].origin,
+        JobOrigin::Dynamic {
+            parent_job_id: "plan".into(),
+            payload_sha256: payload_sha,
+        }
+    );
+    assert_eq!(detail.cases.len(), 1);
+    assert_eq!(detail.cases[0].case_id, "login");
+    assert_eq!(detail.artifacts.len(), 1);
+    assert_eq!(detail.artifacts[0].sha256, artifact_sha);
+    assert_eq!(detail.secret_audits.len(), 1);
+    assert_eq!(detail.secret_audits[0].secret_name, "DEPLOY_TOKEN");
+
+    // Verify STRICT enforcement, absence of AUTOINCREMENT, restored PRAGMA foreign_keys, and indexes.
+    {
+        let conn = store.lock_conn();
+        let fk_enabled: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            fk_enabled, 1,
+            "foreign_keys must be re-enabled after migration"
+        );
+
+        for table in [
+            "runs",
+            "job_runs",
+            "case_runs",
+            "run_artifacts",
+            "secret_audit",
+        ] {
+            let ddl: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                ddl.contains("STRICT"),
+                "table {table} must be STRICT after v5 migration: {ddl}"
+            );
+            if table == "secret_audit" {
+                assert!(
+                    !ddl.to_ascii_uppercase().contains("AUTOINCREMENT"),
+                    "secret_audit must use INTEGER PRIMARY KEY without AUTOINCREMENT: {ddl}"
+                );
+            }
+        }
+
+        for index in [
+            "idx_runs_started",
+            "idx_runs_status",
+            "idx_case_runs_lookup",
+            "idx_secret_audit_run",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "index {index} must exist after v5 migration");
+        }
+
+        // STRICT rejects text stored in an INTEGER column.
+        assert!(
+            conn.execute(
+                "INSERT INTO secret_audit (run_id, job_id, secret_name, provider, accessed_at_ms)
+                 VALUES ('run-v4-1', 'dyn_job', 'BAD_TYPE', 'vault', 'not-an-integer')",
+                [],
+            )
+            .is_err(),
+            "STRICT table must reject TEXT value in INTEGER column"
+        );
+    }
+
+    // Anti-downgrade guard: a database marked with version > HISTORY_SCHEMA_VERSION must be rejected.
+    let future_db = dir.path().join("future_v6.db");
+    {
+        let conn = Connection::open(&future_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at_ms) VALUES (6, 999);",
+        )
+        .unwrap();
+    }
+    let err = HistoryStore::open(&future_db).unwrap_err();
+    assert!(
+        err.to_string().contains("newer than supported version 5"),
+        "expected anti-downgrade rejection for v6 DB, got: {err}"
+    );
+}

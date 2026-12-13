@@ -21,7 +21,7 @@ use crate::{
     prepare::{OutputTarget, prepare_output},
     runner::{collect_failures, write_snapshot_atomic},
     ui::{browser::BrowserSession, terminal::TerminalPresenter},
-    validate::{self, Failure, FailureKind, FailureSite},
+    validate::{self, Failure, FailureSite, ValidationFailureKind},
 };
 
 use super::diagnostics::{build_redacted_preflight_json, lock_recover, scrub_with_redactor};
@@ -99,7 +99,7 @@ pub(super) async fn publish_run_outputs(ctx: PublishContext<'_>) -> RunResult {
 
     if let Err(error) = write_snapshot_atomic(&snapshot_path, state.snapshot()).await {
         failures.push(Failure {
-            kind: FailureKind::ReportWrite,
+            kind: ValidationFailureKind::ReportWrite,
             site: FailureSite::Report(snapshot_path.clone()),
             cause: error,
         });
@@ -142,7 +142,7 @@ pub(super) async fn publish_run_outputs(ctx: PublishContext<'_>) -> RunResult {
         let xml = scrub_with_redactor(redactor, &raw_xml);
         if let Err(error) = junit::write_atomic(junit_file, &xml).await {
             failures.push(Failure {
-                kind: FailureKind::ReportWrite,
+                kind: ValidationFailureKind::ReportWrite,
                 site: FailureSite::Report(junit_file.to_path_buf()),
                 cause: error,
             });

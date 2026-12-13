@@ -38,7 +38,7 @@ use tokio::{
 };
 
 use crate::{
-    confined::{resolve_confined_regular_file, verify_file_sha256},
+    confined::{VerifiedExecutable, stage_verified_executable},
     exec::{JOB_OUTPUT_ENV, StepRunOutcome, build_shell_command, terminate_child},
     signal,
     transport::ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
@@ -382,12 +382,12 @@ async fn run_external_adapter(
 ) -> StepRunOutcome {
     let ws_root = ctx.workspace_root.to_path_buf();
     let owned_config = config.clone();
-    let binary_path = match tokio::task::spawn_blocking(move || {
+    let verified_exec = match tokio::task::spawn_blocking(move || {
         verify_pinned_adapter_binary(&ws_root, &owned_config)
     })
     .await
     {
-        Ok(Ok(path)) => path,
+        Ok(Ok(verified)) => verified,
         Ok(Err(err)) => {
             eprintln!("[kat0-pipeline] Refusing to execute external adapter {name:?}: {err}");
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
@@ -399,6 +399,7 @@ async fn run_external_adapter(
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
+    let binary_path = strip_windows_verbatim_prefix(verified_exec.path().to_path_buf());
 
     let request = AdapterRequest {
         schema_version: ADAPTER_PROTOCOL_SCHEMA_VERSION,
@@ -417,6 +418,7 @@ async fn run_external_adapter(
     };
 
     let mut cmd = Command::new(&binary_path);
+    signal::configure_isolated_external_command(&mut cmd);
     cmd.current_dir(ctx.cwd)
         .env(JOB_OUTPUT_ENV, ctx.output_path)
         .envs(ctx.env)
@@ -424,7 +426,7 @@ async fn run_external_adapter(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
-    signal::configure_child_command(&mut cmd);
+    signal::scrub_child_env(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -539,20 +541,14 @@ async fn run_external_adapter(
 fn verify_pinned_adapter_binary(
     workspace_root: &Path,
     config: &ExternalAdapterConfig,
-) -> Result<PathBuf, String> {
-    let canonical_bin = resolve_confined_regular_file(
+) -> Result<VerifiedExecutable, String> {
+    stage_verified_executable(
         workspace_root,
         &config.path,
-        "External adapter binary",
-        Some(MAX_ARTIFACT_BYTES),
-    )?;
-    verify_file_sha256(
-        &canonical_bin,
         &config.sha256,
         "External adapter",
-        &config.path,
-    )?;
-    Ok(strip_windows_verbatim_prefix(canonical_bin))
+        Some(MAX_ARTIFACT_BYTES),
+    )
 }
 
 /// Strips the Windows `\\?\` verbatim prefix from local drive paths (`\\?\C:\...` -> `C:\...`)
@@ -834,6 +830,86 @@ mod tests {
         assert!(
             received.contains("Content-Length: 0\r\n"),
             "POST probe must emit Content-Length: 0 header: {received:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_adapter_isolates_host_env_and_runs_from_private_verified_copy() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let tools = ws.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+
+        let env_dump = dir.path().join("adapter-env.txt");
+        let adapter_bin = tools.join("inspect.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             IFS= read -r _req\n\
+             printf 'ARGV0=%s\\n' \"$0\" > '{}'\n\
+             env >> '{}'\n\
+             printf '{{\"schema_version\":1,\"status\":\"passed\"}}\\n'\n",
+            env_dump.display(),
+            env_dump.display()
+        );
+        std::fs::write(&adapter_bin, &script).unwrap();
+        std::fs::set_permissions(&adapter_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sha = kat0_pipeline_engine::sha256::hex_prefix(script.as_bytes(), 32);
+
+        let mut adapters = BTreeMap::new();
+        adapters.insert(
+            "inspect".to_owned(),
+            ExternalAdapterConfig {
+                path: "tools/inspect.sh".to_owned(),
+                sha256: sha,
+                capabilities: std::collections::BTreeSet::new(),
+            },
+        );
+        let output_path = ws.join("output.env");
+        let mut declared_env = BTreeMap::new();
+        declared_env.insert(
+            "DECLARED_ADAPTER_VAR".to_owned(),
+            "allowed-value".to_owned(),
+        );
+        declared_env.insert(
+            kat0_pipeline_store::VAULT_KEY_ENV.to_owned(),
+            "must-not-leak".to_owned(),
+        );
+        let ctx = AdapterRunContext {
+            job_id: "j1",
+            step_id: "s1",
+            cwd: ws,
+            workspace_root: ws,
+            output_path: &output_path,
+            env: &declared_env,
+            timeout_ms: Some(5_000),
+            shutdown_grace: Duration::from_millis(200),
+            external_adapters: &adapters,
+        };
+        let (_tx, mut cancel_rx) = watch::channel(false);
+        let outcome = run_adapter_step("inspect", &BTreeMap::new(), &ctx, &mut cancel_rx).await;
+        assert!(matches!(outcome, StepRunOutcome::Passed));
+
+        let dumped = std::fs::read_to_string(&env_dump).unwrap();
+        // Private staged copy must NOT be the mutable workspace path (eliminates TOCTOU).
+        assert!(
+            !dumped.contains(&format!("ARGV0={}", adapter_bin.display())),
+            "adapter must execute from private verified staging copy, got: {dumped}"
+        );
+        assert!(
+            dumped.contains("DECLARED_ADAPTER_VAR=allowed-value"),
+            "explicitly declared env must be forwarded: {dumped}"
+        );
+        assert!(
+            !dumped.contains(kat0_pipeline_store::VAULT_KEY_ENV),
+            "vault master key must never be forwarded: {dumped}"
+        );
+        // Cargo sets CARGO_MANIFEST_DIR on every `cargo test` process; env_clear() must strip it.
+        assert!(
+            !dumped.contains("CARGO_MANIFEST_DIR="),
+            "unlisted host env variable must be stripped by env_clear(): {dumped}"
         );
     }
 }

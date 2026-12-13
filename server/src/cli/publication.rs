@@ -100,7 +100,7 @@ mod tests {
     async fn shows_execution_and_report_write_errors_together() {
         let error = finish_report(
             vec![Failure {
-                kind: validate::FailureKind::Execution,
+                kind: validate::ValidationFailureKind::Execution,
                 site: validate::FailureSite::Run,
                 cause: "job failed".into(),
             }],

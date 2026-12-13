@@ -635,8 +635,16 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn default_pbkdf2_iterations_meets_owasp_and_matches_legacy_kdf() {
         assert_eq!(DEFAULT_PBKDF2_ITERATIONS, 600_000);
+        // Fixed RFC 6070 / RFC 7914 PBKDF2-HMAC-SHA256 standard vector ("password", "salt", c = 2)
+        // ensuring vault key derivation remains compatible even if the legacy helper is removed.
+        let rfc_vec = pbkdf2_hmac_array::<Sha256, 32>(b"password", b"salt", 2);
+        assert_eq!(
+            encode_hex(&rfc_vec),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
         let legacy = kat0_pipeline_engine::sha256::pbkdf2_hmac_sha256(
             b"compat-passphrase",
             b"0123456789abcdef",

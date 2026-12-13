@@ -12,14 +12,7 @@
 //!   bounded JSON-line `SandboxDriverRequest` (`env_keys` only) or `argv`.
 //! - Guaranteed forced `cleanup` RPC invocation on failure, timeout, or cancellation.
 
-use std::{
-    ffi::OsStr,
-    fs,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::Arc,
-    time::Duration,
-};
+use std::{ffi::OsStr, fs, path::Path, process::Stdio, sync::Arc, time::Duration};
 
 use kat0_pipeline_engine::{
     CONTAINER_ARTIFACTS_DIR, CONTAINER_OUTPUT_FILE, ExternalSandboxDriverConfig,
@@ -38,7 +31,10 @@ use tokio::{
 };
 
 use crate::{
-    confined::{decode_sha256_hex, resolve_confined_regular_file, verify_file_sha256},
+    confined::{
+        VerifiedExecutable, decode_sha256_hex, resolve_confined_regular_file,
+        stage_verified_executable,
+    },
     exec::{StepRunOutcome, pump_redacted_stream_with_capture, terminate_child},
     signal,
 };
@@ -54,24 +50,19 @@ pub(crate) fn verify_pinned_sandbox_driver(
     config: &ExternalSandboxDriverConfig,
     spec: &SandboxSpec,
     strict_digests: bool,
-) -> Result<PathBuf, String> {
+) -> Result<VerifiedExecutable, String> {
     config
         .validate(driver_name)
         .map_err(|err| format!("Invalid external sandbox driver {driver_name:?}: {err}"))?;
 
-    let canonical_bin = resolve_confined_regular_file(
+    let verified = stage_verified_executable(
         workspace_root,
         &config.path,
-        "External sandbox driver",
-        None,
-    )?;
-
-    let expected_bytes = verify_file_sha256(
-        &canonical_bin,
         &config.sha256,
         &format!("External sandbox driver {driver_name:?}"),
-        &config.path,
+        None,
     )?;
+    let expected_bytes = verified.digest();
 
     if let Some(manifest_rel) = config.manifest_path.as_deref() {
         let canonical_manifest = resolve_confined_regular_file(
@@ -125,7 +116,7 @@ pub(crate) fn verify_pinned_sandbox_driver(
         }
     }
 
-    Ok(canonical_bin)
+    Ok(verified)
 }
 
 /// Executes a single step through a SHA-256-verified external sandbox driver using bounded
@@ -144,7 +135,7 @@ pub(crate) async fn run_external_sandbox_driver(
     let owned_config = config.clone();
     let owned_spec = spec.clone();
     let strict_digests = mount_req.strict_digests;
-    let binary_path = match tokio::task::spawn_blocking(move || {
+    let verified_exec = match tokio::task::spawn_blocking(move || {
         verify_pinned_sandbox_driver(
             &ws_root,
             &owned_name,
@@ -155,7 +146,7 @@ pub(crate) async fn run_external_sandbox_driver(
     })
     .await
     {
-        Ok(Ok(path)) => path,
+        Ok(Ok(verified)) => verified,
         Ok(Err(err)) => {
             let msg = format!("Refusing to execute external sandbox driver {driver_name:?}: {err}");
             eprintln!("[kat0-pipeline] {msg}");
@@ -171,6 +162,7 @@ pub(crate) async fn run_external_sandbox_driver(
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
+    let binary_path = verified_exec.path();
 
     let request =
         match SandboxDriverRequest::from_mount_request(SandboxDriverAction::Run, spec, mount_req) {
@@ -192,7 +184,8 @@ pub(crate) async fn run_external_sandbox_driver(
         }
     };
 
-    let mut cmd = Command::new(&binary_path);
+    let mut cmd = Command::new(binary_path);
+    signal::configure_isolated_external_command(&mut cmd);
     cmd.current_dir(ctx.workspace_root)
         .env("KAT0_PIPELINE_OUTPUT", CONTAINER_OUTPUT_FILE)
         .env("KAT0_PIPELINE_ARTIFACTS_DIR", CONTAINER_ARTIFACTS_DIR)
@@ -201,7 +194,7 @@ pub(crate) async fn run_external_sandbox_driver(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    signal::configure_child_command(&mut cmd);
+    signal::scrub_child_env(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -228,7 +221,7 @@ pub(crate) async fn run_external_sandbox_driver(
         if let Some(handle) = stderr_pump {
             let _ = handle.await;
         }
-        run_external_cleanup(&binary_path, spec, mount_req).await;
+        run_external_cleanup(binary_path, spec, mount_req).await;
         return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
     };
 
@@ -338,7 +331,7 @@ pub(crate) async fn run_external_sandbox_driver(
         if !captured_stderr.trim().is_empty() {
             store_captured_stderr(ctx.stderr_capture, ctx.redactor, &captured_stderr);
         }
-        run_external_cleanup(&binary_path, spec, mount_req).await;
+        run_external_cleanup(binary_path, spec, mount_req).await;
     }
 
     outcome
@@ -358,11 +351,12 @@ async fn run_external_cleanup(
         return;
     };
     let mut cmd = Command::new(binary_path);
+    signal::configure_isolated_external_command(&mut cmd);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    signal::configure_child_command(&mut cmd);
+    signal::scrub_child_env(&mut cmd);
     if let Ok(mut child) = cmd.spawn() {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(format!("{line}\n").as_bytes()).await;
@@ -666,6 +660,97 @@ head -c {flood_bytes} /dev/zero | tr '\0' 'B'
         assert!(
             log.contains("\"action\":\"cleanup\""),
             "forced cleanup RPC must run after oversized stdout rejection: {log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_sandbox_driver_isolates_host_env_and_runs_from_private_verified_copy() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let drivers_dir = ws.join("drivers");
+        let out_dir = dir.path().join("out");
+        let art_dir = dir.path().join("art");
+        fs::create_dir_all(&drivers_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&art_dir).unwrap();
+
+        let env_dump = dir.path().join("driver-env.txt");
+        let driver_bin = drivers_dir.join("env-check.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             IFS= read -r _req\n\
+             printf 'ARGV0=%s\\n' \"$0\" > '{}'\n\
+             env >> '{}'\n\
+             printf '{{\"schema_version\":1,\"status\":\"passed\"}}\\n'\n",
+            env_dump.display(),
+            env_dump.display()
+        );
+        fs::write(&driver_bin, &script).unwrap();
+        fs::set_permissions(&driver_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let sha = hex_digest(script.as_bytes());
+
+        let cfg = ExternalSandboxDriverConfig {
+            path: "drivers/env-check.sh".to_owned(),
+            sha256: sha,
+            manifest_path: None,
+        };
+        let spec = SandboxSpec {
+            backend: SandboxBackend::External,
+            driver: Some("envcheck".to_owned()),
+            image: Some("alpine:3.20".to_owned()),
+            ..SandboxSpec::default()
+        };
+        let mut mount_env = BTreeMap::new();
+        mount_env.insert("DECLARED_DRIVER_VAR".to_owned(), "ok-driver".to_owned());
+        mount_env.insert(
+            kat0_pipeline_store::VAULT_KEY_ENV.to_owned(),
+            "must-not-leak".to_owned(),
+        );
+        let mount_req = SandboxMountRequest {
+            container_name: "kat0-envcheck".to_owned(),
+            workspace_host_path: ws.display().to_string(),
+            output_host_dir: out_dir.display().to_string(),
+            artifacts_host_dir: art_dir.display().to_string(),
+            working_subdir: None,
+            command_argv: vec!["true".to_owned()],
+            env: mount_env,
+            strict_digests: false,
+            network_override: None,
+        };
+        let redactor = Arc::new(Mutex::new(SecretRedactor::new()));
+        let ctx = SandboxExecContext {
+            workspace_root: &ws,
+            timeout_ms: Some(5_000),
+            shutdown_grace: Duration::from_millis(200),
+            scrub_stdio: true,
+            route_stdout_to_stderr: false,
+            redactor: &redactor,
+            stderr_capture: None,
+        };
+        let (_tx, mut rx) = watch::channel(false);
+        let outcome =
+            run_external_sandbox_driver("envcheck", &cfg, &spec, &mount_req, &ctx, &mut rx).await;
+        assert!(matches!(outcome, StepRunOutcome::Passed));
+
+        let dumped = fs::read_to_string(&env_dump).unwrap();
+        assert!(
+            !dumped.contains(&format!("ARGV0={}", driver_bin.display())),
+            "driver must execute from private verified staging copy, got: {dumped}"
+        );
+        assert!(
+            dumped.contains("DECLARED_DRIVER_VAR=ok-driver"),
+            "declared driver env must be forwarded: {dumped}"
+        );
+        assert!(
+            !dumped.contains(kat0_pipeline_store::VAULT_KEY_ENV),
+            "vault key must never leak into external driver: {dumped}"
+        );
+        assert!(
+            !dumped.contains("CARGO_MANIFEST_DIR="),
+            "unlisted host env variable must be stripped by env_clear(): {dumped}"
         );
     }
 }

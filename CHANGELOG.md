@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.22.0] - 2026-12-13
+
+### Security
+
+- `kat0-pipeline` (`server`):
+  - Isolated workspace-pinned external adapters (`adapters.rs`) and external sandbox drivers (`sandbox/external.rs`) with least-privilege host environment clearing (`.env_clear()` + minimal host allowlist `PATH`, `HOME`, `LANG`, `TMPDIR`, `SystemRoot`, `USERPROFILE`) plus explicitly declared job/step variables (never `KAT0_PIPELINE_VAULT_KEY`).
+  - Eliminated the TOCTOU window between SHA-256 verification and `spawn()` for external adapters and external sandbox drivers by streaming-verifying into a private `0700` staging directory (`VerifiedExecutable` in `server/src/confined.rs`) and executing the verified private copy.
+  - Compared `Sec-Fetch-Site` by raw bytes in loopback HTTP middleware (`transport/http/guards.rs`), rejecting malformed/non-UTF-8 header values with `403 Forbidden`, and documented the conscious `style-src-attr 'unsafe-inline'` CSP scope in `SECURITY.md`.
+- Workspace & fuzzing:
+  - Promoted `clippy::indexing_slicing = "deny"` to `[workspace.lints.clippy]` across all 9 workspace crates (with `allow-indexing-slicing-in-tests = true` in `clippy.toml`).
+  - Added `#![forbid(unsafe_code)]` to all 9 `fuzz/fuzz_targets/*.rs` targets and seeded `fuzz/corpus/` for all 6 previously unseeded targets (9/9 coverage).
+  - Enforced `#[serde(deny_unknown_fields)]` on `AssetManifest` and `AssetEntry` in `xtask/src/panel.rs`.
+
+### Changed
+
+- **Behavior change (external adapters & external sandbox drivers):** Workspace-pinned external adapters and external sandbox drivers no longer inherit arbitrary host environment variables; third-party adapters depending on extra host variables must declare them explicitly in workflow/job/step `env`.
+- **SQLite schema migration `v4 → v5` (`kat0-pipeline-store`):** Elevated `HISTORY_SCHEMA_VERSION` from `4` to `5`. Opening an existing `v4` history database atomically migrates all five domain tables (`runs`, `job_runs`, `case_runs`, `run_artifacts`, `secret_audit`) to SQLite `STRICT` tables inside `BEGIN IMMEDIATE` (preserving 100% of rows, foreign keys, `CHECK` constraints, and indexes) and replaces `secret_audit.id INTEGER PRIMARY KEY AUTOINCREMENT` with `INTEGER PRIMARY KEY`. Databases migrated to `v5` trigger the anti-downgrade check on older `0.21.x` binaries.
+- **Public API cleanup (`kat0-pipeline-engine`, SemVer Minor):** Narrowed 19 undocumented internal helpers from `pub` to `pub(crate)` (and removed 6 unused internal helpers in `ci_export::release_layout` and `workflow::portability`) while preserving all documented domain contracts and `CompiledWorkflow::check_portability()`.
+- `kat0-pipeline` (`server` & `store`):
+  - Replaced full-buffer reads in `GET /artifacts/{sha256}/{filename}` with two-pass 64 KiB verified streaming (`LocalCasStore::open_verified_blob` + `axum::body::Body::from_stream` over `futures-util`), verifying SHA-256 on pass 1 and returning `404` with zero body bytes on tampering before rewinding and streaming the exact same open `File` descriptor.
+  - Served embedded `/assets/panel.{js,wasm}` zero-copy via `axum::body::Bytes` (`Bytes::from_static`).
+  - Renamed `server::validate::FailureKind` to `ValidationFailureKind` to eliminate cross-crate ambiguity with `kat0_pipeline_protocol::model::FailureKind`, and centralized `xtask::TaskResult`.
+  - Modularized large source files (`engine/src/{ingest,workflow}/`, `server/src/transport/http/`, `store/src/history/`, `reporter/src/{harness,reporter}/`), eliminated all 10 `#[allow(clippy::too_many_arguments)]` attributes in production, and reduced cyclomatic complexity across all 7 hotspot functions.
+- Documentation & repository hygiene:
+  - Standardized feature reference filenames to `docs/FEATURES.md` and `docs/FEATURES.es.md`, documented `MAX_EXPR_AST_DEPTH = 16` (nesting) vs. `MAX_TOKENS = 256` (flat `||`/`&&` chains) in `engine/src/expr.rs` and `docs/PROTOCOL.md`, repaired all internal doc links, added `.playwright-mcp/` to `.gitignore`, and documented `client::mount_report` (`#![warn(missing_docs)]`).
+
+### Deprecated
+
+- `kat0-pipeline-engine`: Marked `kat0_pipeline_engine::sha256::pbkdf2_hmac_sha256` as `#[deprecated(since = "0.22.0")]` in favor of the `pbkdf2` crate directly, while preserving both the legacy helper and fixed RFC 6070/7914 test vectors as independent compatibility oracles in `store/src/vault.rs`.
+
 ## [0.21.3] - 2026-12-13
 
 ### Fixed

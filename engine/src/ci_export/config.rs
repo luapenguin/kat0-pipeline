@@ -23,19 +23,19 @@ use serde::{
 
 pub use super::release_config::{
     ReleaseArchiveFormat, ReleaseCiConfig, ReleaseCratesAuth, ReleaseKat0Source, ReleaseKat0Verify,
-    ReleaseSupplyChainConfig, ReleaseTargetSpec, ReleaseWorkflowsConfig,
-    validate_debian_package_name, validate_target_triple,
+    ReleaseSupplyChainConfig, ReleaseTargetSpec, ReleaseWorkflowsConfig, validate_target_triple,
 };
 use super::{validate_repo_slug, yaml_double_quoted};
 use crate::EngineError;
 
 /// Default GitHub Actions concurrency group expression used when
 /// `[ci.github.concurrency]` omits `group`.
-pub const DEFAULT_GITHUB_CONCURRENCY_GROUP: &str = "${{ github.workflow }}-${{ github.ref }}";
+pub(crate) const DEFAULT_GITHUB_CONCURRENCY_GROUP: &str =
+    "${{ github.workflow }}-${{ github.ref }}";
 
 /// Canonical GitHub Actions `pull_request` activity types accepted in
 /// `[ci.github.triggers.pull_request].types`.
-pub const GITHUB_PULL_REQUEST_ACTIVITY_TYPES: &[&str] = &[
+pub(crate) const GITHUB_PULL_REQUEST_ACTIVITY_TYPES: &[&str] = &[
     "assigned",
     "unassigned",
     "labeled",
@@ -332,8 +332,7 @@ pub struct GithubConcurrencyConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Optional concurrency group expression. Defaults to
-    /// [`DEFAULT_GITHUB_CONCURRENCY_GROUP`] (`"${{ github.workflow }}-${{ github.ref }}"`)
-    /// when omitted.
+    /// `"${{ github.workflow }}-${{ github.ref }}"` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Whether in-progress runs in the same concurrency group should be cancelled.
@@ -352,7 +351,8 @@ impl Default for GithubConcurrencyConfig {
 }
 
 impl GithubConcurrencyConfig {
-    /// Returns the explicit `group` when provided, or [`DEFAULT_GITHUB_CONCURRENCY_GROUP`].
+    /// Returns the explicit `group` when provided, or the default
+    /// `"${{ github.workflow }}-${{ github.ref }}"` expression.
     pub fn effective_group(&self) -> &str {
         self.group
             .as_deref()

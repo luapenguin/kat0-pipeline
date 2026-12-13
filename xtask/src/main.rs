@@ -7,7 +7,9 @@ mod panel;
 mod policy;
 mod release;
 
-use std::process::ExitCode;
+use std::{error::Error, process::ExitCode};
+
+pub(crate) type TaskResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "\
 Usage:
@@ -37,7 +39,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
+fn dispatch() -> TaskResult {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     match parse(&refs)? {
@@ -53,7 +55,7 @@ fn dispatch() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn parse(args: &[&str]) -> Result<Task, Box<dyn std::error::Error>> {
+fn parse(args: &[&str]) -> TaskResult<Task> {
     match args {
         ["-h" | "--help" | "help"] => Ok(Task::Help),
         ["build-panel"] => Ok(Task::BuildPanel),
