@@ -344,3 +344,390 @@ fn open_verified_blob_rejects_symlink_atomically() {
         "expected symlink rejection error, got: {err}"
     );
 }
+
+#[test]
+fn swapped_manifest_run_id_is_rejected_without_mutating_either_run() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let store = LocalCasStore::open(store_dir.path(), ArtifactQuota::default()).unwrap();
+
+    let desc_a = store
+        .put_bytes(
+            req("run-A", "j1", "art-a", "a.bin", 1_000, Some(10)),
+            b"payload-run-a",
+        )
+        .unwrap();
+    let desc_b = store
+        .put_bytes(
+            req("run-B", "j1", "art-b", "b.bin", 50_000, Some(3600)),
+            b"payload-run-b",
+        )
+        .unwrap();
+
+    let manifest_b_path = store.run_manifest_path("run-B");
+    let manifest_b_before = fs::read(&manifest_b_path).unwrap();
+    // Overwrite run-A's manifest with run-B's manifest (swapped `run_id` attack).
+    fs::write(store.run_manifest_path("run-A"), &manifest_b_before).unwrap();
+
+    fs::write(workspace.path().join("extra.bin"), b"extra-payload").unwrap();
+
+    for (label, result) in [
+        (
+            "list_run_artifacts",
+            store.list_run_artifacts("run-A").map(|_| ()),
+        ),
+        (
+            "put_bytes",
+            store
+                .put_bytes(
+                    req("run-A", "j1", "new-art", "new.bin", 2_000, None),
+                    b"new-bytes",
+                )
+                .map(|_| ()),
+        ),
+        (
+            "upload_from_workspace",
+            store
+                .upload_from_workspace(
+                    req("run-A", "j1", "up-art", "extra.bin", 2_000, None),
+                    workspace.path(),
+                )
+                .map(|_| ()),
+        ),
+        ("prune_expired", store.prune_expired(99_999_999).map(|_| ())),
+    ] {
+        let err = result.expect_err(&format!("{label} must reject swapped manifest run_id"));
+        assert!(
+            err.to_string().contains("run_id mismatch"),
+            "{label} returned unexpected error: {err}"
+        );
+    }
+
+    // Both `run-B` and `run-A`'s blob must remain completely untouched after rejection.
+    assert_eq!(fs::read(&manifest_b_path).unwrap(), manifest_b_before);
+    assert_eq!(
+        store.list_run_artifacts("run-B").unwrap(),
+        vec![desc_b.clone()]
+    );
+    assert_eq!(store.get_bytes(&desc_b.sha256).unwrap(), b"payload-run-b");
+    assert_eq!(store.get_bytes(&desc_a.sha256).unwrap(), b"payload-run-a");
+}
+
+#[test]
+fn corrupt_manifest_entries_duplicates_and_quota_violations_are_rejected() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let quota = ArtifactQuota {
+        max_artifact_bytes: 16,
+        max_run_bytes: 20,
+        max_artifacts_per_job: 2,
+        max_artifacts_per_run: 3,
+    };
+    let store = LocalCasStore::open(store_dir.path(), quota).unwrap();
+    let valid_sha = sha256::hex_prefix(b"hello", 32);
+
+    let write_raw_manifest = |run_id: &str, artifacts: Vec<ArtifactDescriptor>| {
+        let manifest = RunArtifactsManifest {
+            schema_version: RUN_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+            run_id: run_id.to_owned(),
+            artifacts,
+        };
+        let dir = store.run_dir(run_id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            store.run_manifest_path(run_id),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let make_desc = |job_id: &str, name: &str, sha: &str, size_bytes: u64| ArtifactDescriptor {
+        name: name.to_owned(),
+        sha256: sha.to_owned(),
+        size_bytes,
+        original_rel_path: "out/file.bin".to_owned(),
+        job_id: job_id.to_owned(),
+        created_at_ms: 1_000,
+        ttl_secs: None,
+    };
+
+    // Duplicate `(job_id, name)`.
+    write_raw_manifest(
+        "run-dup",
+        vec![
+            make_desc("j1", "same", &valid_sha, 5),
+            make_desc("j1", "same", &valid_sha, 5),
+        ],
+    );
+    assert!(
+        store
+            .list_run_artifacts("run-dup")
+            .unwrap_err()
+            .to_string()
+            .contains("Duplicate artifact entry")
+    );
+
+    // Invalid SHA-256 hex.
+    write_raw_manifest("run-bad-sha", vec![make_desc("j1", "a", "not-a-sha", 5)]);
+    assert!(store.list_run_artifacts("run-bad-sha").is_err());
+
+    // Invalid job_id.
+    write_raw_manifest(
+        "run-bad-job",
+        vec![make_desc("../escape", "a", &valid_sha, 5)],
+    );
+    assert!(store.list_run_artifacts("run-bad-job").is_err());
+
+    // Invalid artifact name.
+    write_raw_manifest(
+        "run-bad-name",
+        vec![make_desc("j1", ".hidden", &valid_sha, 5)],
+    );
+    assert!(store.list_run_artifacts("run-bad-name").is_err());
+
+    // Run byte quota exceeded.
+    write_raw_manifest(
+        "run-over-quota",
+        vec![
+            make_desc("j1", "a1", &valid_sha, 12),
+            make_desc("j2", "a2", &valid_sha, 12),
+        ],
+    );
+    assert!(
+        store
+            .list_run_artifacts("run-over-quota")
+            .unwrap_err()
+            .to_string()
+            .contains("exceed run quota")
+    );
+}
+
+#[test]
+fn concurrent_instances_put_upload_and_prune_preserve_all_live_blobs() {
+    use std::sync::{Arc, Barrier};
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = store_dir.path().join("shared-cas");
+    let _bootstrap = LocalCasStore::open(&root, ArtifactQuota::default()).unwrap();
+
+    for i in 0..12_usize {
+        fs::write(
+            workspace.path().join(format!("up-{i}.bin")),
+            format!("workspace-upload-payload-{i}-unique"),
+        )
+        .unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(3));
+
+    // Thread 1: independent LocalCasStore instance performing `put_bytes` and `upload_from_workspace`.
+    let b1 = Arc::clone(&barrier);
+    let root1 = root.clone();
+    let ws1 = workspace.path().to_path_buf();
+    let uploader = std::thread::spawn(move || {
+        let store = LocalCasStore::open(&root1, ArtifactQuota::default()).unwrap();
+        let mut live = Vec::new();
+        b1.wait();
+        for i in 0..12_usize {
+            let run_id = format!("live-run-{i}");
+            let payload = format!("live-put-payload-{i}-unique").into_bytes();
+            let desc_put = store
+                .put_bytes(
+                    req(&run_id, "build", "put-art", "put.bin", 100_000, Some(3600)),
+                    &payload,
+                )
+                .unwrap();
+            live.push((run_id.clone(), desc_put, payload));
+
+            let rel = format!("up-{i}.bin");
+            let desc_up = store
+                .upload_from_workspace(
+                    req(&run_id, "build", "up-art", &rel, 100_000, Some(3600)),
+                    &ws1,
+                )
+                .unwrap();
+            let expected_up = format!("workspace-upload-payload-{i}-unique").into_bytes();
+            live.push((run_id, desc_up, expected_up));
+        }
+        live
+    });
+
+    // Thread 2: second independent LocalCasStore instance inserting expired runs and pruning.
+    let b2 = Arc::clone(&barrier);
+    let root2 = root.clone();
+    let pruner = std::thread::spawn(move || {
+        let store = LocalCasStore::open(&root2, ArtifactQuota::default()).unwrap();
+        b2.wait();
+        for i in 0..12_usize {
+            let expired_run = format!("expired-run-{i}");
+            let payload = format!("expired-payload-{i}").into_bytes();
+            store
+                .put_bytes(
+                    req(&expired_run, "build", "tmp", "tmp.bin", 1_000, Some(1)),
+                    &payload,
+                )
+                .unwrap();
+            store.prune_expired(100_000).unwrap();
+        }
+    });
+
+    // Thread 3: third independent LocalCasStore instance concurrently reading manifests.
+    let b3 = Arc::clone(&barrier);
+    let root3 = root.clone();
+    let reader = std::thread::spawn(move || {
+        let store = LocalCasStore::open(&root3, ArtifactQuota::default()).unwrap();
+        b3.wait();
+        for i in 0..24_usize {
+            let run_id = format!("live-run-{}", i % 12);
+            let _ = store.list_run_artifacts(&run_id).unwrap();
+        }
+    });
+
+    let live_entries = uploader.join().unwrap();
+    pruner.join().unwrap();
+    reader.join().unwrap();
+
+    // Every live artifact and its content-addressed blob must have survived concurrent pruning.
+    let verifier = LocalCasStore::open(&root, ArtifactQuota::default()).unwrap();
+    for (run_id, desc, expected_bytes) in live_entries {
+        let listed = verifier.list_run_artifacts(&run_id).unwrap();
+        assert!(
+            listed.contains(&desc),
+            "live descriptor missing from manifest for {run_id}"
+        );
+        assert_eq!(
+            verifier.get_bytes(&desc.sha256).unwrap(),
+            expected_bytes,
+            "live blob disappeared or corrupted under concurrent prune for {run_id}"
+        );
+    }
+}
+
+#[test]
+fn prune_expired_garbage_collects_stale_orphan_blob_staging_files_only() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = LocalCasStore::open(store_dir.path(), ArtifactQuota::default()).unwrap();
+
+    let live = store
+        .put_bytes(
+            req("run-live", "j1", "keep", "k.bin", 1_000, None),
+            b"live-blob-content",
+        )
+        .unwrap();
+
+    let orphan_root = store.root().join("blobs").join(".blob-orphan-root");
+    let bucket_dir = store.root().join("blobs").join(&live.sha256[..2]);
+    let orphan_bucket = bucket_dir.join(".blob-orphan-bucket");
+    fs::write(&orphan_root, b"partial-upload").unwrap();
+    fs::write(&orphan_bucket, b"partial-put").unwrap();
+
+    let mtime_ms: u64 = fs::metadata(&orphan_root)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap();
+
+    // Recent `.blob-*` files (< 24h old) must be preserved so active uploads are not disrupted.
+    let pruned_early = store.prune_expired(mtime_ms.saturating_add(1_000)).unwrap();
+    assert_eq!(pruned_early, 0);
+    assert!(orphan_root.exists());
+    assert!(orphan_bucket.exists());
+
+    // Once `now_ms - mtime >= 24h`, both orphaned `.blob-*` files must be removed while live
+    // blobs remain intact.
+    let stale_now = mtime_ms
+        .saturating_add(ORPHAN_STAGING_BLOB_MAX_AGE_MS)
+        .saturating_add(1_000);
+    let pruned_stale = store.prune_expired(stale_now).unwrap();
+    assert_eq!(pruned_stale, 0);
+    assert!(
+        !orphan_root.exists(),
+        "stale root .blob-* must be collected"
+    );
+    assert!(
+        !orphan_bucket.exists(),
+        "stale bucket .blob-* must be collected"
+    );
+    assert_eq!(store.get_bytes(&live.sha256).unwrap(), b"live-blob-content");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_fifo_and_symlink_lock_are_rejected_without_blocking() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let store = LocalCasStore::open(store_dir.path(), ArtifactQuota::default()).unwrap();
+
+    // 1. FIFO in workspace must be rejected immediately without blocking `upload_from_workspace`.
+    let ws_fifo = workspace.path().join("pipe.fifo");
+    let status = Command::new("mkfifo").arg(&ws_fifo).status().unwrap();
+    assert!(status.success(), "mkfifo failed for workspace FIFO");
+
+    let started = Instant::now();
+    let err = store
+        .upload_from_workspace(
+            req("run-fifo", "j1", "fifo-art", "pipe.fifo", 1_000, None),
+            workspace.path(),
+        )
+        .expect_err("FIFO upload source must be rejected");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "upload_from_workspace blocked on FIFO: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        err.to_string().contains("non-regular"),
+        "expected non-regular file rejection, got: {err}"
+    );
+
+    // 2. FIFO replacing a CAS blob must be rejected immediately in `get_bytes`,
+    // `open_verified_blob`, and `download_to_workspace`.
+    let desc = store
+        .put_bytes(
+            req("run-fifo", "j1", "ok", "ok.bin", 1_000, None),
+            b"regular-content",
+        )
+        .unwrap();
+    let blob_path = store.blob_path(&desc.sha256);
+    fs::remove_file(&blob_path).unwrap();
+    let status = Command::new("mkfifo").arg(&blob_path).status().unwrap();
+    assert!(status.success(), "mkfifo failed for CAS blob FIFO");
+
+    let started = Instant::now();
+    assert!(store.get_bytes(&desc.sha256).is_err());
+    assert!(store.open_verified_blob(&desc.sha256).is_err());
+    assert!(
+        store
+            .download_to_workspace(&desc, workspace.path(), "out/from_fifo.bin")
+            .is_err()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "CAS blob reads blocked on FIFO: {:?}",
+        started.elapsed()
+    );
+
+    // 3. Symlinked `.cas.lock` must be rejected atomically.
+    let outside = tempfile::tempdir().unwrap();
+    let lock_target = outside.path().join("victim.lock");
+    fs::write(&lock_target, b"victim").unwrap();
+    let lock_path = store.lock_path();
+    let _ = fs::remove_file(&lock_path);
+    symlink(&lock_target, &lock_path).unwrap();
+
+    let err = store
+        .list_run_artifacts("run-fifo")
+        .expect_err("symlinked .cas.lock must be rejected");
+    assert!(
+        err.to_string().contains("symlinks rejected"),
+        "expected lock symlink rejection, got: {err}"
+    );
+}

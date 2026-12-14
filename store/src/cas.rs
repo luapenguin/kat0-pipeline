@@ -2,12 +2,13 @@
 
 //! Local filesystem content-addressed artifact store (`LocalCasStore`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+use std::time::UNIX_EPOCH;
 
 use kat0_pipeline_engine::sha256::{self, Sha256};
 use kat0_pipeline_engine::{
@@ -25,6 +26,18 @@ pub const RUN_ARTIFACTS_MANIFEST_SCHEMA_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 /// Fixed buffer size (64 KiB) for streaming SHA-256 hashing during CAS upload/download.
 const CAS_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Minimum age (24 h) before an orphaned `.blob-*` staging file in `blobs/` is garbage-collected
+/// during `prune_expired`, preventing deletion of concurrent in-flight uploads.
+const ORPHAN_STAGING_BLOB_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Combined intra-process mutex + cross-process advisory file lock guard for [`LocalCasStore`].
+///
+/// Field declaration order ensures LIFO unlock: `_file_lock` releases `.cas.lock` before
+/// `_mem_lock` releases the in-process mutex.
+struct CasLockGuard<'a> {
+    _file_lock: crate::fs_util::FileLockGuard,
+    _mem_lock: MutexGuard<'a, ()>,
+}
 
 /// On-disk per-run manifest mapping logical `(job_id, name)` entries to SHA-256 blobs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,16 +122,16 @@ impl LocalCasStore {
         validate_safe_rel_path(original_rel_path, "artifact upload path")?;
 
         let target = resolve_no_symlink_inside_workspace(workspace_root, original_rel_path, true)?;
-        let meta = fs::symlink_metadata(&target).map_err(|err| {
+        let mut src = crate::fs_util::open_regular_nofollow(&target).map_err(|err| {
+            EngineError::new(format!(
+                "Failed to open artifact source {original_rel_path:?} (symlinks and non-regular files rejected): {err}"
+            ))
+        })?;
+        let meta = src.metadata().map_err(|err| {
             EngineError::new(format!(
                 "Failed to inspect artifact source {original_rel_path:?}: {err}"
             ))
         })?;
-        if !meta.file_type().is_file() {
-            return Err(EngineError::new(format!(
-                "Artifact source {original_rel_path:?} must be a regular file"
-            )));
-        }
         if meta.len() > self.quota.max_artifact_bytes {
             return Err(EngineError::new(format!(
                 "Artifact {name:?} ({} bytes) exceeds maximum single-artifact quota ({} bytes)",
@@ -126,12 +139,6 @@ impl LocalCasStore {
                 self.quota.max_artifact_bytes
             )));
         }
-
-        let mut src = fs::File::open(&target).map_err(|err| {
-            EngineError::new(format!(
-                "Failed to open artifact source {original_rel_path:?}: {err}"
-            ))
-        })?;
         let blobs_root = self.root.join("blobs");
         crate::fs_util::create_dir_all_restricted(&blobs_root, "CAS")?;
         let (staged, digest_bytes, size_bytes) = stream_hash_to_staged_file(
@@ -152,10 +159,7 @@ impl LocalCasStore {
             ttl_secs,
         };
 
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| EngineError::new("Artifact store lock poisoned"))?;
+        let _guard = self.lock_exclusive()?;
         let manifest = self.prepare_manifest_with_descriptor(run_id, job_id, &descriptor)?;
         self.persist_staged_blob_if_absent(&digest, staged)?;
         self.write_manifest_locked(&manifest)?;
@@ -179,21 +183,9 @@ impl LocalCasStore {
         validate_sha256_hex(&descriptor.sha256)?;
 
         let blob_path = self.blob_path(&descriptor.sha256);
-        let blob_meta = fs::symlink_metadata(&blob_path).map_err(|err| {
+        let mut blob_file = crate::fs_util::open_regular_nofollow(&blob_path).map_err(|err| {
             EngineError::new(format!(
-                "Artifact blob {} not accessible: {err}",
-                descriptor.sha256
-            ))
-        })?;
-        if !blob_meta.file_type().is_file() {
-            return Err(EngineError::new(format!(
-                "Artifact blob {} is not a regular file",
-                descriptor.sha256
-            )));
-        }
-        let mut blob_file = fs::File::open(&blob_path).map_err(|err| {
-            EngineError::new(format!(
-                "Failed to open artifact blob {}: {err}",
+                "Failed to open artifact blob {} (symlinks and non-regular files rejected): {err}",
                 descriptor.sha256
             ))
         })?;
@@ -302,6 +294,34 @@ impl LocalCasStore {
         Ok((file, size_bytes))
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.root.join(".cas.lock")
+    }
+
+    fn lock_exclusive(&self) -> Result<CasLockGuard<'_>, EngineError> {
+        let _mem_lock = self
+            .lock
+            .lock()
+            .map_err(|_| EngineError::new("Artifact store lock poisoned"))?;
+        let _file_lock = crate::fs_util::FileLockGuard::lock_exclusive(&self.lock_path(), "CAS")?;
+        Ok(CasLockGuard {
+            _file_lock,
+            _mem_lock,
+        })
+    }
+
+    fn lock_shared(&self) -> Result<CasLockGuard<'_>, EngineError> {
+        let _mem_lock = self
+            .lock
+            .lock()
+            .map_err(|_| EngineError::new("Artifact store lock poisoned"))?;
+        let _file_lock = crate::fs_util::FileLockGuard::lock_shared(&self.lock_path(), "CAS")?;
+        Ok(CasLockGuard {
+            _file_lock,
+            _mem_lock,
+        })
+    }
+
     fn blob_path(&self, sha256_hex: &str) -> PathBuf {
         self.root
             .join("blobs")
@@ -317,16 +337,77 @@ impl LocalCasStore {
         self.run_dir(run_id).join("index.json")
     }
 
+    fn validate_manifest(
+        &self,
+        expected_run_id: &str,
+        manifest: &RunArtifactsManifest,
+    ) -> Result<(), EngineError> {
+        if manifest.schema_version != RUN_ARTIFACTS_MANIFEST_SCHEMA_VERSION {
+            return Err(EngineError::new(format!(
+                "Unsupported run artifact manifest schema_version {}",
+                manifest.schema_version
+            )));
+        }
+        if manifest.run_id != expected_run_id {
+            return Err(EngineError::new(format!(
+                "Run artifact manifest run_id mismatch: expected {expected_run_id:?}, found {:?}",
+                manifest.run_id
+            )));
+        }
+        if manifest.artifacts.len() > self.quota.max_artifacts_per_run {
+            return Err(EngineError::new(format!(
+                "Run {expected_run_id:?} exceeds maximum of {} artifacts",
+                self.quota.max_artifacts_per_run
+            )));
+        }
+
+        let mut seen_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut per_job_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut total_run_bytes: u64 = 0;
+
+        for entry in &manifest.artifacts {
+            validate_identifier(&entry.job_id, "job_id")?;
+            validate_artifact_name(&entry.name)?;
+            validate_sha256_hex(&entry.sha256)?;
+            validate_safe_rel_path(&entry.original_rel_path, "artifact upload path")?;
+
+            if entry.size_bytes > self.quota.max_artifact_bytes {
+                return Err(EngineError::new(format!(
+                    "Artifact {:?} ({} bytes) exceeds maximum single-artifact quota ({} bytes)",
+                    entry.name, entry.size_bytes, self.quota.max_artifact_bytes
+                )));
+            }
+            if !seen_keys.insert((entry.job_id.as_str(), entry.name.as_str())) {
+                return Err(EngineError::new(format!(
+                    "Duplicate artifact entry ({:?}, {:?}) in manifest for run {expected_run_id:?}",
+                    entry.job_id, entry.name
+                )));
+            }
+            let job_count = per_job_counts.entry(entry.job_id.as_str()).or_insert(0);
+            *job_count = job_count.saturating_add(1);
+            if *job_count > self.quota.max_artifacts_per_job {
+                return Err(EngineError::new(format!(
+                    "Job {:?} exceeds maximum of {} artifacts",
+                    entry.job_id, self.quota.max_artifacts_per_job
+                )));
+            }
+            total_run_bytes = total_run_bytes
+                .checked_add(entry.size_bytes)
+                .ok_or_else(|| EngineError::new("Run artifact byte total overflow"))?;
+            if total_run_bytes > self.quota.max_run_bytes {
+                return Err(EngineError::new(format!(
+                    "Run {expected_run_id:?} total artifacts ({total_run_bytes} bytes) exceed run quota ({} bytes)",
+                    self.quota.max_run_bytes
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn read_manifest_locked(&self, run_id: &str) -> Result<RunArtifactsManifest, EngineError> {
         let path = self.run_manifest_path(run_id);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if !meta.file_type().is_file() {
-                    return Err(EngineError::new(format!(
-                        "Run artifact manifest for {run_id:?} is not a regular file"
-                    )));
-                }
-            }
+        let file = match crate::fs_util::open_regular_nofollow(&path) {
+            Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Ok(RunArtifactsManifest {
                     schema_version: RUN_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
@@ -336,23 +417,18 @@ impl LocalCasStore {
             }
             Err(err) => {
                 return Err(EngineError::new(format!(
-                    "Failed to inspect run artifact manifest for {run_id:?}: {err}"
+                    "Failed to open run artifact manifest for {run_id:?} (symlinks and non-regular files rejected): {err}"
                 )));
             }
-        }
+        };
 
-        let bytes = read_bounded_file(&path, MAX_MANIFEST_BYTES)?;
+        let bytes = read_bounded_open_file(file, &path, MAX_MANIFEST_BYTES)?;
         let manifest: RunArtifactsManifest = serde_json::from_slice(&bytes).map_err(|err| {
             EngineError::new(format!(
                 "Corrupt run artifact manifest for {run_id:?}: {err}"
             ))
         })?;
-        if manifest.schema_version != RUN_ARTIFACTS_MANIFEST_SCHEMA_VERSION {
-            return Err(EngineError::new(format!(
-                "Unsupported run artifact manifest schema_version {}",
-                manifest.schema_version
-            )));
-        }
+        self.validate_manifest(run_id, &manifest)?;
         Ok(manifest)
     }
 
@@ -394,35 +470,7 @@ impl LocalCasStore {
             .artifacts
             .retain(|existing| !(existing.job_id == job_id && existing.name == descriptor.name));
         manifest.artifacts.push(descriptor.clone());
-
-        let job_count = manifest
-            .artifacts
-            .iter()
-            .filter(|entry| entry.job_id == job_id)
-            .count();
-        if job_count > self.quota.max_artifacts_per_job {
-            return Err(EngineError::new(format!(
-                "Job {job_id:?} exceeds maximum of {} artifacts",
-                self.quota.max_artifacts_per_job
-            )));
-        }
-        if manifest.artifacts.len() > self.quota.max_artifacts_per_run {
-            return Err(EngineError::new(format!(
-                "Run {run_id:?} exceeds maximum of {} artifacts",
-                self.quota.max_artifacts_per_run
-            )));
-        }
-        let total_run_bytes: u64 = manifest
-            .artifacts
-            .iter()
-            .try_fold(0u64, |acc, entry| acc.checked_add(entry.size_bytes))
-            .ok_or_else(|| EngineError::new("Run artifact byte total overflow"))?;
-        if total_run_bytes > self.quota.max_run_bytes {
-            return Err(EngineError::new(format!(
-                "Run {run_id:?} total artifacts ({total_run_bytes} bytes) exceed run quota ({} bytes)",
-                self.quota.max_run_bytes
-            )));
-        }
+        self.validate_manifest(run_id, &manifest)?;
         Ok(manifest)
     }
 
@@ -529,10 +577,7 @@ impl ArtifactStore for LocalCasStore {
             ttl_secs,
         };
 
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| EngineError::new("Artifact store lock poisoned"))?;
+        let _guard = self.lock_exclusive()?;
         let manifest = self.prepare_manifest_with_descriptor(run_id, job_id, &descriptor)?;
 
         self.write_blob_if_absent(&digest, bytes)?;
@@ -543,14 +588,6 @@ impl ArtifactStore for LocalCasStore {
     fn get_bytes(&self, sha256_hex: &str) -> Result<Vec<u8>, EngineError> {
         validate_sha256_hex(sha256_hex)?;
         let path = self.blob_path(sha256_hex);
-        let meta = fs::symlink_metadata(&path).map_err(|err| {
-            EngineError::new(format!("Artifact blob {sha256_hex} not accessible: {err}"))
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(EngineError::new(format!(
-                "Artifact blob {sha256_hex} is not a regular file"
-            )));
-        }
         let bytes = read_bounded_file(&path, self.quota.max_artifact_bytes)?;
         let actual = sha256::hex_prefix(&bytes, 32);
         if actual != sha256_hex {
@@ -563,21 +600,18 @@ impl ArtifactStore for LocalCasStore {
 
     fn list_run_artifacts(&self, run_id: &str) -> Result<Vec<ArtifactDescriptor>, EngineError> {
         validate_identifier(run_id, "run_id")?;
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| EngineError::new("Artifact store lock poisoned"))?;
+        let _guard = self.lock_shared()?;
         Ok(self.read_manifest_locked(run_id)?.artifacts)
     }
 
     fn prune_expired(&self, now_ms: u64) -> Result<usize, EngineError> {
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| EngineError::new("Artifact store lock poisoned"))?;
+        let _guard = self.lock_exclusive()?;
         let runs_dir = self.root.join("runs");
         let mut live_digests = BTreeSet::new();
+        let mut pending_runs: Vec<(String, RunArtifactsManifest, usize)> = Vec::new();
 
+        // Phase 1: read and strictly validate every manifest before mutating or deleting any
+        // directory or blob, so a swapped or corrupt manifest aborts without partial side effects.
         if runs_dir.exists() {
             for entry in fs::read_dir(&runs_dir).map_err(|err| {
                 EngineError::new(format!("Failed to list artifact runs directory: {err}"))
@@ -603,11 +637,25 @@ impl ArtifactStore for LocalCasStore {
                 for desc in &manifest.artifacts {
                     live_digests.insert(desc.sha256.clone());
                 }
-                if manifest.artifacts.is_empty() {
-                    let _ = fs::remove_dir_all(self.run_dir(&run_id));
-                } else if manifest.artifacts.len() != before {
-                    self.write_manifest_locked(&manifest)?;
+                pending_runs.push((run_id, manifest, before));
+            }
+        }
+
+        // Phase 2: apply manifest updates / empty-run directory removals now that all manifests
+        // have been validated.
+        for (run_id, manifest, before) in pending_runs {
+            if manifest.artifacts.is_empty() {
+                let run_dir = self.run_dir(&run_id);
+                if let Err(err) = fs::remove_dir_all(&run_dir)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "[kat0] warning: failed to remove empty CAS run directory {}: {err}",
+                        run_dir.display()
+                    );
                 }
+            } else if manifest.artifacts.len() != before {
+                self.write_manifest_locked(&manifest)?;
             }
         }
 
@@ -623,6 +671,10 @@ impl ArtifactStore for LocalCasStore {
                 let bucket_type = bucket.file_type().map_err(|err| {
                     EngineError::new(format!("Failed to inspect CAS blob bucket: {err}"))
                 })?;
+                if bucket_type.is_file() {
+                    cleanup_orphan_staging_file(&bucket, now_ms);
+                    continue;
+                }
                 if !bucket_type.is_dir() {
                     continue;
                 }
@@ -642,6 +694,10 @@ impl ArtifactStore for LocalCasStore {
                     let Some(digest) = name.to_str() else {
                         continue;
                     };
+                    if digest.starts_with(".blob-") {
+                        cleanup_orphan_staging_file(&blob, now_ms);
+                        continue;
+                    }
                     if validate_sha256_hex(digest).is_ok() && !live_digests.contains(digest) {
                         fs::remove_file(blob.path()).map_err(|err| {
                             EngineError::new(format!(
@@ -680,9 +736,47 @@ fn encode_sha256_hex(digest: &[u8; 32]) -> String {
     out
 }
 
+fn cleanup_orphan_staging_file(entry: &fs::DirEntry, now_ms: u64) {
+    let name = entry.file_name();
+    let Some(name_str) = name.to_str() else {
+        return;
+    };
+    if !name_str.starts_with(".blob-") {
+        return;
+    }
+    let path = entry.path();
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return;
+    }
+    let Some(mtime_ms) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+    else {
+        return;
+    };
+    if now_ms.saturating_sub(mtime_ms) >= ORPHAN_STAGING_BLOB_MAX_AGE_MS
+        && let Err(err) = fs::remove_file(&path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "[kat0] warning: failed to remove stale CAS staging file {}: {err}",
+            path.display()
+        );
+    }
+}
+
 fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, EngineError> {
-    let mut file = fs::File::open(path)
-        .map_err(|err| EngineError::new(format!("Failed to open {}: {err}", path.display())))?;
+    let mut file = crate::fs_util::open_regular_nofollow(path).map_err(|err| {
+        EngineError::new(format!(
+            "Failed to open {} (symlinks and non-regular files rejected): {err}",
+            path.display()
+        ))
+    })?;
     let (digest, _) = hash_open_file_bounded(&mut file, &path.display().to_string(), max_bytes)?;
     Ok(digest)
 }
@@ -773,8 +867,20 @@ fn stream_hash_to_staged_file(
 }
 
 fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, EngineError> {
-    let file = fs::File::open(path)
-        .map_err(|err| EngineError::new(format!("Failed to open {}: {err}", path.display())))?;
+    let file = crate::fs_util::open_regular_nofollow(path).map_err(|err| {
+        EngineError::new(format!(
+            "Failed to open {} (symlinks and non-regular files rejected): {err}",
+            path.display()
+        ))
+    })?;
+    read_bounded_open_file(file, path, max_bytes)
+}
+
+fn read_bounded_open_file(
+    file: fs::File,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, EngineError> {
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)

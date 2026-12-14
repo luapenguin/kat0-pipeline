@@ -165,6 +165,24 @@ impl FileLockGuard {
         Ok(Self { file })
     }
 
+    /// Opens or creates a regular `0600` lock file at `path` (rejecting symlinks and non-regular
+    /// files) and acquires a shared advisory lock.
+    pub(crate) fn lock_shared(path: &Path, label: &str) -> Result<Self, EngineError> {
+        let file = open_lock_file_rw(path).map_err(|err| {
+            EngineError::new(format!(
+                "Failed to open {label} lock file {} (symlinks rejected): {err}",
+                path.display()
+            ))
+        })?;
+        file.lock_shared().map_err(|err| {
+            EngineError::new(format!(
+                "Failed to acquire shared {label} lock on {}: {err}",
+                path.display()
+            ))
+        })?;
+        Ok(Self { file })
+    }
+
     /// Acquires a shared advisory lock on `path` when the lock file already exists, returning
     /// `Ok(None)` without creating any files if `path` does not exist yet.
     pub(crate) fn try_lock_shared_if_exists(
