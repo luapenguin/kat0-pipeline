@@ -164,20 +164,22 @@ fn Report(initial: Snapshot, live: bool) -> impl IntoView {
             </section>
             <section class="list-panel" id=Tab::Tests.panel_id() role="tabpanel" aria-labelledby=Tab::Tests.id() tabindex="0"
                 hidden=move || active.get() != Tab::Tests>
-                {move || {
-                    let _ = topology_key.get();
-                    snapshot.with_untracked(|run| {
-                        test_jobs(run.definition())
-                            .map(|job| {
-                                view! {
-                                    <section class="progress" aria-label=job.title.clone()>
-                                        {job_details(snapshot, job.id.clone(), HeadingLevel::H2)}
-                                    </section>
-                                }
-                            })
-                            .collect_view()
-                    })
-                }}
+                <Show when=move || active.get() == Tab::Tests>
+                    {move || {
+                        let _ = topology_key.get();
+                        snapshot.with_untracked(|run| {
+                            test_jobs(run.definition())
+                                .map(|job| {
+                                    view! {
+                                        <section class="progress" aria-label=job.title.clone()>
+                                            {job_details(snapshot, job.id.clone(), HeadingLevel::H2)}
+                                        </section>
+                                    }
+                                })
+                                .collect_view()
+                        })
+                    }}
+                </Show>
             </section>
             <section class="timeline" id="timeline" aria-labelledby="timeline-title" hidden=move || selected.with(Option::is_none)>
                 <div class="progress">

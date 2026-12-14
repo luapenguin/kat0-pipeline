@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Aligned `pbkdf2` to `0.12` (`features = ["hmac"]`) with `sha2 = "0.10"` (same RustCrypto generation as `chacha20poly1305`), eliminating all 7 duplicate RustCrypto crates from `kat0-pipeline` while preserving SHA-NI acceleration and full vault compatibility.
 - `kat0-pipeline-engine`, `kat0-pipeline-reporter` & `kat0-pipeline` (`server`):
   - Added zero-allocation `SecretRedactor::redact_cow<'a>` and `SecretRedactor::len` in `engine`, delegated `reporter::Redactor` literal secret masking and `REDACTED` constant to `engine::SecretRedactor` / `REDACTED_MARKER` with additive `sanitize_cow<'a>`, and adopted `redact_cow` in `server`'s live stdio pumps (`exec/step.rs` + `exec/diagnostics.rs`).
+- `kat0-pipeline-client` & embedded WASM panel (`server/assets/`):
+  - Mounted `Tab::Tests` job detail subtrees lazily inside `<Show when=move || active.get() == Tab::Tests>` while keeping the `tabpanel` ARIA landmark mounted, avoiding $O(J \times (A + D + C))$ reactive `Memo` work per live SSE frame on inactive tabs, and rebuilt reproducible `server/assets/` via `xtask build-panel`.
 
 ## [0.22.2] - 2026-12-13
 
