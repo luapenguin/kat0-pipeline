@@ -3,12 +3,12 @@
 //! Atomic run persistence (`record_run`) for [`HistoryStore`].
 
 use kat0_pipeline_engine::{ArtifactDescriptor, EngineError, SecretAuditRecord};
-use kat0_pipeline_protocol::model::{JobOrigin, Snapshot};
+use kat0_pipeline_protocol::model::Snapshot;
 use rusqlite::{TransactionBehavior, params};
 
 use super::{
-    HistoryStore, RunMetadata, failure_kind_to_str, last_failure_kind, skip_reason_to_str, sql_err,
-    status_to_str, u64_to_i64, usize_to_i64,
+    HistoryStore, RunMetadata, failure_kind_to_str, job_origin_to_sql, last_failure_kind,
+    skip_reason_to_str, sql_err, status_to_str, u64_to_i64, usize_to_i64,
 };
 
 impl HistoryStore {
@@ -41,12 +41,13 @@ impl HistoryStore {
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 )
                 .map_err(sql_err("Failed to prepare run insert"))?;
+            let run_status = status_to_str(snapshot.status)?;
             stmt_run
                 .execute(params![
                     meta.run_id,
                     u64_to_i64(meta.started_at_ms),
                     u64_to_i64(snapshot.elapsed_ms),
-                    status_to_str(snapshot.status),
+                    run_status,
                     def.title,
                     def.description,
                     meta.git_sha,
@@ -92,30 +93,24 @@ impl HistoryStore {
                     };
                     let row = &job_state.row;
                     let failure_kind = last_failure_kind(row.attempts.as_slice());
-                    let (origin_kind, parent_job_id, payload_sha256) = match &job.origin {
-                        JobOrigin::Dynamic {
-                            parent_job_id,
-                            payload_sha256,
-                        } => (
-                            "dynamic",
-                            Some(parent_job_id.as_str()),
-                            Some(payload_sha256.as_str()),
-                        ),
-                        _ => ("static", None, None),
-                    };
+                    let job_status = status_to_str(row.status)?;
+                    let job_failure_kind = failure_kind.map(failure_kind_to_str).transpose()?;
+                    let job_skip_reason = row.skip_reason.map(skip_reason_to_str).transpose()?;
+                    let (origin_kind, parent_job_id, payload_sha256) =
+                        job_origin_to_sql(&job.origin)?;
                     stmt_job
                         .execute(params![
                             meta.run_id,
                             job.id,
                             job.title,
                             i64::from(job.is_test),
-                            status_to_str(row.status),
+                            job_status,
                             row.started_ms.map(u64_to_i64),
                             row.duration_ms.map(u64_to_i64),
                             i64::from(row.current_attempt()),
                             i64::from(row.is_flaky()),
-                            failure_kind.map(failure_kind_to_str),
-                            row.skip_reason.map(skip_reason_to_str),
+                            job_failure_kind,
+                            job_skip_reason,
                             origin_kind,
                             parent_job_id,
                             payload_sha256,
@@ -128,19 +123,24 @@ impl HistoryStore {
                         };
                         let crow = &case_state.row;
                         let c_failure_kind = last_failure_kind(crow.attempts.as_slice());
+                        let case_status = status_to_str(crow.status)?;
+                        let case_failure_kind =
+                            c_failure_kind.map(failure_kind_to_str).transpose()?;
+                        let case_skip_reason =
+                            crow.skip_reason.map(skip_reason_to_str).transpose()?;
                         stmt_case
                             .execute(params![
                                 meta.run_id,
                                 job.id,
                                 case.id,
                                 case.title,
-                                status_to_str(crow.status),
+                                case_status,
                                 crow.started_ms.map(u64_to_i64),
                                 crow.duration_ms.map(u64_to_i64),
                                 i64::from(crow.current_attempt()),
                                 i64::from(crow.is_flaky()),
-                                c_failure_kind.map(failure_kind_to_str),
-                                crow.skip_reason.map(skip_reason_to_str),
+                                case_failure_kind,
+                                case_skip_reason,
                             ])
                             .map_err(sql_err("Failed to insert case_run row"))?;
                     }

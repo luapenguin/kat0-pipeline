@@ -2,8 +2,10 @@
 
 //! Retention pruning for [`HistoryStore`].
 
+use std::collections::BTreeSet;
+
 use kat0_pipeline_engine::EngineError;
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
 
 use super::{HistoryStore, PruneReport, sql_err, u64_to_i64, usize_to_i64};
 
@@ -28,6 +30,7 @@ impl HistoryStore {
 
         let cutoff_ms = max_age_ms.map(|age| u64_to_i64(now_ms.saturating_sub(age)));
         let mut report = PruneReport::default();
+        let mut candidate_snapshots: Vec<String> = Vec::new();
 
         {
             let mut collect_deleted = |stmt: &mut rusqlite::Statement<'_>,
@@ -40,7 +43,7 @@ impl HistoryStore {
                     let snapshot_path = row.map_err(sql_err("Decode pruned run failed"))?;
                     report.runs_deleted += 1;
                     if let Some(path) = snapshot_path {
-                        report.pruned_snapshot_paths.push(path);
+                        candidate_snapshots.push(path);
                     }
                 }
                 Ok(())
@@ -90,10 +93,34 @@ impl HistoryStore {
             }
         }
 
+        // Exclude any pruned snapshot_path still referenced by a retained run inside the same
+        // IMMEDIATE transaction so callers never delete a shared snapshot file.
+        if !candidate_snapshots.is_empty() {
+            let mut seen = BTreeSet::new();
+            let mut stmt_ref = tx
+                .prepare_cached("SELECT 1 FROM runs WHERE snapshot_path = ?1 LIMIT 1")
+                .map_err(sql_err("Failed to prepare retained snapshot check"))?;
+            for path in candidate_snapshots {
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                let still_referenced = stmt_ref
+                    .query_row(params![&path], |_| Ok(()))
+                    .optional()
+                    .map_err(sql_err("Failed to verify retained snapshot references"))?
+                    .is_some();
+                if !still_referenced {
+                    report.pruned_snapshot_paths.push(path);
+                }
+            }
+        }
+
         tx.commit()
             .map_err(sql_err("Failed to commit prune transaction"))?;
-        if report.runs_deleted > 0 {
-            let _ = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
+        if report.runs_deleted > 0
+            && let Err(err) = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")
+        {
+            eprintln!("[kat0] warning: SQLite post-prune maintenance failed: {err}");
         }
         Ok(report)
     }

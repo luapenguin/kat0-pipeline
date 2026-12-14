@@ -6,14 +6,15 @@
 
 use std::{
     fmt, fs,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use kat0_pipeline_engine::{EngineError, RunRecord};
-use kat0_pipeline_protocol::model::{FailureKind, RunSummary, SkipReason, Status};
-use rusqlite::Connection;
+use kat0_pipeline_protocol::model::{FailureKind, JobOrigin, RunSummary, SkipReason, Status};
+use rusqlite::{Connection, OpenFlags};
 
 mod migrations;
 mod prune;
@@ -56,12 +57,43 @@ pub struct PruneReport {
     pub pruned_snapshot_paths: Vec<String>,
 }
 
+struct ManagedConnection {
+    conn: Connection,
+}
+
+impl Deref for ManagedConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl DerefMut for ManagedConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+impl Drop for ManagedConnection {
+    fn drop(&mut self) {
+        // Bound close-time optimization with a zero busy timeout so read-only CLI commands
+        // closing under an active concurrent writer never stall waiting for a write lock.
+        let _ = self.conn.busy_timeout(Duration::ZERO);
+        if let Err(err) = self.conn.execute_batch("PRAGMA optimize;")
+            && !is_sqlite_busy_or_locked(&err)
+        {
+            eprintln!("[kat0] warning: SQLite PRAGMA optimize on close failed: {err}");
+        }
+    }
+}
+
 /// Embedded SQLite-backed run history store (WAL mode, persistent connection, parameterized SQL,
 /// zero external server).
 #[derive(Clone)]
 pub struct HistoryStore {
     path: PathBuf,
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<ManagedConnection>>,
 }
 
 impl fmt::Debug for HistoryStore {
@@ -98,13 +130,47 @@ impl HistoryStore {
         }
         #[cfg(unix)]
         ensure_private_db_file(&path)?;
-        let mut conn = open_configured_connection(&path)?;
+        let mut conn = open_configured_connection(&path, true)?;
         migrate(&mut conn)?;
         #[cfg(unix)]
         enforce_private_db_and_sidecars(&path)?;
         Ok(Self {
             path,
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(Mutex::new(ManagedConnection { conn })),
+        })
+    }
+
+    /// Opens an existing SQLite history database at `path` without creating any file or parent
+    /// directories.
+    ///
+    /// When the database is already at [`HISTORY_SCHEMA_VERSION`] and in WAL mode, this opens
+    /// without acquiring any SQLite write lock so read-only CLI commands can proceed concurrently
+    /// alongside an active writer.
+    pub fn open_existing(path: impl Into<PathBuf>) -> Result<Self, EngineError> {
+        let path = path.into();
+        match crate::fs_util::open_regular_nofollow(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(EngineError::new(format!(
+                    "History database {} does not exist yet (run `kat0-pipeline exec --history-db {} ...` first)",
+                    path.display(),
+                    path.display()
+                )));
+            }
+            Err(err) => {
+                return Err(EngineError::new(format!(
+                    "History database path {} must be a regular file (symlinks rejected): {err}",
+                    path.display()
+                )));
+            }
+        }
+        let mut conn = open_configured_connection(&path, false)?;
+        migrate(&mut conn)?;
+        #[cfg(unix)]
+        enforce_private_db_and_sidecars(&path)?;
+        Ok(Self {
+            path,
+            conn: Arc::new(Mutex::new(ManagedConnection { conn })),
         })
     }
 
@@ -113,7 +179,7 @@ impl HistoryStore {
         &self.path
     }
 
-    pub(super) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+    fn lock_conn(&self) -> MutexGuard<'_, ManagedConnection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -129,8 +195,14 @@ impl HistoryStore {
     }
 }
 
-fn open_configured_connection(path: &Path) -> Result<Connection, EngineError> {
-    let conn = Connection::open(path).map_err(|err| {
+fn open_configured_connection(path: &Path, create: bool) -> Result<Connection, EngineError> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    if create {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let conn = Connection::open_with_flags(path, flags).map_err(|err| {
         EngineError::new(format!(
             "Failed to open SQLite history database {}: {err}",
             path.display()
@@ -150,8 +222,34 @@ fn open_configured_connection(path: &Path) -> Result<Connection, EngineError> {
 }
 
 #[cfg(unix)]
+fn enforce_private_file_nofollow(
+    path: &Path,
+    label: &str,
+    allow_missing: bool,
+) -> Result<(), EngineError> {
+    use rustix::fs::{Mode, fchmod};
+
+    let file = match crate::fs_util::open_regular_nofollow(path) {
+        Ok(file) => file,
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(EngineError::new(format!(
+                "{label} {} must be a regular file (symlinks rejected): {err}",
+                path.display()
+            )));
+        }
+    };
+    fchmod(&file, Mode::RUSR | Mode::WUSR).map_err(|err| {
+        EngineError::new(format!(
+            "Failed to enforce 0600 permissions on {label} {}: {err}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(unix)]
 fn ensure_private_db_file(path: &Path) -> Result<(), EngineError> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
 
     match fs::OpenOptions::new()
         .write(true)
@@ -161,12 +259,7 @@ fn ensure_private_db_file(path: &Path) -> Result<(), EngineError> {
     {
         Ok(_) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|perm_err| {
-                EngineError::new(format!(
-                    "Failed to enforce 0600 permissions on history database {}: {perm_err}",
-                    path.display()
-                ))
-            })
+            enforce_private_file_nofollow(path, "History database", false)
         }
         Err(err) => Err(EngineError::new(format!(
             "Failed to pre-create private history database {}: {err}",
@@ -177,45 +270,25 @@ fn ensure_private_db_file(path: &Path) -> Result<(), EngineError> {
 
 #[cfg(unix)]
 fn enforce_private_db_and_sidecars(path: &Path) -> Result<(), EngineError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-        EngineError::new(format!(
-            "Failed to enforce 0600 permissions on history database {}: {err}",
-            path.display()
-        ))
-    })?;
+    enforce_private_file_nofollow(path, "History database", false)?;
     for suffix in ["-wal", "-shm"] {
         let mut raw = path.as_os_str().to_os_string();
         raw.push(suffix);
         let sidecar = PathBuf::from(raw);
-        match fs::symlink_metadata(&sidecar) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(EngineError::new(format!(
-                        "SQLite sidecar {} must be a regular file (symlinks rejected)",
-                        sidecar.display()
-                    )));
-                }
-                fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).map_err(
-                    |err| {
-                        EngineError::new(format!(
-                            "Failed to enforce 0600 permissions on SQLite sidecar {}: {err}",
-                            sidecar.display()
-                        ))
-                    },
-                )?;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(EngineError::new(format!(
-                    "Failed to inspect SQLite sidecar {}: {err}",
-                    sidecar.display()
-                )));
-            }
-        }
+        enforce_private_file_nofollow(&sidecar, "SQLite sidecar", true)?;
     }
     Ok(())
+}
+
+pub(super) fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(sqlite_err, _)
+            if matches!(
+                sqlite_err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
 }
 
 pub(super) fn sql_err(context: &str) -> impl FnOnce(rusqlite::Error) -> EngineError + '_ {
@@ -256,15 +329,17 @@ pub(super) fn last_failure_kind(
     attempts.iter().rev().find_map(|attempt| attempt.kind)
 }
 
-pub(super) fn status_to_str(status: Status) -> &'static str {
+pub(super) fn status_to_str(status: Status) -> Result<&'static str, EngineError> {
     match status {
-        Status::Pending => "pending",
-        Status::Running => "running",
-        Status::Passed => "passed",
-        Status::Failed => "failed",
-        Status::Skipped => "skipped",
-        Status::Cancelled => "cancelled",
-        _ => "failed",
+        Status::Pending => Ok("pending"),
+        Status::Running => Ok("running"),
+        Status::Passed => Ok("passed"),
+        Status::Failed => Ok("failed"),
+        Status::Skipped => Ok("skipped"),
+        Status::Cancelled => Ok("cancelled"),
+        other => Err(EngineError::new(format!(
+            "Unsupported Status variant for SQLite history persistence: {other:?}"
+        ))),
     }
 }
 
@@ -309,13 +384,15 @@ pub(super) fn str_to_status(column_index: usize, raw: &str) -> rusqlite::Result<
     }
 }
 
-pub(super) fn failure_kind_to_str(kind: FailureKind) -> &'static str {
+pub(super) fn failure_kind_to_str(kind: FailureKind) -> Result<&'static str, EngineError> {
     match kind {
-        FailureKind::Startup => "startup",
-        FailureKind::Assertion => "assertion",
-        FailureKind::Timeout => "timeout",
-        FailureKind::Execution => "execution",
-        _ => "execution",
+        FailureKind::Startup => Ok("startup"),
+        FailureKind::Assertion => Ok("assertion"),
+        FailureKind::Timeout => Ok("timeout"),
+        FailureKind::Execution => Ok("execution"),
+        other => Err(EngineError::new(format!(
+            "Unsupported FailureKind variant for SQLite history persistence: {other:?}"
+        ))),
     }
 }
 
@@ -329,14 +406,16 @@ pub(super) fn str_to_failure_kind(column_index: usize, raw: &str) -> rusqlite::R
     }
 }
 
-pub(super) fn skip_reason_to_str(reason: SkipReason) -> &'static str {
+pub(super) fn skip_reason_to_str(reason: SkipReason) -> Result<&'static str, EngineError> {
     match reason {
-        SkipReason::ConditionFalse => "condition_false",
-        SkipReason::DependencyFailed => "dependency_failed",
-        SkipReason::FailFast => "fail_fast",
-        SkipReason::Filtered => "filtered",
-        SkipReason::ShardExcluded => "shard_excluded",
-        _ => "filtered",
+        SkipReason::ConditionFalse => Ok("condition_false"),
+        SkipReason::DependencyFailed => Ok("dependency_failed"),
+        SkipReason::FailFast => Ok("fail_fast"),
+        SkipReason::Filtered => Ok("filtered"),
+        SkipReason::ShardExcluded => Ok("shard_excluded"),
+        other => Err(EngineError::new(format!(
+            "Unsupported SkipReason variant for SQLite history persistence: {other:?}"
+        ))),
     }
 }
 
@@ -348,6 +427,57 @@ pub(super) fn str_to_skip_reason(column_index: usize, raw: &str) -> rusqlite::Re
         "filtered" => Ok(SkipReason::Filtered),
         "shard_excluded" => Ok(SkipReason::ShardExcluded),
         _ => Err(invalid_enum_err(column_index, "skip_reason", raw)),
+    }
+}
+
+pub(super) fn job_origin_to_sql(
+    origin: &JobOrigin,
+) -> Result<(&'static str, Option<&str>, Option<&str>), EngineError> {
+    match origin {
+        JobOrigin::Static => Ok(("static", None, None)),
+        JobOrigin::Dynamic {
+            parent_job_id,
+            payload_sha256,
+        } => Ok((
+            "dynamic",
+            Some(parent_job_id.as_str()),
+            Some(payload_sha256.as_str()),
+        )),
+        other => Err(EngineError::new(format!(
+            "Unsupported JobOrigin variant for SQLite history persistence: {other:?}"
+        ))),
+    }
+}
+
+pub(super) fn sql_to_job_origin(
+    column_index: usize,
+    origin_kind: &str,
+    parent_job_id: Option<String>,
+    payload_sha256: Option<String>,
+) -> rusqlite::Result<JobOrigin> {
+    match (origin_kind, parent_job_id, payload_sha256) {
+        ("static", None, None) => Ok(JobOrigin::Static),
+        ("dynamic", Some(parent_job_id), Some(payload_sha256)) => Ok(JobOrigin::Dynamic {
+            parent_job_id,
+            payload_sha256,
+        }),
+        (kind, parent, payload) => Err(invalid_enum_err(
+            column_index,
+            "origin_kind",
+            &format!(
+                "{kind} (parent_job_id={}, payload_sha256={})",
+                if parent.is_some() { "some" } else { "none" },
+                if payload.is_some() { "some" } else { "none" }
+            ),
+        )),
+    }
+}
+
+pub(super) fn i64_to_attempt_count(value: i64) -> u16 {
+    if value < 1 {
+        1
+    } else {
+        u16::try_from(value).unwrap_or(u16::MAX)
     }
 }
 

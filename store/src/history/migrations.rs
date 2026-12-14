@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kat0_pipeline_engine::EngineError;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
-use super::{HISTORY_SCHEMA_VERSION, sql_err, u64_to_i64};
+use super::{HISTORY_SCHEMA_VERSION, is_sqlite_busy_or_locked, sql_err, u64_to_i64};
 
 pub(super) fn enable_wal_mode(conn: &Connection) -> Result<(), EngineError> {
     const MAX_WAL_ATTEMPTS: u32 = 25;
@@ -18,13 +18,13 @@ pub(super) fn enable_wal_mode(conn: &Connection) -> Result<(), EngineError> {
         match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
             row.get::<_, String>(0)
         }) {
-            Ok(_) => return Ok(()),
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if matches!(
-                    err.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) && attempt + 1 < MAX_WAL_ATTEMPTS =>
-            {
+            Ok(actual) if actual.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(actual) => {
+                return Err(EngineError::new(format!(
+                    "Failed to enable SQLite WAL mode: SQLite reported journal_mode={actual:?} instead of \"wal\""
+                )));
+            }
+            Err(err) if is_sqlite_busy_or_locked(&err) && attempt + 1 < MAX_WAL_ATTEMPTS => {
                 std::thread::sleep(Duration::from_millis(u64::from(attempt + 1) * 5));
             }
             Err(err) => return Err(sql_err("Failed to configure SQLite WAL mode")(err)),
@@ -54,7 +54,43 @@ fn current_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn read_current_schema_version(conn: &Connection) -> Result<Option<u32>, EngineError> {
+    let has_table: bool =
+        conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'schema_migrations'
+             )",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(sql_err(
+            "Failed to inspect sqlite_master for schema_migrations",
+        ))? != 0;
+    if !has_table {
+        return Ok(None);
+    }
+    let version: Option<i64> = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .map_err(sql_err("Failed to inspect schema_migrations"))?;
+    parse_schema_version(version).map(Some)
+}
+
 pub(super) fn migrate(conn: &mut Connection) -> Result<(), EngineError> {
+    // Fast read-only check before toggling `foreign_keys` or acquiring `BEGIN IMMEDIATE`, so
+    // opening an up-to-date WAL database never blocks behind a concurrent writer.
+    match read_current_schema_version(conn)? {
+        Some(current) if current == HISTORY_SCHEMA_VERSION => return Ok(()),
+        Some(current) if current > HISTORY_SCHEMA_VERSION => {
+            return Err(EngineError::new(format!(
+                "History database schema version {current} is newer than supported version {HISTORY_SCHEMA_VERSION}"
+            )));
+        }
+        _ => {}
+    }
+
     // SQLite forbids toggling `PRAGMA foreign_keys` inside a transaction; disable around the
     // table-rebuilding migration transaction (per SQLite's 12-step ALTER TABLE procedure) and
     // unconditionally re-enable afterwards.
@@ -64,11 +100,15 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), EngineError> {
     let restore = conn
         .execute_batch("PRAGMA foreign_keys = ON;")
         .map_err(sql_err("Failed to restore foreign keys after migration"));
-    outcome?;
-    restore
+    let applied_any = outcome?;
+    restore?;
+    if applied_any && let Err(err) = conn.execute_batch("PRAGMA optimize;") {
+        eprintln!("[kat0] warning: SQLite PRAGMA optimize after migration failed: {err}");
+    }
+    Ok(())
 }
 
-fn migrate_in_tx(conn: &mut Connection) -> Result<(), EngineError> {
+fn migrate_in_tx(conn: &mut Connection) -> Result<bool, EngineError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_err("Failed to begin history migration transaction"))?;
@@ -92,6 +132,11 @@ fn migrate_in_tx(conn: &mut Connection) -> Result<(), EngineError> {
         return Err(EngineError::new(format!(
             "History database schema version {current} is newer than supported version {HISTORY_SCHEMA_VERSION}"
         )));
+    }
+    if current == HISTORY_SCHEMA_VERSION {
+        tx.commit()
+            .map_err(sql_err("Failed to commit history migrations"))?;
+        return Ok(false);
     }
 
     let applied_at_ms = u64_to_i64(current_unix_ms());
@@ -117,7 +162,7 @@ fn migrate_in_tx(conn: &mut Connection) -> Result<(), EngineError> {
 
     tx.commit()
         .map_err(sql_err("Failed to commit history migrations"))?;
-    Ok(())
+    Ok(true)
 }
 
 fn record_migration(
