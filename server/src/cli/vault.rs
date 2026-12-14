@@ -252,10 +252,14 @@ pub(super) async fn execute(cmd: VaultCommand) -> RunResult {
 fn read_bounded_stdin_secret(reader: impl io::Read) -> Result<SecretString, String> {
     let max_with_crlf = MAX_SECRET_VALUE_BYTES.saturating_add(2);
     let mut buf = String::with_capacity(max_with_crlf.saturating_add(1));
-    reader
+    if let Err(err) = reader
         .take((max_with_crlf as u64).saturating_add(1))
         .read_to_string(&mut buf)
-        .map_err(|err| format!("Failed to read secret from stdin: {err}"))?;
+    {
+        // Wipe any partially read secret bytes before returning the I/O or UTF-8 error.
+        drop(SecretString::new(buf));
+        return Err(format!("Failed to read secret from stdin: {err}"));
+    }
     let trimmed_len = buf.trim_end_matches(['\r', '\n']).len();
     buf.truncate(trimmed_len);
     let secret = SecretString::new(buf);
@@ -309,6 +313,14 @@ mod tests {
         assert!(
             err.contains("exceeds maximum"),
             "unexpected oversized stdin secret error: {err}"
+        );
+
+        let invalid_utf8: &[u8] = &[b's', b'e', b'c', 0xff, 0xfe];
+        let utf8_err = read_bounded_stdin_secret(invalid_utf8)
+            .expect_err("non-UTF-8 stdin secret must fail cleanly");
+        assert!(
+            utf8_err.contains("Failed to read secret from stdin"),
+            "unexpected invalid UTF-8 stdin error: {utf8_err}"
         );
     }
 }

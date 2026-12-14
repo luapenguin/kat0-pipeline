@@ -136,3 +136,114 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
         Ok(file)
     }
 }
+
+/// Advisory cross-process and cross-instance file lock guard backed by [`fs::File::lock`]
+/// (`flock(2)` on Unix, `LockFileEx` on Windows; stabilized in Rust 1.89).
+///
+/// The lock file is never replaced by `persist`, so concurrent openers synchronize on the same
+/// stable inode/path. Dropping the guard releases the advisory lock cleanly.
+pub(crate) struct FileLockGuard {
+    file: fs::File,
+}
+
+impl FileLockGuard {
+    /// Opens or creates a regular `0600` lock file at `path` (rejecting symlinks and non-regular
+    /// files) and acquires an exclusive advisory lock.
+    pub(crate) fn lock_exclusive(path: &Path, label: &str) -> Result<Self, EngineError> {
+        let file = open_lock_file_rw(path).map_err(|err| {
+            EngineError::new(format!(
+                "Failed to open {label} lock file {} (symlinks rejected): {err}",
+                path.display()
+            ))
+        })?;
+        file.lock().map_err(|err| {
+            EngineError::new(format!(
+                "Failed to acquire exclusive {label} lock on {}: {err}",
+                path.display()
+            ))
+        })?;
+        Ok(Self { file })
+    }
+
+    /// Acquires a shared advisory lock on `path` when the lock file already exists, returning
+    /// `Ok(None)` without creating any files if `path` does not exist yet.
+    pub(crate) fn try_lock_shared_if_exists(
+        path: &Path,
+        label: &str,
+    ) -> Result<Option<Self>, EngineError> {
+        match open_regular_nofollow(path) {
+            Ok(file) => {
+                file.lock_shared().map_err(|err| {
+                    EngineError::new(format!(
+                        "Failed to acquire shared {label} lock on {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                Ok(Some(Self { file }))
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(EngineError::new(format!(
+                "Failed to open {label} lock file {} (symlinks rejected): {err}",
+                path.display()
+            ))),
+        }
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn open_lock_file_rw(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+
+        let fd = open(
+            path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        if !FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Refusing to use symlink or non-regular lock file",
+            ));
+        }
+        let file = fs::File::from(fd);
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Refusing to use symlink or non-regular lock file",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Refusing to use non-regular lock file",
+            ));
+        }
+        Ok(file)
+    }
+}
