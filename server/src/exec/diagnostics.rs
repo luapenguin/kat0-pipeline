@@ -60,7 +60,7 @@ pub(super) fn truncate_tail_utf8(text: &str, max_bytes: usize) -> String {
     text[start..].to_owned()
 }
 
-pub(super) fn build_exec_diagnostic_context(
+pub(super) async fn build_exec_diagnostic_context(
     workflow: &CompiledWorkflow,
     history_store: Option<&HistoryStore>,
     history_db_path: Option<&Path>,
@@ -68,9 +68,14 @@ pub(super) fn build_exec_diagnostic_context(
     step_error_notes: &Mutex<StepErrorNotes>,
     current_git_sha: Option<String>,
 ) -> DiagnosticContext {
-    let history = history_store
-        .and_then(|store| store.recent_diagnostic_context(20).ok())
-        .unwrap_or_default();
+    let history = match history_store {
+        Some(store) => {
+            crate::runner::run_history_blocking(store, |s| s.recent_diagnostic_context(20))
+                .await
+                .unwrap_or_default()
+        }
+        None => Default::default(),
+    };
     let portability_by_step: BTreeMap<(String, String), PortabilityIssue> = workflow
         .check_portability()
         .into_iter()

@@ -4,7 +4,7 @@ use std::{
     convert::Infallible,
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -30,29 +30,45 @@ pub(crate) const MAX_CLIENTS: usize = 8;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const FILE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Pre-serialized snapshot payload shared across live HTTP and SSE consumers so each
-/// snapshot transition is encoded to JSON once instead of once per connected client.
+/// Lazily serialized snapshot payload shared across live HTTP and SSE consumers so each
+/// snapshot transition is encoded to JSON at most once—only when a client actually reads it.
 #[derive(Clone, Debug)]
 pub(crate) struct PublishedSnapshot {
     snapshot: Arc<Snapshot>,
-    json: Arc<str>,
+    json: Arc<OnceLock<Arc<str>>>,
 }
 
 impl PublishedSnapshot {
     pub(crate) fn new(snapshot: Arc<Snapshot>) -> Self {
-        let json = serde_json::to_string(snapshot.as_ref())
-            .map(Arc::<str>::from)
-            .unwrap_or_else(|_| Arc::from("{}"));
-        Self { snapshot, json }
+        Self {
+            snapshot,
+            json: Arc::new(OnceLock::new()),
+        }
     }
 
     pub(crate) fn json(&self) -> &str {
-        self.json.as_ref()
+        self.json
+            .get_or_init(|| match serde_json::to_string(self.snapshot.as_ref()) {
+                Ok(encoded) => Arc::from(encoded),
+                Err(err) => {
+                    eprintln!("[kat0-pipeline] warning: failed to serialize live snapshot: {err}");
+                    Arc::from("{}")
+                }
+            })
+            .as_ref()
     }
 
     pub(crate) fn is_terminal(&self) -> bool {
         self.snapshot.status.is_terminal()
     }
+}
+
+/// Returns `true` when `candidate` shares `initial`'s definition or is a monotonic dynamic
+/// expansion of it (e.g. `GraphExpanded` adding `origin: dynamic` jobs).
+pub(crate) fn is_compatible_snapshot(initial: &Snapshot, candidate: &Snapshot) -> bool {
+    initial
+        .definition()
+        .is_monotonic_extension(candidate.definition())
 }
 
 #[derive(Clone, Default)]
@@ -129,7 +145,7 @@ pub(crate) fn spawn_file_poller(
                 () = shutdown.triggered() => break,
                 _ = ticker.tick() => {
                     if let Ok(next) = wire::read(&path).await
-                        && initial.definition().is_monotonic_extension(next.definition())
+                        && is_compatible_snapshot(&initial, &next)
                         && last != next
                     {
                         last = next.clone();
@@ -199,4 +215,48 @@ pub(crate) fn watch_events(
         },
     );
     no_store_sse(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use kat0_pipeline_protocol::model::{Column, Definition, Job, JobOrigin};
+
+    use super::*;
+
+    #[test]
+    fn published_snapshot_serializes_lazily_and_shares_cached_json_across_clones() {
+        let snap = Snapshot::new(Definition {
+            title: "Lazy SSE".into(),
+            description: String::new(),
+            columns: vec![Column {
+                title: "Verify".into(),
+                jobs: vec![Job {
+                    id: "build".into(),
+                    title: "Build".into(),
+                    is_test: false,
+                    dependencies: vec![],
+                    steps: vec![],
+                    cases: vec![],
+                    matrix_group: None,
+                    matrix_values: Default::default(),
+                    origin: JobOrigin::Static,
+                }],
+            }],
+        })
+        .unwrap();
+
+        let published = PublishedSnapshot::new(Arc::new(snap));
+        assert!(
+            published.json.get().is_none(),
+            "PublishedSnapshot::new must defer serde_json::to_string until first reader"
+        );
+        let cloned = published.clone();
+        let first = published.json();
+        assert!(first.contains("\"Lazy SSE\""));
+        assert!(
+            cloned.json.get().is_some(),
+            "clones must share the same initialized OnceLock JSON payload"
+        );
+        assert_eq!(cloned.json(), first);
+    }
 }

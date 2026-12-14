@@ -35,9 +35,11 @@ pub(super) async fn resolve_rerun_selection(
                 let store = history_store.ok_or(
                     "--rerun-failed latest requires --history-db <PATH> to resolve the latest run",
                 )?;
-                let latest = store.latest_run()?.ok_or(
-                    "No previous runs recorded in history database for --rerun-failed latest",
-                )?;
+                let latest = crate::runner::run_history_blocking(store, |s| s.latest_run())
+                    .await?
+                    .ok_or(
+                        "No previous runs recorded in history database for --rerun-failed latest",
+                    )?;
                 let snap_str = latest.snapshot_path.ok_or_else(|| {
                     format!(
                         "Latest run {:?} has no persisted snapshot_path for --rerun-failed latest",
@@ -73,7 +75,9 @@ pub(super) async fn resolve_shard_exclusions(
             durations_from_snapshot(&snapshot)
         }
         None if strategy == ShardStrategy::DurationWeighted => match history_store {
-            Some(store) => store.recent_job_durations(20)?,
+            Some(store) => {
+                crate::runner::run_history_blocking(store, |s| s.recent_job_durations(20)).await?
+            }
             None => BTreeMap::new(),
         },
         None => BTreeMap::new(),

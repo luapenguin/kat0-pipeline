@@ -48,6 +48,7 @@ use super::{
 pub(super) struct JobRuntimeContext {
     pub(super) run_id: String,
     pub(super) workspace_root: PathBuf,
+    pub(super) canonical_workspace_root: PathBuf,
     pub(super) started_at: Instant,
     pub(super) shutdown_grace: Duration,
     pub(super) strict_digests: bool,

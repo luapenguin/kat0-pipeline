@@ -5,7 +5,6 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs as std_fs,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -334,8 +333,7 @@ pub(super) async fn run_sandboxed_step(
         }
     };
 
-    let canonical_ws = std_fs::canonicalize(&runtime.workspace_root)
-        .unwrap_or_else(|_| runtime.workspace_root.clone());
+    let canonical_ws = &runtime.canonical_workspace_root;
     let (Some(ws_str), Some(out_str), Some(art_str)) = (
         canonical_ws.to_str(),
         output_host_dir.to_str(),
@@ -373,7 +371,7 @@ pub(super) async fn run_sandboxed_step(
 
     let stderr_capture: Mutex<Option<String>> = Mutex::new(None);
     let ctx = SandboxExecContext {
-        workspace_root: &canonical_ws,
+        workspace_root: canonical_ws,
         timeout_ms: step.timeout_ms,
         shutdown_grace: runtime.shutdown_grace,
         scrub_stdio: !job_secret_env.is_empty() || !lock_recover(&runtime.redactor).is_empty(),
