@@ -4,6 +4,7 @@
 //! summary rendering for `kat0-pipeline exec`.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -33,6 +34,13 @@ pub(crate) fn scrub_with_redactor(redactor: &Mutex<SecretRedactor>, text: &str) 
     lock_recover(redactor).redact(text)
 }
 
+pub(super) fn scrub_with_redactor_cow<'a>(
+    redactor: &Mutex<SecretRedactor>,
+    text: &'a str,
+) -> Cow<'a, str> {
+    lock_recover(redactor).redact_cow(text)
+}
+
 pub(crate) fn record_step_error_note(
     notes: &Mutex<StepErrorNotes>,
     redactor: &Mutex<SecretRedactor>,
@@ -40,7 +48,7 @@ pub(crate) fn record_step_error_note(
     step_id: Option<&str>,
     raw: &str,
 ) {
-    let scrubbed = scrub_with_redactor(redactor, raw);
+    let scrubbed = scrub_with_redactor_cow(redactor, raw);
     let bounded = truncate_tail_utf8(&scrubbed, MAX_STEP_STDERR_EXCERPT_BYTES);
     if bounded.trim().is_empty() {
         return;

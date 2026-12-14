@@ -12,6 +12,7 @@
 //!   explicitly declared by a job.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
@@ -261,24 +262,35 @@ impl SecretRedactor {
         self.secrets.is_empty()
     }
 
+    /// Returns the number of registered secrets.
+    pub fn len(&self) -> usize {
+        self.secrets.len()
+    }
+
     /// Returns the UTF-8 byte length of the longest registered secret, or `0` when empty.
     pub fn max_secret_len(&self) -> usize {
         self.secrets.first().map_or(0, SecretString::len)
     }
 
-    /// Replaces every registered secret occurrence in `text` with [`REDACTED_MARKER`].
-    pub fn redact(&self, text: &str) -> String {
+    /// Replaces every registered secret occurrence in `text` with [`REDACTED_MARKER`], returning
+    /// [`Cow::Borrowed`] with zero heap allocation when no registered secret matches.
+    pub fn redact_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if self.secrets.is_empty() || text.is_empty() {
-            return text.to_owned();
+            return Cow::Borrowed(text);
         }
-        let mut scrubbed = text.to_owned();
+        let mut scrubbed: Cow<'a, str> = Cow::Borrowed(text);
         for secret in &self.secrets {
             let needle = secret.expose_secret();
             if !needle.is_empty() && scrubbed.contains(needle) {
-                scrubbed = scrubbed.replace(needle, REDACTED_MARKER);
+                scrubbed = Cow::Owned(scrubbed.replace(needle, REDACTED_MARKER));
             }
         }
         scrubbed
+    }
+
+    /// Replaces every registered secret occurrence in `text` with [`REDACTED_MARKER`].
+    pub fn redact(&self, text: &str) -> String {
+        self.redact_cow(text).into_owned()
     }
 }
 
@@ -329,5 +341,13 @@ mod tests {
         assert_eq!(scrubbed, "Failed connecting to [REDACTED] (pw=[REDACTED])");
         assert!(!scrubbed.contains("s3cr3t"));
         assert!(!format!("{redactor:?}").contains("s3cr3t"));
+        assert_eq!(redactor.len(), 2);
+
+        // Zero-allocation borrowed fast path when no registered secret matches.
+        let clean = redactor.redact_cow("clean diagnostic line");
+        assert!(matches!(clean, Cow::Borrowed("clean diagnostic line")));
+        let masked = redactor.redact_cow("token=s3cr3t");
+        assert!(matches!(masked, Cow::Owned(_)));
+        assert_eq!(masked, "token=[REDACTED]");
     }
 }

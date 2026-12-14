@@ -28,7 +28,10 @@ use crate::{
 
 use super::{
     JOB_OUTPUT_ENV, JobRuntimeContext,
-    diagnostics::{lock_recover, record_step_error_note, scrub_with_redactor, truncate_tail_utf8},
+    diagnostics::{
+        lock_recover, record_step_error_note, scrub_with_redactor, scrub_with_redactor_cow,
+        truncate_tail_utf8,
+    },
 };
 
 pub(crate) enum StepRunOutcome {
@@ -55,14 +58,14 @@ impl BoundedStderrBuffer {
         }
     }
 
-    fn push_line(&mut self, line: String) {
+    fn push_line(&mut self, line: &str) {
         if self.max_bytes == 0 || line.is_empty() {
             return;
         }
         let clipped = if line.len() > self.max_bytes {
-            truncate_tail_utf8(&line, self.max_bytes)
+            truncate_tail_utf8(line, self.max_bytes)
         } else {
-            line
+            line.to_owned()
         };
         while self.total_bytes.saturating_add(clipped.len()) > self.max_bytes {
             let Some(oldest) = self.lines.pop_front() else {
@@ -510,7 +513,7 @@ pub(super) async fn pump_redacted_chunks<R, F>(
     mut emit: F,
 ) where
     R: tokio::io::AsyncRead + Unpin,
-    F: FnMut(String),
+    F: FnMut(&str),
 {
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; STREAM_READ_CHUNK_BYTES];
@@ -527,8 +530,8 @@ pub(super) async fn pump_redacted_chunks<R, F>(
         while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = pending.drain(..=nl_pos).collect();
             let text = String::from_utf8_lossy(&line_bytes);
-            let scrubbed = scrub_with_redactor(&redactor, &text);
-            emit(scrubbed);
+            let scrubbed = scrub_with_redactor_cow(&redactor, &text);
+            emit(&scrubbed);
         }
 
         // For long unterminated output (no `\n`), flush a bounded prefix while retaining an
@@ -540,37 +543,40 @@ pub(super) async fn pump_redacted_chunks<R, F>(
             let text = String::from_utf8_lossy(&pending);
             let (scrubbed, max_secret_len) = {
                 let guard = lock_recover(&redactor);
-                (guard.redact(&text), guard.max_secret_len())
+                (guard.redact_cow(&text), guard.max_secret_len())
             };
             let overlap = max_secret_len
                 .min(MAX_REDACTION_OVERLAP_BYTES)
                 .saturating_sub(1);
-            if scrubbed.len() > overlap {
+            let next_pending = if scrubbed.len() > overlap {
                 let mut split = scrubbed.len() - overlap;
                 while split > 0 && !scrubbed.is_char_boundary(split) {
                     split -= 1;
                 }
-                if split > 0 {
-                    emit(scrubbed[..split].to_owned());
-                    pending = scrubbed
+                if split > 0
+                    && let Some(head) = scrubbed.get(..split)
+                {
+                    emit(head);
+                    scrubbed
                         .as_bytes()
                         .get(split..)
                         .unwrap_or_default()
-                        .to_vec();
+                        .to_vec()
                 } else {
-                    pending = scrubbed.into_bytes();
+                    scrubbed.into_owned().into_bytes()
                 }
             } else {
-                pending = scrubbed.into_bytes();
-            }
+                scrubbed.into_owned().into_bytes()
+            };
+            pending = next_pending;
             pending.extend_from_slice(&tail_utf8);
         }
     }
 
     if !pending.is_empty() {
         let text = String::from_utf8_lossy(&pending);
-        let scrubbed = scrub_with_redactor(&redactor, &text);
-        emit(scrubbed);
+        let scrubbed = scrub_with_redactor_cow(&redactor, &text);
+        emit(&scrubbed);
     }
 }
 

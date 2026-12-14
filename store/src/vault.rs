@@ -30,8 +30,9 @@ use kat0_pipeline_engine::{
 use kat0_pipeline_protocol::limits::{
     MAX_VAULT_FILE_BYTES, MAX_VAULT_SECRETS, MAX_WORKFLOW_SECRETS,
 };
-use pbkdf2::{pbkdf2_hmac_array, sha2::Sha256};
+use pbkdf2::pbkdf2_hmac_array;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use zeroize::Zeroize as _;
 
 /// Current format version for encrypted local vault files.
@@ -651,8 +652,8 @@ mod tests {
 
     #[test]
     fn engine_sha256_and_hmac_match_rustcrypto_oracle_differentially() {
-        use pbkdf2::hmac::{Hmac, KeyInit as _, Mac as _};
-        use pbkdf2::sha2::Digest as _;
+        use pbkdf2::hmac::{Hmac, Mac};
+        use sha2::Digest as _;
 
         let sizes = [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 129, 130 * 1024];
         for size in sizes {
@@ -670,7 +671,7 @@ mod tests {
 
             for key_len in [0usize, 16, 64, 100] {
                 let key: Vec<u8> = (0..key_len).map(|i| (i ^ 0x5a) as u8).collect();
-                let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+                let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).unwrap();
                 mac.update(&data);
                 let expected_hmac: [u8; 32] = mac.finalize().into_bytes().into();
                 assert_eq!(
