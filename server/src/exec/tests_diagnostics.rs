@@ -905,7 +905,7 @@ async fn pump_redacted_chunks_handles_2mib_unterminated_stream_and_boundary_secr
     let mut max_chunk_len = 0usize;
     super::step::pump_redacted_chunks(Cursor::new(payload), Arc::clone(&redactor), |chunk| {
         max_chunk_len = max_chunk_len.max(chunk.len());
-        chunks.push(chunk);
+        chunks.push(chunk.to_owned());
     })
     .await;
 

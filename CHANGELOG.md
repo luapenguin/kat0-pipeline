@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Deferred live `PublishedSnapshot` JSON serialization via a shared `Arc<OnceLock<Arc<str>>>` (zero JSON work when no browser client is connected, warning logged on serialization error), added bounded 75 ms live browser snapshot coalescing in `exec` and `run` event loops (with immediate flush on `RunStarted`, `GraphExpanded`, terminal transitions, and loop exit), and avoided cloning `Event` when no terminal presenter is active.
   - Offloaded all 7 remaining synchronous SQLite `HistoryStore` calls in `runner.rs`, `exec/mod.rs`, `exec/workflow.rs`, and `exec/diagnostics.rs` onto `tokio::task::spawn_blocking` via shared `open_history_store_async` and `run_history_blocking` helpers so SQLite I/O and WAL retries never stall the `current_thread` Tokio reactor.
   - Canonicalized `workspace_root` once per `exec` run in `JobRuntimeContext` instead of re-canonicalizing on every sandboxed step, made `Bundle`'s offline data-URL template lazy via `OnceLock`, and shared a single `Arc<Bundle>` across `watch` re-runs.
+- `kat0-pipeline-store` & workspace dependencies:
+  - Aligned `pbkdf2` to `0.12` (`features = ["hmac"]`) with `sha2 = "0.10"` (same RustCrypto generation as `chacha20poly1305`), eliminating all 7 duplicate RustCrypto crates from `kat0-pipeline` while preserving SHA-NI acceleration and full vault compatibility.
+- `kat0-pipeline-engine`, `kat0-pipeline-reporter` & `kat0-pipeline` (`server`):
+  - Added zero-allocation `SecretRedactor::redact_cow<'a>` and `SecretRedactor::len` in `engine`, delegated `reporter::Redactor` literal secret masking and `REDACTED` constant to `engine::SecretRedactor` / `REDACTED_MARKER` with additive `sanitize_cow<'a>`, and adopted `redact_cow` in `server`'s live stdio pumps (`exec/step.rs` + `exec/diagnostics.rs`).
 
 ## [0.22.2] - 2026-12-13
 

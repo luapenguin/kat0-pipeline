@@ -2,35 +2,37 @@
 
 //! Centralized, opaque secret redactor for errors, titles, and diagnostics.
 
-use std::{fmt, sync::Arc};
+use std::{borrow::Cow, fmt, sync::Arc};
 
-use kat0_pipeline_engine::SecretString;
+use kat0_pipeline_engine::{REDACTED_MARKER, SecretRedactor, SecretString};
 
 pub(crate) type RedactorFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 /// Placeholder substituted whenever a registered secret or credential is masked.
-pub const REDACTED: &str = "[REDACTED]";
+pub const REDACTED: &str = REDACTED_MARKER;
 
 /// Thread-safe, clonable secret redactor with opaque [`fmt::Debug`] formatting.
 ///
-/// Exact secrets are stored as zeroizing [`SecretString`] values and matched longest-first so
-/// shorter substrings cannot leak fragments of longer credentials, followed by any
-/// caller-supplied transformation closures in registration order.
+/// Exact secrets are delegated to [`SecretRedactor`] (stored as zeroizing [`SecretString`] values
+/// and matched longest-first so shorter substrings cannot leak fragments of longer credentials),
+/// followed by any caller-supplied transformation closures in registration order.
 #[derive(Clone, Default)]
 pub struct Redactor {
-    secrets: Arc<Vec<SecretString>>,
+    secrets: Arc<SecretRedactor>,
     transforms: Arc<Vec<RedactorFn>>,
 }
 
 impl Redactor {
     /// Builds a [`Redactor`] from exact literal secrets and custom transform functions.
-    pub fn new(mut secrets: Vec<String>, transforms: Vec<RedactorFn>) -> Self {
-        secrets.retain(|secret| !secret.is_empty());
-        secrets.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
-        secrets.dedup();
-        let zeroizing: Vec<SecretString> = secrets.into_iter().map(SecretString::new).collect();
+    pub fn new(secrets: Vec<String>, transforms: Vec<RedactorFn>) -> Self {
+        let mut engine_redactor = SecretRedactor::new();
+        for secret in secrets {
+            if !secret.is_empty() {
+                engine_redactor.register(&SecretString::new(secret));
+            }
+        }
         Self {
-            secrets: Arc::new(zeroizing),
+            secrets: Arc::new(engine_redactor),
             transforms: Arc::new(transforms),
         }
     }
@@ -40,22 +42,23 @@ impl Redactor {
         self.secrets.is_empty() && self.transforms.is_empty()
     }
 
-    /// Redacts registered secrets and applies custom redactors to `input`.
-    pub fn sanitize(&self, input: &str) -> String {
-        if self.is_empty() {
-            return input.to_owned();
+    /// Redacts registered secrets and applies custom redactors to `input`, returning
+    /// [`Cow::Borrowed`] with zero heap allocation when no secrets match and no custom transforms
+    /// are registered.
+    pub fn sanitize_cow<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        if self.is_empty() || input.is_empty() {
+            return Cow::Borrowed(input);
         }
-        let mut out = input.to_owned();
-        for secret in self.secrets.iter() {
-            let needle = secret.expose_secret();
-            if out.contains(needle) {
-                out = out.replace(needle, REDACTED);
-            }
-        }
+        let mut out = self.secrets.redact_cow(input);
         for transform in self.transforms.iter() {
-            out = transform(&out);
+            out = Cow::Owned(transform(&out));
         }
         out
+    }
+
+    /// Redacts registered secrets and applies custom redactors to `input`.
+    pub fn sanitize(&self, input: &str) -> String {
+        self.sanitize_cow(input).into_owned()
     }
 }
 
@@ -155,5 +158,15 @@ mod tests {
         assert!(!clean.contains("eyJhbGci.123.xyz"));
         assert!(clean.contains("postgres://[REDACTED]@db:5432/app"));
         assert!(clean.contains("Bearer [REDACTED]"));
+
+        let literal_only = Redactor::new(vec!["secret123".into()], Vec::new());
+        assert!(matches!(
+            literal_only.sanitize_cow("no secrets here"),
+            Cow::Borrowed("no secrets here")
+        ));
+        assert_eq!(
+            literal_only.sanitize_cow("value=secret123"),
+            Cow::<'_, str>::Owned("value=[REDACTED]".into())
+        );
     }
 }
