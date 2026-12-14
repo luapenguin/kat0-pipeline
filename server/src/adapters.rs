@@ -30,7 +30,6 @@ use kat0_pipeline_protocol::{
     v3::{Event, RunOutcome},
 };
 use tokio::{
-    fs::OpenOptions,
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
     process::Command,
@@ -41,9 +40,9 @@ use tokio::{
 use crate::{
     confined::{VerifiedExecutable, spawn_verified_executable, stage_verified_executable},
     exec::{
-        JOB_OUTPUT_ENV, RedactedStdioConfig, StepErrorNotes, StepRunOutcome, attach_redacted_pumps,
-        attach_redacted_stderr_pump, build_shell_command, configure_redacted_stdio,
-        record_step_error_note, scrub_with_redactor, terminate_child,
+        JOB_OUTPUT_ENV, RedactedStdioConfig, StepErrorNotes, StepRunOutcome, append_job_output,
+        attach_redacted_pumps, attach_redacted_stderr_pump, build_shell_command,
+        configure_redacted_stdio, record_step_error_note, scrub_with_redactor, terminate_child,
     },
     signal,
     transport::ipc::{EVENTS_SOCK_ENV, EventSocket, IncomingMessage},
@@ -734,12 +733,8 @@ async fn append_sanitized_outputs(
     output_path: &Path,
     outputs: &BTreeMap<String, String>,
 ) -> io::Result<usize> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(output_path)
-        .await?;
     let mut skipped = outputs.len().saturating_sub(MAX_JOB_OUTPUTS);
+    let mut buf = String::new();
     for (key, value) in outputs.iter().take(MAX_JOB_OUTPUTS) {
         if !key.is_empty()
             && key.len() <= 64
@@ -749,12 +744,15 @@ async fn append_sanitized_outputs(
             && value.len() <= MAX_OUTPUT_VALUE_BYTES
             && !value.chars().any(char::is_control)
         {
-            file.write_all(format!("{key}={value}\n").as_bytes())
-                .await?;
+            buf.push_str(key);
+            buf.push('=');
+            buf.push_str(value);
+            buf.push('\n');
         } else {
             skipped = skipped.saturating_add(1);
         }
     }
+    append_job_output(output_path, buf.into_bytes()).await?;
     Ok(skipped)
 }
 

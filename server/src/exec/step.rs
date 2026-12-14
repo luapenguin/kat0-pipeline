@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Step execution (shell, argv, built-in `output set`, adapters, and sandboxes), bounded
-//! redacted `stderr` tee capture, graceful process-group termination, and `KAT0_PIPELINE_OUTPUT`
-//! parsing.
+//! redacted `stderr` tee capture, and graceful process-group termination.
 
 use std::{
     collections::{BTreeMap, VecDeque},
     fs as std_fs,
-    io::Read as _,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -19,8 +17,7 @@ use kat0_pipeline_engine::{
     StepCommand, builtin_sandbox_driver,
 };
 use kat0_pipeline_protocol::{
-    limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES, MAX_STEP_STDERR_EXCERPT_BYTES},
-    model::FailureKind as ProtocolFailureKind,
+    limits::MAX_STEP_STDERR_EXCERPT_BYTES, model::FailureKind as ProtocolFailureKind,
 };
 use tokio::{io::AsyncReadExt as _, process::Command, sync::watch, time::timeout};
 
@@ -158,7 +155,7 @@ pub(super) async fn run_single_step(
                 && sub == "output"
                 && action == "set"
             {
-                return match crate::cli::output::write_output_entry(output_path, key, value) {
+                return match crate::cli::output::write_output_entry(output_path, key, value).await {
                     Ok(()) => StepRunOutcome::Passed,
                     Err(err) => {
                         let msg = scrub_with_redactor(&runtime.redactor, &err.to_string());
@@ -731,91 +728,4 @@ pub(crate) async fn terminate_child(child: &mut tokio::process::Child, grace: Du
     }
     signal::force_kill_tree(child).await;
     let _ = child.wait().await;
-}
-
-pub(super) async fn read_job_outputs(
-    path: &Path,
-) -> Result<BTreeMap<String, String>, std::io::Error> {
-    let max_bytes = MAX_JOB_OUTPUTS.saturating_mul(MAX_OUTPUT_VALUE_BYTES + 128);
-    let owned_path = path.to_path_buf();
-    let Some(raw) =
-        tokio::task::spawn_blocking(move || read_bounded_regular_file(&owned_path, max_bytes))
-            .await
-            .map_err(std::io::Error::other)??
-    else {
-        return Ok(BTreeMap::new());
-    };
-    let mut outputs = BTreeMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if outputs.len() >= MAX_JOB_OUTPUTS {
-            break;
-        }
-        if let Some((key, value)) = trimmed.split_once('=') {
-            let key = key.trim();
-            let value = value.trim();
-            if !key.is_empty()
-                && key.len() <= 64
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                && value.len() <= MAX_OUTPUT_VALUE_BYTES
-            {
-                outputs.insert(key.to_owned(), value.to_owned());
-            }
-        }
-    }
-    Ok(outputs)
-}
-
-/// Reads `path` into a UTF-8 string without following symlinks, without blocking on FIFOs/devices,
-/// and without allocating more than `max_bytes + 1` bytes. Returns `Ok(None)` when the file
-/// exceeds `max_bytes`.
-fn read_bounded_regular_file(
-    path: &Path,
-    max_bytes: usize,
-) -> Result<Option<String>, std::io::Error> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{FileType, Mode, OFlags, fstat, open};
-
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?;
-        let stat = fstat(&fd).map_err(std::io::Error::from)?;
-        if !FileType::from_raw_mode(stat.st_mode).is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Refusing to read non-regular job output file",
-            ));
-        }
-        std_fs::File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let meta = std_fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Refusing to read symlink or non-regular job output file",
-            ));
-        }
-        std_fs::File::open(path)?
-    };
-
-    let mut bytes = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Ok(None);
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }

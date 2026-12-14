@@ -10,6 +10,7 @@
 mod artifacts;
 mod diagnostics;
 mod job;
+mod output_file;
 mod report;
 mod step;
 #[cfg(test)]
@@ -68,6 +69,7 @@ use self::{
 
 pub(crate) use self::{
     diagnostics::{StepErrorNotes, lock_recover, record_step_error_note, scrub_with_redactor},
+    output_file::append_job_output,
     step::{
         RedactedStdioConfig, StepRunOutcome, attach_redacted_pumps, attach_redacted_stderr_pump,
         build_shell_command, configure_redacted_stdio, terminate_child,
