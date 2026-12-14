@@ -37,6 +37,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{EngineError, validate_safe_rel_path, validate_sha256_hex};
 
+#[doc(hidden)]
+pub use self::services::validate_service_name;
 pub use self::{
     drivers::{ApptainerDriver, MicrosandboxDriver, OciDriver},
     manifest::{
@@ -45,8 +47,8 @@ pub use self::{
         SandboxDriverRequest, SandboxDriverResponse,
     },
     services::{
-        DEFAULT_SERVICE_ENGINE_CLI, PlannedService, ServiceCommandPlan, ServiceContainerSpec,
-        ServiceLifecyclePlan, ServiceReadyCheck, validate_job_services, validate_service_name,
+        PlannedService, ServiceCommandPlan, ServiceContainerSpec, ServiceLifecyclePlan,
+        ServiceReadyCheck, validate_job_services,
     },
 };
 
@@ -58,10 +60,6 @@ pub const CONTAINER_OUTPUT_DIR: &str = "/kat0-out";
 pub const CONTAINER_OUTPUT_FILE: &str = "/kat0-out/output.env";
 /// Container mount point where declared artifacts are staged for host extraction.
 pub const CONTAINER_ARTIFACTS_DIR: &str = "/kat0-artifacts";
-
-/// Well-known OCI-compatible container engine CLIs supported by [`OciDriver`].
-pub const KNOWN_OCI_ENGINE_CLIS: &[&str] =
-    &["podman", "docker", "nerdctl", "finch", "lima-nerdctl"];
 
 const MAX_SANDBOX_CPUS: u16 = 256;
 const MIN_SANDBOX_MEMORY_MB: u64 = 64;
@@ -624,6 +622,7 @@ pub(super) fn validate_mount_context(
 
 /// Validates an OCI container engine CLI executable name (`1..=MAX_SANDBOX_CLI_BYTES`,
 /// `[a-z0-9][a-z0-9._-]*`, no path separators, traversal `..`, or leading `-`).
+#[doc(hidden)]
 pub fn validate_sandbox_cli(raw: &str) -> Result<(), EngineError> {
     if raw.is_empty() || raw.len() > MAX_SANDBOX_CLI_BYTES {
         return Err(EngineError::new(format!(
@@ -715,6 +714,7 @@ pub(super) fn validate_sandbox_image(
 }
 
 /// Validates a sandbox digest string (`sha256:<64 lowercase hex>`) and returns the 64-hex digest.
+#[doc(hidden)]
 pub fn validate_sandbox_digest(raw: &str) -> Result<String, EngineError> {
     if raw.is_empty() || raw.len() > MAX_SANDBOX_DIGEST_BYTES {
         return Err(EngineError::new(format!(

@@ -4,7 +4,8 @@
 //!
 //! Every reader opens the target without following symlinks and without blocking on FIFOs or
 //! special devices (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` regular-file
-//! check on Unix; `symlink_metadata` + `File::metadata` on non-Unix), then caps reads via
+//! check on Unix; `FILE_FLAG_OPEN_REPARSE_POINT` + handle `file_attributes()` check on Windows;
+//! `symlink_metadata` + `File::metadata` on other targets), then caps reads via
 //! `Read::take(max_bytes + 1)` so an adversarial or growing file can never exhaust memory.
 
 use std::{
@@ -37,9 +38,30 @@ pub(crate) fn open_regular_read(path: &Path) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
+/// Opens `path` read-only without following symlinks or reparse points, verifying that the open
+/// handle refers to a regular file.
+#[cfg(windows)]
+pub(crate) fn open_regular_read(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // Win32 `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h) and `FILE_ATTRIBUTE_REPARSE_POINT` (winnt.h).
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+        return Err(non_regular_file_error());
+    }
+    Ok(file)
+}
+
 /// Opens `path` read-only without following symlinks, verifying that the open descriptor is a
 /// regular file.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn open_regular_read(path: &Path) -> io::Result<File> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -237,5 +259,32 @@ mod tests {
         .await
         .expect("bounded reader must not block on a FIFO");
         assert!(fifo_res.is_err(), "FIFO must be rejected");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rejects_windows_reparse_point_when_symlink_privilege_available() {
+        use std::os::windows::fs::symlink_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let real = outside.path().join("secret.txt");
+        std_fs::write(&real, "secret-data").unwrap();
+
+        let link = dir.path().join("link.txt");
+        match symlink_file(&real, &link) {
+            Ok(()) => {
+                let err = read_bounded_regular_utf8(&link, 1024, "Test file")
+                    .expect_err("Windows symlink reparse point must be rejected");
+                assert!(
+                    err.contains("symlink") || err.contains("non-regular"),
+                    "unexpected symlink rejection error: {err}"
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                // Standard Windows accounts without Developer Mode / SeCreateSymbolicLinkPrivilege.
+            }
+            Err(err) => panic!("failed to create Windows test symlink: {err}"),
+        }
     }
 }

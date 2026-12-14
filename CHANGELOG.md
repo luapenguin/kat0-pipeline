@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `kat0-pipeline-store` & `kat0-pipeline` (`server`):
+  - Hardened Windows file opens (`store/src/fs_util.rs`, `server/src/fs_read.rs`, `server/src/exec/output_file.rs`) using `FILE_FLAG_OPEN_REPARSE_POINT` (`0x0020_0000`) and verifying `FILE_ATTRIBUTE_REPARSE_POINT` (`0x0000_0400`) + `Metadata::is_file()` directly on the open handle, eliminating open-time symlink/reparse-point TOCTOU windows on Windows without `unsafe` code.
+
+### Changed
+
+- `kat0-pipeline-store`:
+  - **SQLite schema migration `v6 → v7` (`HISTORY_SCHEMA_VERSION = 7`):** rebuilds `job_runs` (`STRICT`) with `CHECK (origin_kind IN ('static', 'dynamic'))` and cross-column provenance consistency (`static` requires NULL `parent_job_id`/`payload_sha256`; `dynamic` requires both non-NULL), derives all `CHECK (... IN (...))` clauses from shared constants across `migrate_v1`/`migrate_v5`/`migrate_v7`, and collects **all** rows from `PRAGMA foreign_key_check` on failure. Back up `history.db` before upgrading from `0.23.x`: older binaries reject v7 databases via the anti-downgrade guard.
+- **SemVer public API visibility cleanup (planned for `0.24.0`):**
+
+  | Crate | Symbol | Change | Rationale / Replacement |
+  | --- | --- | --- | --- |
+  | `kat0-pipeline-store` | `cas::RunArtifactsManifest` (and root re-export) | `pub` → `pub(crate)` | Internal on-disk CAS index representation; use `LocalCasStore::list_run_artifacts` returning `Vec<ArtifactDescriptor>`. |
+  | `kat0-pipeline-store` | `vault::VaultEnvelope` (and root re-export) | `pub` → `pub(crate)` | Internal on-disk AEAD envelope representation; use `EncryptedVaultProvider`. |
+  | `kat0-pipeline-store` | `vault::decrypt_envelope_json` (and root re-export) | Added `#[doc(hidden)]` | Low-level fuzzing entry point; external callers should use `EncryptedVaultProvider`. |
+  | `kat0-pipeline-engine` | `sandbox::services::DEFAULT_SERVICE_ENGINE_CLI` (and re-exports) | `pub` → private `const` | Internal fallback default used only within `sandbox::services`. |
+  | `kat0-pipeline-engine` | `sandbox::KNOWN_OCI_ENGINE_CLIS` (and root re-export) | Moved to `#[cfg(test)]` in `sandbox::drivers` | Test-only list not used by production code. |
+  | `kat0-pipeline-engine` | `matrix::parse_from_output_ref` (and root re-export) | Added `#[doc(hidden)]` | Internal workflow parser helper exposed for fuzzing (`WorkflowDoc::compile` validates `matrix.from_output`). |
+  | `kat0-pipeline-engine` | `sandbox::{validate_sandbox_cli, validate_sandbox_digest, validate_service_name}` (and re-exports) | Added `#[doc(hidden)]` | Low-level field validators exposed for fuzzing (`SandboxSpec::validate` / `ServiceContainerSpec::validate`). |
+  | `kat0-pipeline-protocol` | `v2::{validate_label, validate_title}` | Added `#[doc(hidden)]` | Low-level field validators exposed for fuzzing (`Definition::validate` / `validate_snapshot` / `validate_attachment`). |
+
 ## [0.23.3] - 2026-12-14
 
 ### Fixed

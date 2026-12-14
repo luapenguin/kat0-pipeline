@@ -34,7 +34,7 @@ use super::{
 
 /// Default OCI engine CLI used for service containers when neither the service nor the job's
 /// `[sandbox]` profile specifies one.
-pub const DEFAULT_SERVICE_ENGINE_CLI: &str = "docker";
+const DEFAULT_SERVICE_ENGINE_CLI: &str = "docker";
 
 const DEFAULT_SERVICE_STARTUP_TIMEOUT_MS: u64 = 30_000;
 const MIN_SERVICE_STARTUP_TIMEOUT_MS: u64 = 100;
@@ -283,6 +283,7 @@ pub fn validate_job_services(
 
 /// Validates a service name (`[a-z0-9][a-z0-9_-]*`, `1..=MAX_ID_BYTES`, safe for both container
 /// DNS aliases and `KAT0_SERVICE_<NAME>_*` environment variables).
+#[doc(hidden)]
 pub fn validate_service_name(name: &str) -> Result<(), EngineError> {
     if name.is_empty() || name.len() > MAX_ID_BYTES {
         return Err(EngineError::new(format!(

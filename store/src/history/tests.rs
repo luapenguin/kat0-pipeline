@@ -668,6 +668,16 @@ fn sql_check_constraints_match_protocol_enum_variants_and_reject_invalid_values(
         );
     }
 
+    let job_runs_ddl = table_ddl("job_runs");
+    assert_eq!(
+        extract_sql_in_literals(
+            &job_runs_ddl,
+            "origin_kind TEXT NOT NULL DEFAULT 'static' CHECK"
+        ),
+        vec!["static".to_owned(), "dynamic".to_owned()],
+        "job_runs.origin_kind CHECK mismatch"
+    );
+
     // Verify SQLite enforces every CHECK constraint at runtime for both valid and invalid literals.
     for (idx, status) in expected_statuses.iter().enumerate() {
         conn.execute(
@@ -1164,8 +1174,8 @@ fn migrates_populated_v5_database_to_v6_preserving_rows_fks_and_optimizing_index
     }
 
     let store = HistoryStore::open(&db_path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 6);
-    assert_eq!(HISTORY_SCHEMA_VERSION, 6);
+    assert_eq!(store.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
+    assert_eq!(HISTORY_SCHEMA_VERSION, 7);
 
     let detail = store.get_run("run-v5-1").unwrap().unwrap();
     assert_eq!(detail.run.status, Status::Passed);
@@ -1824,12 +1834,24 @@ fn corrupted_origin_kind_fails_and_attempt_count_overflow_saturates_to_u16_max()
             .all(|item| item.attempt_count == u16::MAX)
     );
 
-    // Corrupted `origin_kind` / missing dynamic metadata must fail explicitly instead of silently
-    // decoding as `JobOrigin::Static`.
-    raw.execute(
-        "UPDATE job_runs SET origin_kind = 'dynamic', parent_job_id = NULL, payload_sha256 = NULL
-         WHERE run_id = 'run-strict-1'",
-        [],
+    // In v7, SQLite enforces `origin_kind` and dynamic provenance consistency via CHECK constraints.
+    assert!(
+        raw.execute(
+            "UPDATE job_runs SET origin_kind = 'dynamic', parent_job_id = NULL, payload_sha256 = NULL
+             WHERE run_id = 'run-strict-1'",
+            [],
+        )
+        .is_err(),
+        "v7 CHECK constraint must reject dynamic origin_kind with NULL parent_job_id/payload_sha256"
+    );
+
+    // Corrupted `origin_kind` / missing dynamic metadata (bypassing CHECK to simulate external DB
+    // corruption) must still fail explicitly instead of silently decoding as `JobOrigin::Static`.
+    raw.execute_batch(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE job_runs SET origin_kind = 'dynamic', parent_job_id = NULL, payload_sha256 = NULL
+         WHERE run_id = 'run-strict-1';
+         PRAGMA ignore_check_constraints = OFF;",
     )
     .unwrap();
     let err = store.get_run("run-strict-1").unwrap_err();
@@ -1997,4 +2019,194 @@ fn recent_case_observations_separates_cases_test_jobs_without_cases_and_non_test
     let report = analyze_flaky_history(&obs, 10, 0.1, None).unwrap();
     assert_eq!(report.total_cases_analyzed, 3);
     assert_eq!(report.flaky_cases.len(), 2);
+}
+
+#[test]
+fn migrates_populated_v6_database_to_v7_enforcing_origin_check_and_full_fk_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy-v6.db");
+    let payload_sha = "c".repeat(64);
+
+    // 1. Seed a genuine v6 database (without `job_runs.origin_kind` CHECK constraints).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 applied_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE runs (
+                 run_id TEXT PRIMARY KEY,
+                 started_at_ms INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 title TEXT NOT NULL,
+                 description TEXT NOT NULL,
+                 git_sha TEXT,
+                 git_branch TEXT,
+                 trigger TEXT NOT NULL,
+                 snapshot_path TEXT,
+                 parent_run_id TEXT,
+                 cases_total INTEGER NOT NULL,
+                 cases_passed INTEGER NOT NULL,
+                 cases_failed INTEGER NOT NULL,
+                 cases_skipped INTEGER NOT NULL,
+                 cases_cancelled INTEGER NOT NULL,
+                 cases_flaky INTEGER NOT NULL,
+                 retries_total INTEGER NOT NULL,
+                 jobs_skipped INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE job_runs (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 is_test INTEGER NOT NULL CHECK (is_test IN (0, 1)),
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 started_ms INTEGER,
+                 duration_ms INTEGER,
+                 attempt_count INTEGER NOT NULL,
+                 flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
+                 failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
+                 skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+                 origin_kind TEXT NOT NULL DEFAULT 'static',
+                 parent_job_id TEXT,
+                 payload_sha256 TEXT,
+                 PRIMARY KEY (run_id, job_id),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             CREATE TABLE case_runs (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 case_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 started_ms INTEGER,
+                 duration_ms INTEGER,
+                 attempt_count INTEGER NOT NULL,
+                 flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
+                 failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
+                 skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+                 PRIMARY KEY (run_id, job_id, case_id),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             CREATE TABLE run_artifacts (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 sha256 TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 original_rel_path TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 ttl_secs INTEGER,
+                 PRIMARY KEY (run_id, job_id, name),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             CREATE TABLE secret_audit (
+                 id INTEGER PRIMARY KEY,
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 secret_name TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 accessed_at_ms INTEGER NOT NULL,
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             CREATE INDEX idx_runs_started_id ON runs(started_at_ms DESC, run_id DESC);
+             CREATE INDEX idx_runs_status_started ON runs(status, started_at_ms DESC, run_id DESC);
+             CREATE INDEX idx_secret_audit_run ON secret_audit(run_id);
+             INSERT INTO schema_migrations (version, applied_at_ms)
+             VALUES (1, 100), (2, 100), (3, 100), (4, 100), (5, 200), (6, 300);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs (
+                 run_id, started_at_ms, duration_ms, status, title, description,
+                 git_sha, git_branch, trigger, snapshot_path, parent_run_id,
+                 cases_total, cases_passed, cases_failed, cases_skipped, cases_cancelled,
+                 cases_flaky, retries_total, jobs_skipped
+             ) VALUES ('run-v6-1', 3000, 120, 'passed', 'Legacy v6', 'Desc v6',
+                       'deadbeef', 'main', 'exec', NULL, NULL,
+                       0, 0, 0, 0, 0, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO job_runs (
+                 run_id, job_id, title, is_test, status, started_ms, duration_ms,
+                 attempt_count, flaky, failure_kind, skip_reason,
+                 origin_kind, parent_job_id, payload_sha256
+             ) VALUES
+                 ('run-v6-1', 'plan', 'Plan', 0, 'passed', 0, 20, 1, 0, NULL, NULL, 'static', NULL, NULL),
+                 ('run-v6-1', 'shard-1', 'Shard 1', 1, 'passed', 20, 100, 1, 0, NULL, NULL, 'dynamic', 'plan', ?1)",
+            rusqlite::params![&payload_sha],
+        )
+        .unwrap();
+    }
+
+    let store = HistoryStore::open(&db_path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 7);
+    let detail = store.get_run("run-v6-1").unwrap().unwrap();
+    assert_eq!(detail.jobs.len(), 2);
+    assert_eq!(detail.jobs[0].origin, JobOrigin::Static);
+    assert_eq!(
+        detail.jobs[1].origin,
+        JobOrigin::Dynamic {
+            parent_job_id: "plan".into(),
+            payload_sha256: payload_sha.clone(),
+        }
+    );
+
+    // 2. Verify v7 CHECK constraints reject every invalid origin_kind / provenance combination.
+    {
+        let conn = store.lock_conn();
+        for (job_id, kind, parent, sha) in [
+            ("bad-kind", "bogus", None, None),
+            ("static-with-parent", "static", Some("plan"), None),
+            (
+                "static-with-sha",
+                "static",
+                None,
+                Some(payload_sha.as_str()),
+            ),
+            (
+                "dynamic-no-parent",
+                "dynamic",
+                None,
+                Some(payload_sha.as_str()),
+            ),
+            ("dynamic-no-sha", "dynamic", Some("plan"), None),
+        ] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO job_runs (
+                         run_id, job_id, title, is_test, status, attempt_count, flaky,
+                         origin_kind, parent_job_id, payload_sha256
+                     ) VALUES ('run-v6-1', ?1, 'Bad', 1, 'passed', 1, 0, ?2, ?3, ?4)",
+                    rusqlite::params![job_id, kind, parent, sha],
+                )
+                .is_err(),
+                "v7 CHECK must reject {job_id}"
+            );
+        }
+    }
+
+    // 3. Verify `verify_foreign_keys` collects and reports ALL violations across multiple tables.
+    let fk_db = dir.path().join("multi-fk.db");
+    let _fk_store = HistoryStore::open(&fk_db).unwrap();
+    let mut raw = rusqlite::Connection::open(&fk_db).unwrap();
+    raw.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO job_runs (run_id, job_id, title, is_test, status, attempt_count, flaky)
+             VALUES ('missing-run-1', 'orphan-job', 'Orphan', 1, 'passed', 1, 0);
+         INSERT INTO case_runs (run_id, job_id, case_id, title, status, attempt_count, flaky)
+             VALUES ('missing-run-2', 'orphan-job', 'orphan-case', 'Orphan', 'passed', 1, 0);",
+    )
+    .unwrap();
+    let tx = raw.transaction().unwrap();
+    let err = migrations::verify_foreign_keys(&tx, 7)
+        .expect_err("multiple FK violations must fail verification");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("2 violation(s)") && msg.contains("job_runs") && msg.contains("case_runs"),
+        "expected all FK violations in error, got: {msg}"
+    );
 }

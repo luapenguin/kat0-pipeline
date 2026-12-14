@@ -457,6 +457,7 @@ fn span(row: &Row, elapsed: u64) -> Result<Option<(u64, u64)>, WireError> {
 }
 
 /// Validates an identifier length and its associated display title.
+#[doc(hidden)]
 pub fn validate_label(id: &str, text: &str) -> Result<(), WireError> {
     if id.len() > MAX_ID_BYTES {
         return Err(WireError::new(format!(
@@ -467,6 +468,7 @@ pub fn validate_label(id: &str, text: &str) -> Result<(), WireError> {
 }
 
 /// Validates that a display title is non-empty, within [`MAX_TITLE_BYTES`], and free of control characters.
+#[doc(hidden)]
 pub fn validate_title(text: &str) -> Result<(), WireError> {
     if text.trim().is_empty() || text.len() > MAX_TITLE_BYTES || text.chars().any(char::is_control)
     {

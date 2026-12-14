@@ -7,6 +7,13 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::{HISTORY_SCHEMA_VERSION, is_sqlite_busy_or_locked, sql_err, u64_to_i64};
 
+const STATUS_CHECK_VALUES: &str =
+    "'pending', 'running', 'passed', 'failed', 'skipped', 'cancelled'";
+const FAILURE_KIND_CHECK_VALUES: &str = "'startup', 'assertion', 'timeout', 'execution'";
+const SKIP_REASON_CHECK_VALUES: &str =
+    "'condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded'";
+const ORIGIN_KIND_CHECK_VALUES: &str = "'static', 'dynamic'";
+
 pub(super) fn enable_wal_mode(conn: &Connection) -> Result<(), EngineError> {
     const MAX_WAL_ATTEMPTS: u32 = 25;
     for attempt in 0..MAX_WAL_ATTEMPTS {
@@ -159,6 +166,9 @@ fn migrate_in_tx(conn: &mut Connection) -> Result<bool, EngineError> {
     if current < 6 {
         migrate_v6(&tx, applied_at_ms)?;
     }
+    if current < 7 {
+        migrate_v7(&tx, applied_at_ms)?;
+    }
 
     tx.commit()
         .map_err(sql_err("Failed to commit history migrations"))?;
@@ -183,12 +193,12 @@ fn record_migration(
 }
 
 fn migrate_v1(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineError> {
-    tx.execute_batch(
+    let sql = format!(
         "CREATE TABLE IF NOT EXISTS runs (
              run_id TEXT PRIMARY KEY,
              started_at_ms INTEGER NOT NULL,
              duration_ms INTEGER NOT NULL,
-             status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+             status TEXT NOT NULL CHECK (status IN ({STATUS_CHECK_VALUES})),
              title TEXT NOT NULL,
              description TEXT NOT NULL,
              git_sha TEXT,
@@ -213,13 +223,13 @@ fn migrate_v1(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineErro
              job_id TEXT NOT NULL,
              title TEXT NOT NULL,
              is_test INTEGER NOT NULL CHECK (is_test IN (0, 1)),
-             status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+             status TEXT NOT NULL CHECK (status IN ({STATUS_CHECK_VALUES})),
              started_ms INTEGER,
              duration_ms INTEGER,
              attempt_count INTEGER NOT NULL,
              flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
-             failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
-             skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+             failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ({FAILURE_KIND_CHECK_VALUES})),
+             skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ({SKIP_REASON_CHECK_VALUES})),
              PRIMARY KEY (run_id, job_id),
              FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
          );
@@ -229,13 +239,13 @@ fn migrate_v1(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineErro
              job_id TEXT NOT NULL,
              case_id TEXT NOT NULL,
              title TEXT NOT NULL,
-             status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+             status TEXT NOT NULL CHECK (status IN ({STATUS_CHECK_VALUES})),
              started_ms INTEGER,
              duration_ms INTEGER,
              attempt_count INTEGER NOT NULL,
              flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
-             failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
-             skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+             failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ({FAILURE_KIND_CHECK_VALUES})),
+             skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ({SKIP_REASON_CHECK_VALUES})),
              PRIMARY KEY (run_id, job_id, case_id),
              FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
          );
@@ -262,9 +272,10 @@ fn migrate_v1(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineErro
              provider TEXT NOT NULL,
              accessed_at_ms INTEGER NOT NULL,
              FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
-         );",
-    )
-    .map_err(sql_err("Failed to apply history migration v1"))?;
+         );"
+    );
+    tx.execute_batch(&sql)
+        .map_err(sql_err("Failed to apply history migration v1"))?;
     record_migration(tx, 1, applied_at_ms)
 }
 
@@ -290,12 +301,12 @@ fn migrate_v4(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineErro
 }
 
 fn migrate_v5(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineError> {
-    tx.execute_batch(
+    let sql = format!(
         "CREATE TABLE runs_v5 (
              run_id TEXT PRIMARY KEY,
              started_at_ms INTEGER NOT NULL,
              duration_ms INTEGER NOT NULL,
-             status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+             status TEXT NOT NULL CHECK (status IN ({STATUS_CHECK_VALUES})),
              title TEXT NOT NULL,
              description TEXT NOT NULL,
              git_sha TEXT,
@@ -330,13 +341,13 @@ fn migrate_v5(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineErro
              job_id TEXT NOT NULL,
              title TEXT NOT NULL,
              is_test INTEGER NOT NULL CHECK (is_test IN (0, 1)),
-             status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+             status TEXT NOT NULL CHECK (status IN ({STATUS_CHECK_VALUES})),
              started_ms INTEGER,
              duration_ms INTEGER,
              attempt_count INTEGER NOT NULL,
              flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
-             failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
-             skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+             failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ({FAILURE_KIND_CHECK_VALUES})),
+             skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ({SKIP_REASON_CHECK_VALUES})),
              origin_kind TEXT NOT NULL DEFAULT 'static',
              parent_job_id TEXT,
              payload_sha256 TEXT,
@@ -359,13 +370,13 @@ fn migrate_v5(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineErro
              job_id TEXT NOT NULL,
              case_id TEXT NOT NULL,
              title TEXT NOT NULL,
-             status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+             status TEXT NOT NULL CHECK (status IN ({STATUS_CHECK_VALUES})),
              started_ms INTEGER,
              duration_ms INTEGER,
              attempt_count INTEGER NOT NULL,
              flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
-             failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
-             skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+             failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ({FAILURE_KIND_CHECK_VALUES})),
+             skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ({SKIP_REASON_CHECK_VALUES})),
              PRIMARY KEY (run_id, job_id, case_id),
              FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
          ) STRICT;
@@ -430,26 +441,12 @@ fn migrate_v5(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineErro
          CREATE INDEX idx_runs_started ON runs(started_at_ms DESC);
          CREATE INDEX idx_runs_status ON runs(status);
          CREATE INDEX idx_case_runs_lookup ON case_runs(job_id, case_id);
-         CREATE INDEX idx_secret_audit_run ON secret_audit(run_id);",
-    )
-    .map_err(sql_err("Failed to apply history migration v5"))?;
+         CREATE INDEX idx_secret_audit_run ON secret_audit(run_id);"
+    );
+    tx.execute_batch(&sql)
+        .map_err(sql_err("Failed to apply history migration v5"))?;
 
-    let fk_violation: Option<String> = tx
-        .query_row("PRAGMA foreign_key_check", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .map(Some)
-        .or_else(|err| match err {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-        .map_err(sql_err("Failed to verify foreign keys after migration v5"))?;
-    if let Some(table) = fk_violation {
-        return Err(EngineError::new(format!(
-            "Foreign key integrity check failed in table {table:?} during history migration v5"
-        )));
-    }
-
+    verify_foreign_keys(tx, 5)?;
     record_migration(tx, 5, applied_at_ms)
 }
 
@@ -465,4 +462,82 @@ fn migrate_v6(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineErro
     )
     .map_err(sql_err("Failed to apply history migration v6"))?;
     record_migration(tx, 6, applied_at_ms)
+}
+
+fn migrate_v7(tx: &Transaction<'_>, applied_at_ms: i64) -> Result<(), EngineError> {
+    let sql = format!(
+        "CREATE TABLE job_runs_v7 (
+             run_id TEXT NOT NULL,
+             job_id TEXT NOT NULL,
+             title TEXT NOT NULL,
+             is_test INTEGER NOT NULL CHECK (is_test IN (0, 1)),
+             status TEXT NOT NULL CHECK (status IN ({STATUS_CHECK_VALUES})),
+             started_ms INTEGER,
+             duration_ms INTEGER,
+             attempt_count INTEGER NOT NULL,
+             flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
+             failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ({FAILURE_KIND_CHECK_VALUES})),
+             skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ({SKIP_REASON_CHECK_VALUES})),
+             origin_kind TEXT NOT NULL DEFAULT 'static' CHECK (origin_kind IN ({ORIGIN_KIND_CHECK_VALUES})),
+             parent_job_id TEXT,
+             payload_sha256 TEXT,
+             CHECK (
+                 (origin_kind = 'static' AND parent_job_id IS NULL AND payload_sha256 IS NULL)
+                 OR (origin_kind = 'dynamic' AND parent_job_id IS NOT NULL AND payload_sha256 IS NOT NULL)
+             ),
+             PRIMARY KEY (run_id, job_id),
+             FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+         ) STRICT;
+         INSERT INTO job_runs_v7 (
+             run_id, job_id, title, is_test, status, started_ms, duration_ms,
+             attempt_count, flaky, failure_kind, skip_reason,
+             origin_kind, parent_job_id, payload_sha256
+         )
+         SELECT
+             run_id, job_id, title, is_test, status, started_ms, duration_ms,
+             attempt_count, flaky, failure_kind, skip_reason,
+             origin_kind, parent_job_id, payload_sha256
+         FROM job_runs;
+
+         DROP TABLE job_runs;
+         ALTER TABLE job_runs_v7 RENAME TO job_runs;"
+    );
+    tx.execute_batch(&sql)
+        .map_err(sql_err("Failed to apply history migration v7"))?;
+
+    verify_foreign_keys(tx, 7)?;
+    record_migration(tx, 7, applied_at_ms)
+}
+
+pub(super) fn verify_foreign_keys(tx: &Transaction<'_>, version: u32) -> Result<(), EngineError> {
+    let mut stmt = tx
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(sql_err("Failed to prepare foreign key check"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let table: String = row.get(0)?;
+            let rowid: Option<i64> = row.get(1)?;
+            let parent: String = row.get(2)?;
+            let fkid: i64 = row.get(3)?;
+            Ok((table, rowid, parent, fkid))
+        })
+        .map_err(sql_err("Failed to verify foreign keys during migration"))?;
+
+    let mut violations = Vec::new();
+    for row in rows {
+        let (table, rowid, parent, fkid) =
+            row.map_err(sql_err("Failed to decode foreign key violation row"))?;
+        let rowid_display = rowid.map_or_else(|| "NULL".to_owned(), |id| id.to_string());
+        violations.push(format!(
+            "{table}(rowid={rowid_display}, parent={parent}, fkid={fkid})"
+        ));
+    }
+    if !violations.is_empty() {
+        return Err(EngineError::new(format!(
+            "Foreign key integrity check failed during history migration v{version} ({} violation(s)): {}",
+            violations.len(),
+            violations.join("; ")
+        )));
+    }
+    Ok(())
 }

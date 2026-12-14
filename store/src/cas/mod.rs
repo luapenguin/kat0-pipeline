@@ -37,14 +37,14 @@ struct CasLockGuard<'a> {
 /// On-disk per-run manifest mapping logical `(job_id, name)` entries to SHA-256 blobs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RunArtifactsManifest {
+pub(crate) struct RunArtifactsManifest {
     /// Must equal [`RUN_ARTIFACTS_MANIFEST_SCHEMA_VERSION`].
-    pub schema_version: u32,
+    pub(crate) schema_version: u32,
     /// Run identifier owning these artifacts.
-    pub run_id: String,
+    pub(crate) run_id: String,
     /// Uploaded artifacts recorded for this run.
     #[serde(default)]
-    pub artifacts: Vec<ArtifactDescriptor>,
+    pub(crate) artifacts: Vec<ArtifactDescriptor>,
 }
 
 /// Content-addressed local artifact store implementing [`ArtifactStore`].
