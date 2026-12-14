@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.2] - 2026-12-14
+
+### Security
+
+- Reject symlinks and non-regular files during artifact I/O and server-side file verification, and require download filenames to match the active run.
+- Validate CAS manifests before mutation and confine history snapshot cleanup to trusted roots, reporting skipped files.
+
+### Fixed
+
+- Allow history reads from existing WAL databases while a writer is active.
+- Coordinate CAS instances with file locks and prune stale staging blobs without disrupting active uploads.
+- Handle live snapshot encoding failures without panicking, strip fragments from HTTP adapter URLs, and surface clearer, redacted startup diagnostics.
+
+### Changed
+
+- Split the CAS implementation into focused modules for blob storage, manifests, pruning, and workspace transfers.
+
 ## [0.23.1] - 2026-12-14
 
 ### Security
