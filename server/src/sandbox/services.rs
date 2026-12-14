@@ -131,9 +131,12 @@ impl Drop for ActiveJobServices {
         if self.cleaned_up {
             return;
         }
-        // Synchronous safety-net teardown when an async task is aborted or dropped before
-        // `shutdown().await` ran, bounded by `DROP_TEARDOWN_BUDGET` per command so a stuck OCI
-        // daemon can never hang `Drop` indefinitely.
+        // Intentionally bounded synchronous safety-net teardown (`DROP_TEARDOWN_BUDGET` per
+        // command, max ~2s each): only reached if an async task is cancelled/dropped before
+        // `shutdown().await` ran (normal completion always awaits `shutdown().await`, making
+        // `Drop` a no-op). Because Rust's `Drop` cannot be `async` and orphaned containers must
+        // not outlive aborted jobs, we kill+remove synchronously with a strict per-command wall
+        // budget so a stuck OCI daemon can never hang the runtime indefinitely.
         for cmd_plan in self.teardown_commands.iter().rev() {
             let program = self.resolve_program(&cmd_plan.program);
             if let [cmd, flag, container] = cmd_plan.args.as_slice()

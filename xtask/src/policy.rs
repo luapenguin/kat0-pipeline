@@ -51,7 +51,7 @@ struct MetadataDependency {
 }
 
 /// Runs all workspace policy fitness checks (SPDX headers + crate dependency boundaries).
-pub fn verify(root: &Path) -> TaskResult {
+pub(crate) fn verify(root: &Path) -> TaskResult {
     let checked_files = verify_spdx_headers(root)?;
     let checked_crates = verify_crate_boundaries(root)?;
     println!(
@@ -61,7 +61,7 @@ pub fn verify(root: &Path) -> TaskResult {
 }
 
 /// Verifies that every `.rs` file under the workspace source roots starts with [`SPDX_HEADER`].
-pub fn verify_spdx_headers(root: &Path) -> TaskResult<usize> {
+pub(crate) fn verify_spdx_headers(root: &Path) -> TaskResult<usize> {
     let mut violations = Vec::new();
     let mut checked = 0usize;
 
@@ -123,7 +123,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> TaskResult {
 }
 
 /// Queries `cargo metadata --locked --no-deps --format-version 1` and enforces crate layer rules.
-pub fn verify_crate_boundaries(root: &Path) -> TaskResult<usize> {
+pub(crate) fn verify_crate_boundaries(root: &Path) -> TaskResult<usize> {
     let output = Command::new("cargo")
         .current_dir(root)
         .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])

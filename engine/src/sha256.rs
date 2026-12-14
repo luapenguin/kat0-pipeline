@@ -5,8 +5,6 @@
 
 use std::fmt::Write as _;
 
-use zeroize::Zeroize as _;
-
 const INITIAL_HASH: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -196,66 +194,6 @@ pub fn hex_prefix(data: &[u8], byte_count: usize) -> String {
     out
 }
 
-/// Computes RFC 2104 HMAC-SHA256 over `data` with `key`.
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = digest(key);
-        if let Some(dst) = key_block.get_mut(..32) {
-            dst.copy_from_slice(&hashed);
-        }
-    } else if let Some(dst) = key_block.get_mut(..key.len()) {
-        dst.copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for ((ip, op), &kb) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter()) {
-        *ip ^= kb;
-        *op ^= kb;
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    inner.update(data);
-    let mut inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_hash);
-    let result = outer.finalize();
-
-    key_block.zeroize();
-    ipad.zeroize();
-    opad.zeroize();
-    inner_hash.zeroize();
-    result
-}
-
-/// Derives a 32-byte key using RFC 2898 PBKDF2-HMAC-SHA256 (`iterations >= 1`).
-#[deprecated(
-    since = "0.22.0",
-    note = "use the `pbkdf2` crate directly; retained as a legacy compatibility oracle"
-)]
-pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let rounds = iterations.max(1);
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1u32.to_be_bytes());
-
-    let mut u = hmac_sha256(password, &salt_block);
-    let mut out = u;
-    for _ in 1..rounds {
-        u = hmac_sha256(password, &u);
-        for (acc, byte) in out.iter_mut().zip(u.iter()) {
-            *acc ^= *byte;
-        }
-    }
-    salt_block.zeroize();
-    u.zeroize();
-    out
-}
-
 /// Constant-time byte-slice equality comparison (returns `false` when lengths differ).
 pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -265,7 +203,7 @@ pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
     for (&a, &b) in left.iter().zip(right.iter()) {
         diff |= a ^ b;
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
@@ -337,8 +275,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn matches_rfc_4231_hmac_and_rfc_6070_pbkdf2_vectors() {
+    fn streaming_sha256_long_vector_and_ct_eq() {
         fn to_hex(bytes: &[u8]) -> String {
             let mut s = String::with_capacity(bytes.len() * 2);
             for b in bytes {
@@ -347,30 +284,12 @@ mod tests {
             s
         }
 
-        // RFC 4231 Test Case 2 ("Jefe" / "what do ya want for nothing?")
-        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        assert_eq!(
-            to_hex(&mac),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-
-        // RFC 6070 / RFC 7914 PBKDF2-HMAC-SHA256 vector ("password", "salt", c = 1, dkLen = 32)
-        let dk1 = pbkdf2_hmac_sha256(b"password", b"salt", 1);
-        assert_eq!(
-            to_hex(&dk1),
-            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
-        );
-
-        // c = 2
-        let dk2 = pbkdf2_hmac_sha256(b"password", b"salt", 2);
-        assert_eq!(
-            to_hex(&dk2),
-            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
-        );
-
-        assert!(ct_eq(&dk1, &dk1));
-        assert!(!ct_eq(&dk1, &dk2));
-        assert!(!ct_eq(&dk1[..16], &dk1));
+        let left = digest(b"alpha");
+        let right = digest(b"beta");
+        assert!(ct_eq(&left, &left));
+        assert!(!ct_eq(&left, &right));
+        assert!(!ct_eq(&left[..16], &left));
+        assert!(ct_eq(&[], &[]));
 
         // Streaming Sha256 matches one-shot digest across arbitrary chunk boundaries.
         let payload = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq-extra-payload-for-multi-block-streaming-sha256";

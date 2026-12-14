@@ -23,7 +23,6 @@ pub use config::{
     ReleaseKat0Source, ReleaseKat0Verify, ReleaseSupplyChainConfig, ReleaseTargetSpec,
     ReleaseWorkflowsConfig, WorkflowCiConfig, validate_target_triple,
 };
-pub use github::actions_pins;
 
 use crate::{
     EngineError, SandboxSpec, ShardStrategy, WorkflowDoc, validate_safe_rel_path,

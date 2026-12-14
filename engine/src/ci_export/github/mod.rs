@@ -3,6 +3,6 @@
 //! GitHub Actions CI (`export-ci --github`), release (`export-release --github`), and SHA-1
 //! action pinning components.
 
-pub mod actions_pins;
+pub(crate) mod actions_pins;
 pub(super) mod ci;
 pub(super) mod release;

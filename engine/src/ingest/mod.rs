@@ -208,10 +208,14 @@ struct NormalizedSuite {
     cases: Vec<NormalizedCase>,
 }
 
-fn build_v3_events(
-    suites: Vec<ParsedSuite>,
-    options: &IngestOptions,
-) -> Result<IngestedRun, EngineError> {
+struct NormalizedIngestSuites {
+    jobs: Vec<Job>,
+    suites: Vec<NormalizedSuite>,
+    total_cases: usize,
+    total_steps: usize,
+}
+
+fn normalize_suites(suites: Vec<ParsedSuite>) -> Result<NormalizedIngestSuites, EngineError> {
     if suites.len() > MAX_JOBS {
         return Err(EngineError::new(format!(
             "Ingest report contains {} suites (maximum {MAX_JOBS} jobs)",
@@ -308,6 +312,176 @@ fn build_v3_events(
         });
     }
 
+    Ok(NormalizedIngestSuites {
+        jobs,
+        suites: normalized_suites,
+        total_cases,
+        total_steps,
+    })
+}
+
+fn emit_case_steps(
+    job_id: &str,
+    case_id: &str,
+    steps: Vec<(String, ParsedStep)>,
+    clock_ms: &mut u64,
+    events: &mut Vec<Event>,
+) {
+    for (step_id, step) in steps {
+        if step.status == TerminalStatus::Skipped {
+            events.push(Event::StepFinished {
+                job_id: job_id.to_owned(),
+                case_id: Some(case_id.to_owned()),
+                step_id,
+                status: TerminalStatus::Skipped,
+                at_ms: *clock_ms,
+                kind: None,
+                reason: step.skip_reason.or(Some(SkipReason::Filtered)),
+            });
+            continue;
+        }
+        events.push(Event::StepStarted {
+            job_id: job_id.to_owned(),
+            case_id: Some(case_id.to_owned()),
+            step_id: step_id.clone(),
+            title: None,
+            at_ms: *clock_ms,
+            attempt: None,
+        });
+        *clock_ms = clock_ms.saturating_add(step.duration_ms);
+        events.push(Event::StepFinished {
+            job_id: job_id.to_owned(),
+            case_id: Some(case_id.to_owned()),
+            step_id,
+            status: step.status,
+            at_ms: *clock_ms,
+            kind: (step.status == TerminalStatus::Failed)
+                .then(|| step.failure_kind.unwrap_or(FailureKind::Execution)),
+            reason: None,
+        });
+    }
+}
+
+fn emit_suite_events(
+    suite: NormalizedSuite,
+    clock_ms: &mut u64,
+    any_failed: &mut bool,
+    case_meta: &mut BTreeMap<(String, String), StepFailureMetadata>,
+    events: &mut Vec<Event>,
+) {
+    let NormalizedSuite { job_id, cases } = suite;
+    let all_skipped = !cases.is_empty()
+        && cases
+            .iter()
+            .all(|nc| nc.case.status == TerminalStatus::Skipped);
+    if all_skipped {
+        events.push(Event::JobFinished {
+            job_id,
+            status: TerminalStatus::Skipped,
+            at_ms: *clock_ms,
+            kind: None,
+            reason: Some(SkipReason::Filtered),
+        });
+        return;
+    }
+
+    events.push(Event::JobStarted {
+        job_id: job_id.clone(),
+        at_ms: *clock_ms,
+        attempt: None,
+    });
+
+    let mut job_failed_kind: Option<FailureKind> = None;
+    for NormalizedCase {
+        id: case_id,
+        case,
+        steps,
+    } in cases
+    {
+        if case.status == TerminalStatus::Skipped {
+            events.push(Event::CaseFinished {
+                job_id: job_id.clone(),
+                case_id,
+                status: TerminalStatus::Skipped,
+                at_ms: *clock_ms,
+                kind: None,
+                reason: case.skip_reason.or(Some(SkipReason::Filtered)),
+            });
+            continue;
+        }
+
+        events.push(Event::CaseStarted {
+            job_id: job_id.clone(),
+            case_id: case_id.clone(),
+            title: None,
+            at_ms: *clock_ms,
+            attempt: None,
+        });
+
+        if steps.is_empty() {
+            *clock_ms = clock_ms.saturating_add(case.duration_ms);
+        } else {
+            emit_case_steps(&job_id, &case_id, steps, clock_ms, events);
+        }
+
+        if case.status == TerminalStatus::Failed {
+            *any_failed = true;
+            let kind = case.failure_kind.unwrap_or(FailureKind::Assertion);
+            job_failed_kind.get_or_insert(kind);
+            if case.error_excerpt.is_some() || case.source_location.is_some() {
+                case_meta.insert(
+                    (job_id.clone(), case_id.clone()),
+                    StepFailureMetadata {
+                        error_excerpt: case.error_excerpt,
+                        source_location: case.source_location,
+                        ..StepFailureMetadata::default()
+                    },
+                );
+            }
+            events.push(Event::CaseFinished {
+                job_id: job_id.clone(),
+                case_id,
+                status: TerminalStatus::Failed,
+                at_ms: *clock_ms,
+                kind: Some(kind),
+                reason: None,
+            });
+        } else {
+            events.push(Event::CaseFinished {
+                job_id: job_id.clone(),
+                case_id,
+                status: TerminalStatus::Passed,
+                at_ms: *clock_ms,
+                kind: None,
+                reason: None,
+            });
+        }
+    }
+
+    let (job_status, job_kind) = match job_failed_kind {
+        Some(kind) => (TerminalStatus::Failed, Some(kind)),
+        None => (TerminalStatus::Passed, None),
+    };
+    events.push(Event::JobFinished {
+        job_id,
+        status: job_status,
+        at_ms: *clock_ms,
+        kind: job_kind,
+        reason: None,
+    });
+}
+
+fn build_v3_events(
+    suites: Vec<ParsedSuite>,
+    options: &IngestOptions,
+) -> Result<IngestedRun, EngineError> {
+    let NormalizedIngestSuites {
+        jobs,
+        suites: normalized_suites,
+        total_cases,
+        total_steps,
+    } = normalize_suites(suites)?;
+
     let definition = Definition {
         title: sanitize_bounded_text(
             &options.pipeline_title,
@@ -339,138 +513,14 @@ fn build_v3_events(
     let mut any_failed = false;
     let mut case_meta: BTreeMap<(String, String), StepFailureMetadata> = BTreeMap::new();
 
-    for NormalizedSuite { job_id, cases } in normalized_suites {
-        let all_skipped = !cases.is_empty()
-            && cases
-                .iter()
-                .all(|nc| nc.case.status == TerminalStatus::Skipped);
-        if all_skipped {
-            events.push(Event::JobFinished {
-                job_id,
-                status: TerminalStatus::Skipped,
-                at_ms: clock_ms,
-                kind: None,
-                reason: Some(SkipReason::Filtered),
-            });
-            continue;
-        }
-
-        events.push(Event::JobStarted {
-            job_id: job_id.clone(),
-            at_ms: clock_ms,
-            attempt: None,
-        });
-
-        let mut job_failed_kind: Option<FailureKind> = None;
-        for NormalizedCase {
-            id: case_id,
-            case,
-            steps,
-        } in cases
-        {
-            if case.status == TerminalStatus::Skipped {
-                events.push(Event::CaseFinished {
-                    job_id: job_id.clone(),
-                    case_id,
-                    status: TerminalStatus::Skipped,
-                    at_ms: clock_ms,
-                    kind: None,
-                    reason: case.skip_reason.or(Some(SkipReason::Filtered)),
-                });
-                continue;
-            }
-
-            events.push(Event::CaseStarted {
-                job_id: job_id.clone(),
-                case_id: case_id.clone(),
-                title: None,
-                at_ms: clock_ms,
-                attempt: None,
-            });
-
-            if steps.is_empty() {
-                clock_ms = clock_ms.saturating_add(case.duration_ms);
-            } else {
-                for (step_id, step) in steps {
-                    if step.status == TerminalStatus::Skipped {
-                        events.push(Event::StepFinished {
-                            job_id: job_id.clone(),
-                            case_id: Some(case_id.clone()),
-                            step_id,
-                            status: TerminalStatus::Skipped,
-                            at_ms: clock_ms,
-                            kind: None,
-                            reason: step.skip_reason.or(Some(SkipReason::Filtered)),
-                        });
-                        continue;
-                    }
-                    events.push(Event::StepStarted {
-                        job_id: job_id.clone(),
-                        case_id: Some(case_id.clone()),
-                        step_id: step_id.clone(),
-                        title: None,
-                        at_ms: clock_ms,
-                        attempt: None,
-                    });
-                    clock_ms = clock_ms.saturating_add(step.duration_ms);
-                    events.push(Event::StepFinished {
-                        job_id: job_id.clone(),
-                        case_id: Some(case_id.clone()),
-                        step_id,
-                        status: step.status,
-                        at_ms: clock_ms,
-                        kind: (step.status == TerminalStatus::Failed)
-                            .then(|| step.failure_kind.unwrap_or(FailureKind::Execution)),
-                        reason: None,
-                    });
-                }
-            }
-
-            if case.status == TerminalStatus::Failed {
-                any_failed = true;
-                let kind = case.failure_kind.unwrap_or(FailureKind::Assertion);
-                job_failed_kind.get_or_insert(kind);
-                if case.error_excerpt.is_some() || case.source_location.is_some() {
-                    case_meta.insert(
-                        (job_id.clone(), case_id.clone()),
-                        StepFailureMetadata {
-                            error_excerpt: case.error_excerpt,
-                            source_location: case.source_location,
-                            ..StepFailureMetadata::default()
-                        },
-                    );
-                }
-                events.push(Event::CaseFinished {
-                    job_id: job_id.clone(),
-                    case_id,
-                    status: TerminalStatus::Failed,
-                    at_ms: clock_ms,
-                    kind: Some(kind),
-                    reason: None,
-                });
-            } else {
-                events.push(Event::CaseFinished {
-                    job_id: job_id.clone(),
-                    case_id,
-                    status: TerminalStatus::Passed,
-                    at_ms: clock_ms,
-                    kind: None,
-                    reason: None,
-                });
-            }
-        }
-
-        let (job_status, job_kind) = match job_failed_kind {
-            Some(kind) => (TerminalStatus::Failed, Some(kind)),
-            None => (TerminalStatus::Passed, None),
-        };
-        events.push(Event::JobFinished {
-            job_id,
-            status: job_status,
-            at_ms: clock_ms,
-            kind: job_kind,
-            reason: None,
-        });
+    for suite in normalized_suites {
+        emit_suite_events(
+            suite,
+            &mut clock_ms,
+            &mut any_failed,
+            &mut case_meta,
+            &mut events,
+        );
     }
 
     events.push(Event::RunFinished {

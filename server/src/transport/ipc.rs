@@ -259,20 +259,32 @@ mod transport {
                     }
                 }
                 // Drain any connections already queued in the kernel accept backlog before shutdown
-                // so fast-exiting producers never lose their events.
-                if let Ok(std_listener) = listener.into_std() {
-                    let _ = std_listener.set_nonblocking(true);
-                    while let Ok((std_stream, _)) = std_listener.accept() {
-                        if std_stream.set_nonblocking(true).is_ok()
-                            && let Ok(stream) = UnixStream::from_std(std_stream)
-                        {
-                            accept_unix_client(stream, expected_uid, &permits, &tx, &mut readers)
-                                .await;
+                // (bounded by `MAX_IPC_CONNECTIONS` and `DRAIN_TIMEOUT`) so fast-exiting producers
+                // never lose their events while a connection flood cannot stall teardown.
+                let _ = timeout(DRAIN_TIMEOUT, async {
+                    if let Ok(std_listener) = listener.into_std() {
+                        let _ = std_listener.set_nonblocking(true);
+                        for _ in 0..MAX_IPC_CONNECTIONS {
+                            match std_listener.accept() {
+                                Ok((std_stream, _)) => {
+                                    if std_stream.set_nonblocking(true).is_ok()
+                                        && let Ok(stream) = UnixStream::from_std(std_stream)
+                                    {
+                                        accept_unix_client(
+                                            stream,
+                                            expected_uid,
+                                            &permits,
+                                            &tx,
+                                            &mut readers,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
                         }
                     }
-                }
-                // Drain active connections briefly so in-flight terminal events are not dropped.
-                let _ = timeout(DRAIN_TIMEOUT, async {
+                    // Drain active connections briefly so in-flight terminal events are not dropped.
                     while readers.join_next().await.is_some() {}
                 })
                 .await;
@@ -407,6 +419,26 @@ mod transport {
 
             drop(active);
             socket.close().await;
+        }
+
+        #[tokio::test]
+        async fn close_bounds_backlog_drain_even_when_many_clients_connect() {
+            let (socket, rx) = EventSocket::bind().unwrap();
+            let sock_path = socket.path().to_owned();
+
+            // Queue more than MAX_IPC_CONNECTIONS connections and immediately close; shutdown
+            // must complete promptly inside DRAIN_TIMEOUT without hanging.
+            let mut queued = Vec::new();
+            for _ in 0..(MAX_IPC_CONNECTIONS + 8) {
+                if let Ok(stream) = UnixStream::connect(&sock_path).await {
+                    queued.push(stream);
+                }
+            }
+            let close_result =
+                tokio::time::timeout(std::time::Duration::from_secs(3), socket.close()).await;
+            assert!(close_result.is_ok(), "IPC socket close must stay bounded");
+            drop(queued);
+            drop(rx);
         }
     }
 }

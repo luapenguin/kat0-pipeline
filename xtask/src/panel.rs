@@ -75,7 +75,8 @@ impl BuiltAssets {
     }
 }
 
-pub fn build_and_stage() -> TaskResult {
+/// Builds the Leptos CSR WASM panel with reproducible rustflags and stages assets into `server/assets/`.
+pub(crate) fn build_and_stage() -> TaskResult {
     let root = workspace_root();
     let built = build_frontend(&root)?;
     check_size_budget(built.total_bytes())?;
@@ -106,7 +107,8 @@ pub fn build_and_stage() -> TaskResult {
     Ok(())
 }
 
-pub fn verify(rebuild: bool) -> TaskResult {
+/// Verifies `server/assets/manifest.json` against disk and optionally confirms byte-identical rebuilds.
+pub(crate) fn verify(rebuild: bool) -> TaskResult {
     let root = workspace_root();
     let assets_dir = server_assets_dir(&root);
     let manifest_bytes = fs::read(assets_dir.join(MANIFEST_FILE)).map_err(|error| {
@@ -346,6 +348,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> TaskResult {
         .prefix(".asset-")
         .tempfile_in(parent)?;
     staged.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
     staged.as_file().sync_all()?;
     staged.persist(path).map_err(|error| error.error)?;
     Ok(())
@@ -509,5 +518,17 @@ mod tests {
             "assets": [{"file": "panel.js", "bytes": 1, "sha256": "00", "unexpected": 1}]
         }"#;
         assert!(serde_json::from_str::<AssetManifest>(unknown_entry_field).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_sets_world_readable_0644_permissions_on_unix() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("panel.wasm");
+        write_atomic(&target, b"\0asm").unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
 }

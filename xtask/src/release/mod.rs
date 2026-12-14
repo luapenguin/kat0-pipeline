@@ -40,7 +40,7 @@ Usage:
 
 /// Parsed subcommand for `xtask release`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReleaseAction {
+pub(crate) enum ReleaseAction {
     Clean { include_runs: bool },
     ValidateVersion,
     ToolVersions,
@@ -58,7 +58,7 @@ pub enum ReleaseAction {
 }
 
 /// Parses arguments passed after `release`.
-pub fn parse_args(args: &[&str]) -> ReleaseResult<ReleaseAction> {
+pub(crate) fn parse_args(args: &[&str]) -> ReleaseResult<ReleaseAction> {
     match args {
         ["clean"] => Ok(ReleaseAction::Clean {
             include_runs: false,
@@ -83,7 +83,7 @@ pub fn parse_args(args: &[&str]) -> ReleaseResult<ReleaseAction> {
 }
 
 /// Executes the parsed `release` subcommand against the workspace root.
-pub fn execute(action: ReleaseAction) -> ReleaseResult {
+pub(crate) fn execute(action: ReleaseAction) -> ReleaseResult {
     let paths = ReleasePaths::from_workspace();
     match action {
         ReleaseAction::Clean { include_runs } => clean::run(&paths, include_runs),

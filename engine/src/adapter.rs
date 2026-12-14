@@ -449,7 +449,7 @@ impl AdapterResponse {
 }
 
 /// Returns the manifest for the built-in `exec` process adapter.
-pub fn builtin_exec_manifest() -> AdapterManifest {
+pub(crate) fn builtin_exec_manifest() -> AdapterManifest {
     AdapterManifest {
         schema_version: ADAPTER_MANIFEST_SCHEMA_VERSION,
         name: "exec".to_owned(),
@@ -474,7 +474,7 @@ pub fn builtin_exec_manifest() -> AdapterManifest {
 }
 
 /// Returns the manifest for the built-in `ndjson` IPC producer adapter.
-pub fn builtin_ndjson_manifest() -> AdapterManifest {
+pub(crate) fn builtin_ndjson_manifest() -> AdapterManifest {
     AdapterManifest {
         schema_version: ADAPTER_MANIFEST_SCHEMA_VERSION,
         name: "ndjson".to_owned(),
@@ -500,7 +500,7 @@ pub fn builtin_ndjson_manifest() -> AdapterManifest {
 }
 
 /// Returns the manifest for the built-in `http` probe/healthcheck adapter.
-pub fn builtin_http_manifest() -> AdapterManifest {
+pub(crate) fn builtin_http_manifest() -> AdapterManifest {
     AdapterManifest {
         schema_version: ADAPTER_MANIFEST_SCHEMA_VERSION,
         name: "http".to_owned(),

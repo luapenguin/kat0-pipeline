@@ -22,19 +22,27 @@ pub(super) struct ClassifyRuleInput<'a> {
     pub(super) current_git_sha: Option<&'a str>,
 }
 
-pub(super) fn classify_rule(
-    input: &ClassifyRuleInput<'_>,
-) -> (&'static str, FailureOrigin, String, String, Vec<String>) {
+type ClassifiedRule = (&'static str, FailureOrigin, String, String, Vec<String>);
+
+pub(super) fn classify_rule(input: &ClassifyRuleInput<'_>) -> ClassifiedRule {
+    if let Some(env_rule) = classify_environment_rule(input) {
+        return env_rule;
+    }
+    if let Some(lifecycle_rule) = classify_timeout_or_startup(input) {
+        return lifecycle_rule;
+    }
+    classify_history_backed_failure(input)
+}
+
+fn classify_environment_rule(input: &ClassifyRuleInput<'_>) -> Option<ClassifiedRule> {
     let ClassifyRuleInput {
         label,
         kind,
         meta,
-        history,
         excerpt_lower,
-        snapshot,
-        job_id,
-        current_git_sha,
+        ..
     } = *input;
+
     // 1. Port / address already in use.
     if contains_any(
         excerpt_lower,
@@ -45,7 +53,7 @@ pub(super) fn classify_rule(
             "only one usage of each socket address",
         ],
     ) {
-        return (
+        return Some((
             "port_in_use",
             FailureOrigin::EnvironmentIssue,
             format!("{label} failed because a network port is already bound"),
@@ -59,7 +67,7 @@ pub(super) fn classify_rule(
                 "Run the job inside an isolated `[sandbox]` profile with its own network namespace."
                     .to_owned(),
             ],
-        );
+        ));
     }
 
     // 2. SHA-256 / lockfile / digest verification mismatch.
@@ -75,7 +83,7 @@ pub(super) fn classify_rule(
             "workflows.lock",
         ],
     ) {
-        return (
+        return Some((
             "digest_mismatch",
             FailureOrigin::EnvironmentIssue,
             format!("{label} failed SHA-256 or lockfile integrity verification"),
@@ -89,7 +97,7 @@ pub(super) fn classify_rule(
                 "Run `kat0-pipeline check --strict-digests` locally before pushing to CI."
                     .to_owned(),
             ],
-        );
+        ));
     }
 
     // 3. Sandbox runtime / container / microVM failure.
@@ -116,7 +124,7 @@ pub(super) fn classify_rule(
             ],
         )
     {
-        return (
+        return Some((
             "sandbox_runtime_error",
             FailureOrigin::EnvironmentIssue,
             format!("{label} failed inside the configured sandbox runtime"),
@@ -130,22 +138,25 @@ pub(super) fn classify_rule(
                 "If `/dev/kvm` is unavailable on this runner, use standard rootless Podman/Docker or `oci_runtime = \"runsc\"`."
                     .to_owned(),
             ],
-        );
+        ));
     }
 
-    // 4. Non-portable native shell construct (cross-referencing Etapa 9 portability linter).
+    // 4. Non-portable native shell construct (cross-referencing portability linter).
     if let Some(issue) = meta.and_then(|m| m.portability_issue.as_ref()) {
-        return (
+        return Some((
             "non_portable_shell",
             FailureOrigin::EnvironmentIssue,
-            format!("{label} failed with a non-portable native shell step ({})", issue.code),
+            format!(
+                "{label} failed with a non-portable native shell step ({})",
+                issue.code
+            ),
             issue.message.clone(),
             vec![
                 issue.suggestion.clone(),
                 "Run `kat0-pipeline check --strict-portable` locally to catch OS-specific shell syntax before CI."
                     .to_owned(),
             ],
-        );
+        ));
     }
     if contains_any(
         excerpt_lower,
@@ -155,7 +166,7 @@ pub(super) fn classify_rule(
             "was unexpected at this time",
         ],
     ) {
-        return (
+        return Some((
             "non_portable_shell",
             FailureOrigin::EnvironmentIssue,
             format!("{label} failed due to OS-specific shell syntax"),
@@ -168,7 +179,7 @@ pub(super) fn classify_rule(
                     .to_owned(),
                 "Run `kat0-pipeline check --strict-portable` locally before pushing.".to_owned(),
             ],
-        );
+        ));
     }
 
     // 5. Missing binary / command not found.
@@ -187,7 +198,7 @@ pub(super) fn classify_rule(
             .and_then(|m| m.command_label.as_deref())
             .map(|cmd| format!(" (`{cmd}`)"))
             .unwrap_or_default();
-        return (
+        return Some((
             "missing_binary",
             FailureOrigin::EnvironmentIssue,
             format!("{label} failed because a required executable or file was not found{cmd_hint}"),
@@ -199,8 +210,16 @@ pub(super) fn classify_rule(
                 "Pin the toolchain inside a `[sandbox]` OCI image so tool availability never drifts."
                     .to_owned(),
             ],
-        );
+        ));
     }
+
+    None
+}
+
+fn classify_timeout_or_startup(input: &ClassifyRuleInput<'_>) -> Option<ClassifiedRule> {
+    let ClassifyRuleInput {
+        label, kind, meta, ..
+    } = *input;
 
     // 6. Timeout exceeded.
     if kind == FailureKind::Timeout {
@@ -208,7 +227,7 @@ pub(super) fn classify_rule(
             .and_then(|m| m.timeout_ms)
             .map(|ms| format!(" ({ms} ms limit)"))
             .unwrap_or_default();
-        return (
+        return Some((
             "step_timeout",
             FailureOrigin::EnvironmentIssue,
             format!("{label} exceeded its execution timeout{limit_note}"),
@@ -222,12 +241,12 @@ pub(super) fn classify_rule(
                 "If the workload legitimately needs longer, raise `timeout_ms` on the step or workflow."
                     .to_owned(),
             ],
-        );
+        ));
     }
 
     // 7. Generic startup / environment setup failure.
     if kind == FailureKind::Startup {
-        return (
+        return Some((
             "startup_failure",
             FailureOrigin::EnvironmentIssue,
             format!("{label} failed during environment or process startup"),
@@ -239,10 +258,23 @@ pub(super) fn classify_rule(
                 "Run `kat0-pipeline check --strict-digests` to validate workflow and adapter configuration."
                     .to_owned(),
             ],
-        );
+        ));
     }
 
-    // Historical provenance for assertion / execution failures.
+    None
+}
+
+fn classify_history_backed_failure(input: &ClassifyRuleInput<'_>) -> ClassifiedRule {
+    let ClassifyRuleInput {
+        label,
+        kind,
+        history,
+        snapshot,
+        job_id,
+        current_git_sha,
+        ..
+    } = *input;
+
     let origin = history
         .map(DiagnosticHistoryItem::classify_history)
         .unwrap_or(FailureOrigin::PersistentFailure);

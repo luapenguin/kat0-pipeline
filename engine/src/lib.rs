@@ -70,7 +70,6 @@ pub use adapter::{
     ADAPTER_MANIFEST_SCHEMA_VERSION, ADAPTER_PROTOCOL_SCHEMA_VERSION, AdapterCapability,
     AdapterInputSchema, AdapterInputType, AdapterManifest, AdapterRequest, AdapterResponse,
     ExternalAdapterConfig, MAX_ADAPTER_MESSAGE_BYTES, StepAdapter, builtin_adapter_manifest,
-    builtin_exec_manifest, builtin_http_manifest, builtin_ndjson_manifest,
     release_publisher_adapter_manifest, validate_release_adapter_capabilities,
 };
 pub use artifact::{
@@ -84,8 +83,8 @@ pub use ci_export::{
     GithubPushTrigger, GithubTriggersConfig, InitTemplate, ReleaseArchiveFormat, ReleaseCiConfig,
     ReleaseCratesAuth, ReleaseExportOptions, ReleaseKat0Source, ReleaseKat0Verify,
     ReleaseSupplyChainConfig, ReleaseTargetSpec, ReleaseWorkflowsConfig, WorkflowCiConfig,
-    actions_pins, export_ci_yaml, export_release_yaml, render_init_template,
-    validate_target_triple, workflow_has_pinned_digests,
+    export_ci_yaml, export_release_yaml, render_init_template, validate_target_triple,
+    workflow_has_pinned_digests,
 };
 pub use dag::{
     DagJobSpec, DagPlan, DagScheduler, DynamicExpansionOutcome, JobOutcome, ScheduleAction,
@@ -142,5 +141,5 @@ pub use shard::{ShardItem, ShardSpec, ShardStrategy, assign_shard, durations_fro
 pub use workflow::{
     CompiledJob, CompiledStep, CompiledWorkflow, DynamicJobTemplate, ExpandedDynamicBatch,
     PortabilityIssue, StepCommand, WORKFLOW_SCHEMA_VERSION, WorkflowDoc, WorkflowFormat,
-    WorkflowJob, WorkflowRetry, WorkflowStep, validate_output_entry,
+    WorkflowJob, WorkflowRetry, WorkflowStep, is_valid_output_key, validate_output_entry,
 };

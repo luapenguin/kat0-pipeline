@@ -420,17 +420,21 @@ impl DynamicJobTemplate {
     }
 }
 
+/// Returns `true` when `key` is a valid job output identifier (`1..=64` ASCII `[A-Za-z0-9_-]`).
+pub fn is_valid_output_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Validates a job output `(key, value)` pair before writing to `KAT0_PIPELINE_OUTPUT`.
 ///
 /// Rejects invalid keys, oversized values (`> MAX_OUTPUT_VALUE_BYTES`), and newlines/NUL bytes
 /// that could forge additional `KEY=VALUE` lines.
 pub fn validate_output_entry(key: &str, value: &str) -> Result<(), EngineError> {
-    if key.is_empty()
-        || key.len() > 64
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
+    if !is_valid_output_key(key) {
         return Err(EngineError::new(format!(
             "Invalid output key {key:?}: must be 1..=64 ASCII [A-Za-z0-9_-] characters"
         )));
@@ -541,6 +545,36 @@ impl WorkflowDoc {
     /// Validates all workflow fields, expressions, retry policies, working directories, and DAG
     /// acyclicity, producing a [`CompiledWorkflow`].
     pub fn compile(&self) -> Result<CompiledWorkflow, EngineError> {
+        let workers = self.validate_workflow_header()?;
+        let (concrete_jobs, expanded_by_base, dynamic_raw) = self.expand_jobs_and_templates()?;
+
+        let static_job_ids: BTreeSet<String> = concrete_jobs.iter().map(|c| c.id.clone()).collect();
+        let (dag_specs, compiled_jobs) =
+            self.compile_static_jobs(concrete_jobs, &expanded_by_base, &dynamic_raw)?;
+        let dynamic_templates =
+            self.compile_dynamic_templates(dynamic_raw, &static_job_ids, &expanded_by_base)?;
+
+        let plan = DagPlan::compile(self.title.clone(), self.description.clone(), dag_specs)?;
+        let retry_budget = match self.retry_budget {
+            Some(limit) => RetryBudget::bounded(limit),
+            None => RetryBudget::unlimited(),
+        };
+
+        Ok(CompiledWorkflow {
+            plan,
+            workers,
+            fail_fast: self.fail_fast,
+            retry_budget,
+            vars: self.vars.clone(),
+            env: self.env.clone(),
+            adapters: self.adapters.clone(),
+            sandbox_drivers: self.sandbox_drivers.clone(),
+            jobs: compiled_jobs,
+            dynamic_templates,
+        })
+    }
+
+    fn validate_workflow_header(&self) -> Result<u16, EngineError> {
         if self.schema_version != WORKFLOW_SCHEMA_VERSION {
             return Err(EngineError::new(format!(
                 "Unsupported workflow schema_version {}; expected {WORKFLOW_SCHEMA_VERSION}",
@@ -579,21 +613,12 @@ impl WorkflowDoc {
             }
             adapter_cfg.validate(adapter_name)?;
         }
+        Ok(workers)
+    }
 
-        // Phase 1: Expand matrix jobs so downstream `needs` referencing a matrix base job ID
-        // automatically fan-in across all expanded concrete jobs.
-        struct ConcreteJobSpec<'a> {
-            id: String,
-            title: String,
-            source: &'a WorkflowJob,
-            matrix_group: Option<String>,
-            matrix_values: BTreeMap<String, String>,
-            matrix_max_parallel: Option<u16>,
-            matrix_fail_fast: Option<bool>,
-        }
-
+    fn expand_jobs_and_templates(&self) -> Result<ExpandedJobsAndTemplates<'_>, EngineError> {
         let mut expanded_by_base: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut dynamic_raw: BTreeMap<String, (&WorkflowJob, String, String)> = BTreeMap::new();
+        let mut dynamic_raw: DynamicRawTemplates<'_> = BTreeMap::new();
         let mut concrete_jobs: Vec<ConcreteJobSpec<'_>> = Vec::with_capacity(self.jobs.len());
 
         for (job_id, job) in &self.jobs {
@@ -666,9 +691,24 @@ impl WorkflowDoc {
             ));
         }
 
-        let static_job_ids: BTreeSet<String> = concrete_jobs.iter().map(|c| c.id.clone()).collect();
+        Ok((concrete_jobs, expanded_by_base, dynamic_raw))
+    }
+
+    fn compile_static_jobs(
+        &self,
+        concrete_jobs: Vec<ConcreteJobSpec<'_>>,
+        expanded_by_base: &BTreeMap<String, Vec<String>>,
+        dynamic_raw: &DynamicRawTemplates<'_>,
+    ) -> Result<(Vec<DagJobSpec>, BTreeMap<String, CompiledJob>), EngineError> {
         let mut dag_specs = Vec::with_capacity(concrete_jobs.len());
         let mut compiled_jobs = BTreeMap::new();
+        let compile_env = WorkflowCompileEnv {
+            workflow_env: &self.env,
+            default_timeout_ms: self.default_timeout_ms,
+            adapters: &self.adapters,
+            sandbox_drivers: &self.sandbox_drivers,
+            default_sandbox: self.sandbox.as_ref(),
+        };
 
         for concrete in concrete_jobs {
             let job = concrete.source;
@@ -699,18 +739,21 @@ impl WorkflowDoc {
                     matrix_fail_fast: concrete.matrix_fail_fast,
                     origin: JobOrigin::Static,
                 },
-                &WorkflowCompileEnv {
-                    workflow_env: &self.env,
-                    default_timeout_ms: self.default_timeout_ms,
-                    adapters: &self.adapters,
-                    sandbox_drivers: &self.sandbox_drivers,
-                    default_sandbox: self.sandbox.as_ref(),
-                },
+                &compile_env,
             )?;
             dag_specs.push(dag_spec);
             compiled_jobs.insert(compiled_job.id.clone(), compiled_job);
         }
 
+        Ok((dag_specs, compiled_jobs))
+    }
+
+    fn compile_dynamic_templates(
+        &self,
+        dynamic_raw: DynamicRawTemplates<'_>,
+        static_job_ids: &BTreeSet<String>,
+        expanded_by_base: &BTreeMap<String, Vec<String>>,
+    ) -> Result<BTreeMap<String, DynamicJobTemplate>, EngineError> {
         let mut dynamic_templates = BTreeMap::new();
         for (template_id, (job, source_job_id, output_key)) in dynamic_raw {
             if !static_job_ids.contains(source_job_id.as_str()) {
@@ -762,27 +805,26 @@ impl WorkflowDoc {
                 },
             );
         }
-
-        let plan = DagPlan::compile(self.title.clone(), self.description.clone(), dag_specs)?;
-        let retry_budget = match self.retry_budget {
-            Some(limit) => RetryBudget::bounded(limit),
-            None => RetryBudget::unlimited(),
-        };
-
-        Ok(CompiledWorkflow {
-            plan,
-            workers,
-            fail_fast: self.fail_fast,
-            retry_budget,
-            vars: self.vars.clone(),
-            env: self.env.clone(),
-            adapters: self.adapters.clone(),
-            sandbox_drivers: self.sandbox_drivers.clone(),
-            jobs: compiled_jobs,
-            dynamic_templates,
-        })
+        Ok(dynamic_templates)
     }
 }
+
+struct ConcreteJobSpec<'a> {
+    id: String,
+    title: String,
+    source: &'a WorkflowJob,
+    matrix_group: Option<String>,
+    matrix_values: BTreeMap<String, String>,
+    matrix_max_parallel: Option<u16>,
+    matrix_fail_fast: Option<bool>,
+}
+
+type DynamicRawTemplates<'a> = BTreeMap<String, (&'a WorkflowJob, String, String)>;
+type ExpandedJobsAndTemplates<'a> = (
+    Vec<ConcreteJobSpec<'a>>,
+    BTreeMap<String, Vec<String>>,
+    DynamicRawTemplates<'a>,
+);
 
 mod portability;
 pub use portability::PortabilityIssue;

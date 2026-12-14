@@ -14,6 +14,7 @@ use std::{
     path::Path,
 };
 
+use kat0_pipeline_engine::is_valid_output_key;
 use kat0_pipeline_protocol::limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES};
 
 /// Appends `bytes` to the job output file at `path` (creating it if missing) and returns only
@@ -46,13 +47,7 @@ pub(super) async fn read_job_outputs(path: &Path) -> io::Result<BTreeMap<String,
         if let Some((key, value)) = trimmed.split_once('=') {
             let key = key.trim();
             let value = value.trim();
-            if !key.is_empty()
-                && key.len() <= 64
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                && value.len() <= MAX_OUTPUT_VALUE_BYTES
-            {
+            if is_valid_output_key(key) && value.len() <= MAX_OUTPUT_VALUE_BYTES {
                 outputs.insert(key.to_owned(), value.to_owned());
             }
         }

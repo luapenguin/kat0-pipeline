@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Security
+
+- `kat0-pipeline-engine` & `kat0-pipeline` (`server`):
+  - Hardened `engine::sha256::ct_eq` with `core::hint::black_box(diff) == 0`, stripped XML 1.0 §2.2 noncharacters `U+FFFE`/`U+FFFF` in `junit::escape_xml`, and bounded Unix IPC shutdown backlog draining in `transport/ipc.rs` to `MAX_IPC_CONNECTIONS` within `DRAIN_TIMEOUT`.
+
+### Changed
+
+- `kat0-pipeline-engine` (SemVer minor cleanup for `0.23.0`):
+  - Removed deprecated `engine::sha256::pbkdf2_hmac_sha256` and unused `engine::sha256::hmac_sha256` (vault key derivation continues to use RustCrypto `pbkdf2` 0.12 + `sha2` 0.10 verified against RFC 6070/7914 vectors).
+  - Narrowed internal `ci_export::github::actions_pins` (`ACTION_*` / `resolve_action_uses`) and individual `builtin_{exec,ndjson,http}_manifest` helpers to `pub(crate)` (use `builtin_adapter_manifest(name)`).
+  - Extracted `engine::is_valid_output_key(&str) -> bool` as the single source of truth shared by `engine::validate_output_entry`, `server/src/exec/output_file.rs`, and `server/src/adapters/external.rs`.
+- `kat0-pipeline` (`server`), `kat0-pipeline-client`, `kat0-pipeline-engine` & `xtask`:
+  - Split `server/src/adapters.rs` into `server/src/adapters/{mod,builtin,http,external,tests}.rs`, decomposed >200 LOC functions in `diagnostics/rules.rs`, `ingest/mod.rs`, `workflow/mod.rs`, `client/src/graph.rs`, and `cli/watch.rs`, documented the bounded synchronous `Drop` safety net in `sandbox/services.rs`, and updated `AGENTS.md` §45.
+  - Hardened `xtask/src/panel.rs::write_atomic` to write `0o644` permissions on Unix, lowered `xtask` binary items to `pub(crate)` (`missing_docs_audit = 0`), consolidated duplicate `WorkspaceManifest` structs in `xtask/src/release/`, and rebuilt reproducible `server/assets/` via `xtask build-panel`.
+
 ## [0.23.0-rc.1] - 2026-12-13
 
 ### Fixed

@@ -630,29 +630,29 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn default_pbkdf2_iterations_meets_owasp_and_matches_legacy_kdf() {
+    fn default_pbkdf2_iterations_meets_owasp_and_matches_rfc_vectors() {
         assert_eq!(DEFAULT_PBKDF2_ITERATIONS, 600_000);
-        // Fixed RFC 6070 / RFC 7914 PBKDF2-HMAC-SHA256 standard vector ("password", "salt", c = 2)
-        // ensuring vault key derivation remains compatible even if the legacy helper is removed.
-        let rfc_vec = pbkdf2_hmac_array::<Sha256, 32>(b"password", b"salt", 2);
+        // Fixed RFC 6070 / RFC 7914 PBKDF2-HMAC-SHA256 vectors ensuring vault key derivation
+        // stays byte-compatible with vaults created by 0.22.x and earlier releases.
+        let rfc_c1 = pbkdf2_hmac_array::<Sha256, 32>(b"password", b"salt", 1);
         assert_eq!(
-            encode_hex(&rfc_vec),
+            encode_hex(&rfc_c1),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        let rfc_c2 = pbkdf2_hmac_array::<Sha256, 32>(b"password", b"salt", 2);
+        assert_eq!(
+            encode_hex(&rfc_c2),
             "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
         );
-        let legacy = kat0_pipeline_engine::sha256::pbkdf2_hmac_sha256(
-            b"compat-passphrase",
-            b"0123456789abcdef",
-            10_000,
+        let rfc_c4096 = pbkdf2_hmac_array::<Sha256, 32>(b"password", b"salt", 4096);
+        assert_eq!(
+            encode_hex(&rfc_c4096),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
         );
-        let rustcrypto =
-            pbkdf2_hmac_array::<Sha256, 32>(b"compat-passphrase", b"0123456789abcdef", 10_000);
-        assert_eq!(legacy, rustcrypto);
     }
 
     #[test]
-    fn engine_sha256_and_hmac_match_rustcrypto_oracle_differentially() {
-        use pbkdf2::hmac::{Hmac, Mac};
+    fn engine_sha256_matches_rustcrypto_oracle_differentially() {
         use sha2::Digest as _;
 
         let sizes = [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 129, 130 * 1024];
@@ -668,17 +668,6 @@ mod tests {
                 streaming.update(chunk);
             }
             assert_eq!(streaming.finalize(), expected);
-
-            for key_len in [0usize, 16, 64, 100] {
-                let key: Vec<u8> = (0..key_len).map(|i| (i ^ 0x5a) as u8).collect();
-                let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).unwrap();
-                mac.update(&data);
-                let expected_hmac: [u8; 32] = mac.finalize().into_bytes().into();
-                assert_eq!(
-                    kat0_pipeline_engine::sha256::hmac_sha256(&key, &data),
-                    expected_hmac
-                );
-            }
         }
     }
 

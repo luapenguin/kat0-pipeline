@@ -207,7 +207,8 @@ fn ms_to_secs(ms: u64) -> f64 {
     ms as f64 / 1_000.0
 }
 
-/// Escapes XML 1.0 special characters and strips illegal XML 1.0 control characters.
+/// Escapes XML 1.0 special characters and strips illegal XML 1.0 characters (control chars and
+/// `U+FFFE`/`U+FFFF` noncharacters forbidden by XML 1.0 §2.2).
 fn escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -218,6 +219,7 @@ fn escape_xml(input: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             '\t' | '\n' | '\r' => out.push(ch),
+            '\u{FFFE}' | '\u{FFFF}' => {}
             ch if ch.is_control() => {}
             other => out.push(other),
         }
@@ -504,5 +506,11 @@ mod tests {
             tokio::fs::read_to_string(&target).await.unwrap(),
             "<testsuites/>"
         );
+    }
+
+    #[test]
+    fn escape_xml_strips_illegal_control_and_noncharacter_codepoints() {
+        let raw = "ok\t\n\r\x00\x0B\x1F\u{FFFE}mid\u{FFFF}<&>\"'é";
+        assert_eq!(escape_xml(raw), "ok\t\n\rmid&lt;&amp;&gt;&quot;&apos;é");
     }
 }
