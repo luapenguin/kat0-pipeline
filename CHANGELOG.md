@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-14
+
 ### Security
 
 - `kat0-pipeline-store` & `kat0-pipeline` (`server`):
@@ -14,9 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Avoid cloning the DAG order, rereading unchanged snapshots, and allocating repeated history lookup keys. Move vault I/O off the async runtime.
 - `kat0-pipeline-store`:
   - **SQLite schema migration `v6 → v7` (`HISTORY_SCHEMA_VERSION = 7`):** rebuilds `job_runs` (`STRICT`) with `CHECK (origin_kind IN ('static', 'dynamic'))` and cross-column provenance consistency (`static` requires NULL `parent_job_id`/`payload_sha256`; `dynamic` requires both non-NULL), derives all `CHECK (... IN (...))` clauses from shared constants across `migrate_v1`/`migrate_v5`/`migrate_v7`, and collects **all** rows from `PRAGMA foreign_key_check` on failure. Back up `history.db` before upgrading from `0.23.x`: older binaries reject v7 databases via the anti-downgrade guard.
-- **SemVer public API visibility cleanup (planned for `0.24.0`):**
+- **Public API visibility cleanup:**
 
   | Crate | Symbol | Change | Rationale / Replacement |
   | --- | --- | --- | --- |
@@ -28,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | `kat0-pipeline-engine` | `matrix::parse_from_output_ref` (and root re-export) | Added `#[doc(hidden)]` | Internal workflow parser helper exposed for fuzzing (`WorkflowDoc::compile` validates `matrix.from_output`). |
   | `kat0-pipeline-engine` | `sandbox::{validate_sandbox_cli, validate_sandbox_digest, validate_service_name}` (and re-exports) | Added `#[doc(hidden)]` | Low-level field validators exposed for fuzzing (`SandboxSpec::validate` / `ServiceContainerSpec::validate`). |
   | `kat0-pipeline-protocol` | `v2::{validate_label, validate_title}` | Added `#[doc(hidden)]` | Low-level field validators exposed for fuzzing (`Definition::validate` / `validate_snapshot` / `validate_attachment`). |
+
+### Fixed
+
+- Bound synchronous service teardown across all commands so aborted jobs cannot stall the runtime for an extended period.
 
 ## [0.23.3] - 2026-12-14
 
