@@ -525,7 +525,7 @@ fn sql_check_constraints_match_protocol_enum_variants_and_reject_invalid_values(
     let expected_statuses: Vec<String> = statuses
         .iter()
         .map(|&status| {
-            let text = status_to_str(status);
+            let text = status_to_str(status).unwrap();
             assert_eq!(str_to_status(0, text).unwrap(), status);
             let wire = serde_json::to_value(status).unwrap();
             assert_eq!(wire.as_str(), Some(text));
@@ -550,7 +550,7 @@ fn sql_check_constraints_match_protocol_enum_variants_and_reject_invalid_values(
     let expected_failure_kinds: Vec<String> = failure_kinds
         .iter()
         .map(|&kind| {
-            let text = failure_kind_to_str(kind);
+            let text = failure_kind_to_str(kind).unwrap();
             assert_eq!(str_to_failure_kind(0, text).unwrap(), kind);
             let wire = serde_json::to_value(kind).unwrap();
             assert_eq!(wire.as_str(), Some(text));
@@ -576,7 +576,7 @@ fn sql_check_constraints_match_protocol_enum_variants_and_reject_invalid_values(
     let expected_skip_reasons: Vec<String> = skip_reasons
         .iter()
         .map(|&reason| {
-            let text = skip_reason_to_str(reason);
+            let text = skip_reason_to_str(reason).unwrap();
             assert_eq!(str_to_skip_reason(0, text).unwrap(), reason);
             let wire = serde_json::to_value(reason).unwrap();
             assert_eq!(wire.as_str(), Some(text));
@@ -591,6 +591,49 @@ fn sql_check_constraints_match_protocol_enum_variants_and_reject_invalid_values(
             _
         ))
     ));
+
+    let origins = [
+        JobOrigin::Static,
+        JobOrigin::Dynamic {
+            parent_job_id: "gen".into(),
+            payload_sha256: "a".repeat(64),
+        },
+    ];
+    for origin in &origins {
+        let (kind, parent, sha) = job_origin_to_sql(origin).unwrap();
+        let decoded =
+            sql_to_job_origin(10, kind, parent.map(str::to_owned), sha.map(str::to_owned)).unwrap();
+        assert_eq!(&decoded, origin);
+    }
+    assert!(matches!(
+        sql_to_job_origin(10, "bogus", None, None),
+        Err(rusqlite::Error::FromSqlConversionFailure(
+            10,
+            rusqlite::types::Type::Text,
+            _
+        ))
+    ));
+    assert!(matches!(
+        sql_to_job_origin(10, "dynamic", None, Some("a".repeat(64))),
+        Err(rusqlite::Error::FromSqlConversionFailure(
+            10,
+            rusqlite::types::Type::Text,
+            _
+        ))
+    ));
+    assert!(matches!(
+        sql_to_job_origin(10, "static", Some("gen".into()), None),
+        Err(rusqlite::Error::FromSqlConversionFailure(
+            10,
+            rusqlite::types::Type::Text,
+            _
+        ))
+    ));
+    assert_eq!(i64_to_attempt_count(-5), 1);
+    assert_eq!(i64_to_attempt_count(0), 1);
+    assert_eq!(i64_to_attempt_count(3), 3);
+    assert_eq!(i64_to_attempt_count(i64::from(u16::MAX)), u16::MAX);
+    assert_eq!(i64_to_attempt_count(i64::from(u16::MAX) + 100), u16::MAX);
 
     let conn = store.lock_conn();
     let table_ddl = |table: &str| -> String {
@@ -1485,4 +1528,352 @@ fn history_open_enforces_0600_on_db_and_wal_shm_sidecars() {
             );
         }
     }
+}
+
+#[test]
+fn open_existing_and_reads_succeed_fast_under_concurrent_begin_immediate() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("concurrent.db");
+    let writer_store = HistoryStore::open(&db_path).unwrap();
+    for (idx, status) in [(1_u64, Status::Passed), (2_u64, Status::Failed)] {
+        let meta = RunMetadata {
+            run_id: format!("run-{idx}"),
+            started_at_ms: idx * 1_000,
+            git_sha: Some(format!("sha-{idx}")),
+            git_branch: Some("main".into()),
+            trigger: "exec".into(),
+            snapshot_path: None,
+            parent_run_id: None,
+        };
+        writer_store
+            .record_run(&meta, &sample_snapshot(status, 25), &[], &[])
+            .unwrap();
+    }
+    drop(writer_store);
+
+    // Hold an independent SQLite write lock (`BEGIN IMMEDIATE`) while another connection opens
+    // the v6 database and runs all read queries + close-time Drop.
+    let writer_conn = rusqlite::Connection::open(&db_path).unwrap();
+    writer_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let started = Instant::now();
+    {
+        let reader = HistoryStore::open_existing(&db_path).unwrap();
+        let runs = reader.list_runs(&HistoryFilter::default()).unwrap();
+        assert_eq!(runs.len(), 2);
+        let detail = reader.get_run("run-1").unwrap().unwrap();
+        assert_eq!(detail.run.run_id, "run-1");
+        let diff = reader.diff_runs("run-1", "run-2").unwrap();
+        assert_eq!(diff.run_a, "run-1");
+        assert_eq!(diff.run_b, "run-2");
+        let diag = reader.recent_diagnostic_context(10).unwrap();
+        assert!(!diag.jobs.is_empty());
+        let obs = reader.recent_case_observations(10).unwrap();
+        assert!(!obs.is_empty());
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "open_existing + WAL reads + Drop stalled under BEGIN IMMEDIATE: {elapsed:?}"
+    );
+
+    // Even `HistoryStore::open` on an up-to-date v6 DB must not block on BEGIN IMMEDIATE.
+    let started_open = Instant::now();
+    {
+        let reader = HistoryStore::open(&db_path).unwrap();
+        assert_eq!(reader.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
+    }
+    assert!(
+        started_open.elapsed() < Duration::from_secs(1),
+        "HistoryStore::open on v6 stalled under BEGIN IMMEDIATE"
+    );
+
+    writer_conn.execute_batch("ROLLBACK;").unwrap();
+}
+
+#[test]
+fn open_existing_rejects_missing_future_version_and_literal_file_uri_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_dir = dir.path().join("does-not-exist");
+    let missing_db = missing_dir.join("history.db");
+
+    let err = HistoryStore::open_existing(&missing_db).unwrap_err();
+    assert!(
+        err.to_string().contains("does not exist yet"),
+        "unexpected error: {err}"
+    );
+    assert!(!missing_db.exists(), "open_existing must not create DB");
+    assert!(
+        !missing_dir.exists(),
+        "open_existing must not create parent directories"
+    );
+
+    // Future schema version must be rejected without taking a write lock.
+    let future_db = dir.path().join("future.db");
+    let store = HistoryStore::open(&future_db).unwrap();
+    drop(store);
+    let raw = rusqlite::Connection::open(&future_db).unwrap();
+    raw.execute(
+        "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+        rusqlite::params![99_i64, 1_000_i64],
+    )
+    .unwrap();
+    raw.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let err = HistoryStore::open_existing(&future_db).unwrap_err();
+    assert!(
+        err.to_string().contains("newer than supported version"),
+        "unexpected future-schema error: {err}"
+    );
+    raw.execute_batch("ROLLBACK;").unwrap();
+    drop(raw);
+
+    // `SQLITE_OPEN_URI` must be disabled so a `file:`-prefixed path is opened literally on disk.
+    let literal_uri_like = dir.path().join("file:literal.db?mode=memory");
+    let store = HistoryStore::open(&literal_uri_like).unwrap();
+    assert_eq!(store.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
+    drop(store);
+    assert!(
+        literal_uri_like.is_file(),
+        "file:-prefixed path must be created as a literal file, not parsed as SQLite URI"
+    );
+    let reopened = HistoryStore::open_existing(&literal_uri_like).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_existing_rejects_symlinked_database() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_db = dir.path().join("real.db");
+    let _store = HistoryStore::open(&real_db).unwrap();
+    let link_db = dir.path().join("link.db");
+    symlink(&real_db, &link_db).unwrap();
+
+    let err = HistoryStore::open_existing(&link_db).unwrap_err();
+    assert!(
+        err.to_string().contains("symlinks rejected"),
+        "expected symlink rejection, got: {err}"
+    );
+}
+
+#[test]
+fn enable_wal_mode_rejects_non_wal_journal_mode() {
+    let mem = rusqlite::Connection::open_in_memory().unwrap();
+    let err = migrations::enable_wal_mode(&mem).unwrap_err();
+    assert!(
+        err.to_string().contains("journal_mode=\"memory\""),
+        "expected explicit non-WAL rejection, got: {err}"
+    );
+}
+
+#[test]
+fn snapshot_isolation_keeps_get_run_and_diff_runs_consistent_under_concurrent_prune() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("isolation.db");
+    let seed = HistoryStore::open(&db_path).unwrap();
+    for idx in 1..=20_u64 {
+        let meta = RunMetadata {
+            run_id: format!("run-{idx:02}"),
+            started_at_ms: idx * 1_000,
+            git_sha: Some(format!("sha-{idx:02}")),
+            git_branch: Some("main".into()),
+            trigger: "exec".into(),
+            snapshot_path: None,
+            parent_run_id: None,
+        };
+        let status = if idx % 2 == 0 {
+            Status::Passed
+        } else {
+            Status::Failed
+        };
+        seed.record_run(&meta, &sample_snapshot(status, 20), &[], &[])
+            .unwrap();
+    }
+    drop(seed);
+
+    // Part A: deterministic WAL snapshot isolation across two independent connections.
+    let reader_conn = rusqlite::Connection::open(&db_path).unwrap();
+    let writer_store = HistoryStore::open_existing(&db_path).unwrap();
+    reader_conn.execute_batch("BEGIN DEFERRED;").unwrap();
+    let seen_runs: i64 = reader_conn
+        .query_row(
+            "SELECT COUNT(*) FROM runs WHERE run_id = 'run-01'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seen_runs, 1);
+
+    // Concurrent prune deletes `run-01` while `reader_conn` holds its DEFERRED snapshot.
+    let pruned = writer_store.prune(Some(5), None, 30_000).unwrap();
+    assert_eq!(pruned.runs_deleted, 15);
+
+    let seen_jobs_in_snapshot: i64 = reader_conn
+        .query_row(
+            "SELECT COUNT(*) FROM job_runs WHERE run_id = 'run-01'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        seen_jobs_in_snapshot > 0,
+        "DEFERRED WAL snapshot must still see child rows of run-01 until transaction ends"
+    );
+    reader_conn.execute_batch("COMMIT;").unwrap();
+    drop(reader_conn);
+
+    // Part B: multi-threaded concurrent reads (`get_run`/`diff_runs`/`recent_*`) vs writes+prune.
+    let barrier = Arc::new(Barrier::new(2));
+    let reader_barrier = Arc::clone(&barrier);
+    let reader_path = db_path.clone();
+    let reader_handle = std::thread::spawn(move || {
+        let reader = HistoryStore::open_existing(&reader_path).unwrap();
+        reader_barrier.wait();
+        for _ in 0..40 {
+            let runs = reader.list_runs(&HistoryFilter::default()).unwrap();
+            for run in runs.iter().take(2) {
+                if let Some(detail) = reader.get_run(&run.run_id).unwrap() {
+                    assert!(
+                        !detail.jobs.is_empty(),
+                        "torn read: get_run returned run {} without job_runs",
+                        detail.run.run_id
+                    );
+                    assert!(
+                        !detail.cases.is_empty(),
+                        "torn read: get_run returned run {} without case_runs",
+                        detail.run.run_id
+                    );
+                }
+            }
+            if runs.len() >= 2 {
+                let _ = reader.diff_runs(&runs[1].run_id, &runs[0].run_id);
+            }
+            let _ = reader.recent_diagnostic_context(10).unwrap();
+            let _ = reader.recent_case_observations(10).unwrap();
+        }
+    });
+
+    barrier.wait();
+    for idx in 21..=45_u64 {
+        let meta = RunMetadata {
+            run_id: format!("run-{idx:02}"),
+            started_at_ms: idx * 1_000,
+            git_sha: Some(format!("sha-{idx:02}")),
+            git_branch: Some("main".into()),
+            trigger: "exec".into(),
+            snapshot_path: None,
+            parent_run_id: None,
+        };
+        writer_store
+            .record_run(&meta, &sample_snapshot(Status::Passed, 15), &[], &[])
+            .unwrap();
+        if idx % 5 == 0 {
+            writer_store.prune(Some(5), None, idx * 1_000).unwrap();
+        }
+    }
+    reader_handle.join().unwrap();
+}
+
+#[test]
+fn corrupted_origin_kind_fails_and_attempt_count_overflow_saturates_to_u16_max() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("strict-decode.db");
+    let store = HistoryStore::open(&db_path).unwrap();
+    let meta = RunMetadata {
+        run_id: "run-strict-1".into(),
+        started_at_ms: 1_000,
+        git_sha: None,
+        git_branch: None,
+        trigger: "exec".into(),
+        snapshot_path: None,
+        parent_run_id: None,
+    };
+    store
+        .record_run(&meta, &sample_snapshot(Status::Passed, 10), &[], &[])
+        .unwrap();
+
+    // Overflowing `attempt_count` (> u16::MAX) must saturate to `u16::MAX`, not wrap to `1`.
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "UPDATE job_runs SET attempt_count = 100000 WHERE run_id = 'run-strict-1'",
+        [],
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE case_runs SET attempt_count = 100000 WHERE run_id = 'run-strict-1'",
+        [],
+    )
+    .unwrap();
+
+    let detail = store.get_run("run-strict-1").unwrap().unwrap();
+    assert!(detail.jobs.iter().all(|job| job.attempt_count == u16::MAX));
+    assert!(
+        detail
+            .cases
+            .iter()
+            .all(|case| case.attempt_count == u16::MAX)
+    );
+    let obs = store.recent_case_observations(5).unwrap();
+    assert!(
+        obs.values()
+            .flatten()
+            .all(|item| item.attempt_count == u16::MAX)
+    );
+
+    // Corrupted `origin_kind` / missing dynamic metadata must fail explicitly instead of silently
+    // decoding as `JobOrigin::Static`.
+    raw.execute(
+        "UPDATE job_runs SET origin_kind = 'dynamic', parent_job_id = NULL, payload_sha256 = NULL
+         WHERE run_id = 'run-strict-1'",
+        [],
+    )
+    .unwrap();
+    let err = store.get_run("run-strict-1").unwrap_err();
+    assert!(
+        err.to_string().contains("origin_kind"),
+        "expected origin_kind decode error, got: {err}"
+    );
+}
+
+#[test]
+fn prune_excludes_snapshot_path_still_referenced_by_retained_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("prune-shared.db");
+    let store = HistoryStore::open(&db_path).unwrap();
+
+    let shared_snap = dir.path().join("flat/snapshot.json").display().to_string();
+    let unique_snap = dir.path().join("old/snapshot.json").display().to_string();
+
+    for (run_id, started_at_ms, snap) in [
+        ("run-oldest", 1_000_u64, &unique_snap),
+        ("run-middle", 2_000_u64, &shared_snap),
+        ("run-latest", 3_000_u64, &shared_snap),
+    ] {
+        let meta = RunMetadata {
+            run_id: run_id.into(),
+            started_at_ms,
+            git_sha: None,
+            git_branch: None,
+            trigger: "exec".into(),
+            snapshot_path: Some(snap.clone()),
+            parent_run_id: None,
+        };
+        store
+            .record_run(&meta, &sample_snapshot(Status::Passed, 10), &[], &[])
+            .unwrap();
+    }
+
+    let report = store.prune(Some(1), None, 4_000).unwrap();
+    assert_eq!(report.runs_deleted, 2);
+    assert_eq!(
+        report.pruned_snapshot_paths,
+        vec![unique_snap],
+        "shared snapshot_path still referenced by retained run-latest must not be marked for deletion"
+    );
 }

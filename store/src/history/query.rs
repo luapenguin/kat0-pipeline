@@ -12,13 +12,13 @@ use kat0_pipeline_engine::{
 };
 use kat0_pipeline_protocol::{
     limits::{MAX_FLAKY_WINDOW, MAX_HISTORY_QUERY_LIMIT},
-    model::{JobOrigin, Status},
+    model::Status,
 };
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{OptionalExtension as _, Transaction, TransactionBehavior, params};
 
 use super::{
-    HistoryStore, i64_to_u64, parse_run_row, sql_err, status_to_str, str_to_failure_kind,
-    str_to_skip_reason, str_to_status, usize_to_i64,
+    HistoryStore, i64_to_attempt_count, i64_to_u64, parse_run_row, sql_err, sql_to_job_origin,
+    status_to_str, str_to_failure_kind, str_to_skip_reason, str_to_status, usize_to_i64,
 };
 
 impl HistoryStore {
@@ -42,8 +42,9 @@ impl HistoryStore {
                      LIMIT ?2",
                 )
                 .map_err(sql_err("Failed to prepare history query"))?;
+            let status_str = status_to_str(status)?;
             let rows = stmt
-                .query_map(params![status_to_str(status), limit_i64], parse_run_row)
+                .query_map(params![status_str, limit_i64], parse_run_row)
                 .map_err(sql_err("Failed to query history runs"))?;
             for row in rows {
                 records.push(row.map_err(sql_err("Failed to decode history run row"))?);
@@ -81,183 +82,31 @@ impl HistoryStore {
 
     /// Loads the full detail of a single recorded run (`jobs`, `cases`, `artifacts`, `secret_audits`).
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunDetail>, EngineError> {
-        let conn = self.lock_conn();
-        let run = {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT run_id, started_at_ms, duration_ms, status, title, description,
-                            git_sha, git_branch, trigger, snapshot_path, parent_run_id,
-                            cases_total, cases_passed, cases_failed, cases_skipped,
-                            cases_cancelled, cases_flaky, retries_total, jobs_skipped
-                     FROM runs WHERE run_id = ?1",
-                )
-                .map_err(sql_err("Failed to prepare run query"))?;
-            stmt.query_row(params![run_id], parse_run_row)
-                .optional()
-                .map_err(|err| EngineError::new(format!("Failed to query run {run_id:?}: {err}")))?
-        };
-
-        let Some(run) = run else {
-            return Ok(None);
-        };
-
-        let mut jobs = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT job_id, title, is_test, status, started_ms, duration_ms,
-                            attempt_count, flaky, failure_kind, skip_reason,
-                            origin_kind, parent_job_id, payload_sha256
-                     FROM job_runs WHERE run_id = ?1 ORDER BY job_id ASC",
-                )
-                .map_err(sql_err("Failed to prepare job_runs query"))?;
-            let rows = stmt
-                .query_map(params![run_id], |row| {
-                    let origin_kind: String = row.get(10)?;
-                    let parent_job_id: Option<String> = row.get(11)?;
-                    let payload_sha256: Option<String> = row.get(12)?;
-                    let origin = match (origin_kind.as_str(), parent_job_id, payload_sha256) {
-                        ("dynamic", Some(parent_job_id), Some(payload_sha256)) => {
-                            JobOrigin::Dynamic {
-                                parent_job_id,
-                                payload_sha256,
-                            }
-                        }
-                        _ => JobOrigin::Static,
-                    };
-                    Ok(JobRunRecord {
-                        job_id: row.get(0)?,
-                        title: row.get(1)?,
-                        is_test: row.get::<_, i64>(2)? != 0,
-                        status: str_to_status(3, &row.get::<_, String>(3)?)?,
-                        started_ms: row.get::<_, Option<i64>>(4)?.map(i64_to_u64),
-                        duration_ms: row.get::<_, Option<i64>>(5)?.map(i64_to_u64),
-                        attempt_count: u16::try_from(row.get::<_, i64>(6)?.max(1)).unwrap_or(1),
-                        flaky: row.get::<_, i64>(7)? != 0,
-                        failure_kind: row
-                            .get::<_, Option<String>>(8)?
-                            .as_deref()
-                            .map(|raw| str_to_failure_kind(8, raw))
-                            .transpose()?,
-                        skip_reason: row
-                            .get::<_, Option<String>>(9)?
-                            .as_deref()
-                            .map(|raw| str_to_skip_reason(9, raw))
-                            .transpose()?,
-                        origin,
-                    })
-                })
-                .map_err(sql_err("Failed to query job_runs"))?;
-            for r in rows {
-                jobs.push(r.map_err(sql_err("Decode job_run failed"))?);
-            }
-        }
-
-        let mut cases = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT job_id, case_id, title, status, started_ms, duration_ms,
-                            attempt_count, flaky, failure_kind, skip_reason
-                     FROM case_runs WHERE run_id = ?1 ORDER BY job_id ASC, case_id ASC",
-                )
-                .map_err(sql_err("Failed to prepare case_runs query"))?;
-            let rows = stmt
-                .query_map(params![run_id], |row| {
-                    Ok(CaseRunRecord {
-                        job_id: row.get(0)?,
-                        case_id: row.get(1)?,
-                        title: row.get(2)?,
-                        status: str_to_status(3, &row.get::<_, String>(3)?)?,
-                        started_ms: row.get::<_, Option<i64>>(4)?.map(i64_to_u64),
-                        duration_ms: row.get::<_, Option<i64>>(5)?.map(i64_to_u64),
-                        attempt_count: u16::try_from(row.get::<_, i64>(6)?.max(1)).unwrap_or(1),
-                        flaky: row.get::<_, i64>(7)? != 0,
-                        failure_kind: row
-                            .get::<_, Option<String>>(8)?
-                            .as_deref()
-                            .map(|raw| str_to_failure_kind(8, raw))
-                            .transpose()?,
-                        skip_reason: row
-                            .get::<_, Option<String>>(9)?
-                            .as_deref()
-                            .map(|raw| str_to_skip_reason(9, raw))
-                            .transpose()?,
-                    })
-                })
-                .map_err(sql_err("Failed to query case_runs"))?;
-            for r in rows {
-                cases.push(r.map_err(sql_err("Decode case_run failed"))?);
-            }
-        }
-
-        let mut artifacts = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT job_id, name, sha256, size_bytes, original_rel_path,
-                            created_at_ms, ttl_secs
-                     FROM run_artifacts WHERE run_id = ?1 ORDER BY job_id ASC, name ASC",
-                )
-                .map_err(sql_err("Failed to prepare run_artifacts query"))?;
-            let rows = stmt
-                .query_map(params![run_id], |row| {
-                    Ok(ArtifactDescriptor {
-                        job_id: row.get(0)?,
-                        name: row.get(1)?,
-                        sha256: row.get(2)?,
-                        size_bytes: i64_to_u64(row.get::<_, i64>(3)?),
-                        original_rel_path: row.get(4)?,
-                        created_at_ms: i64_to_u64(row.get::<_, i64>(5)?),
-                        ttl_secs: row.get::<_, Option<i64>>(6)?.map(i64_to_u64),
-                    })
-                })
-                .map_err(sql_err("Failed to query run_artifacts"))?;
-            for r in rows {
-                artifacts.push(r.map_err(sql_err("Decode artifact failed"))?);
-            }
-        }
-
-        let mut secret_audits = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT job_id, secret_name, provider, accessed_at_ms
-                     FROM secret_audit WHERE run_id = ?1 ORDER BY id ASC",
-                )
-                .map_err(sql_err("Failed to prepare secret_audit query"))?;
-            let rows = stmt
-                .query_map(params![run_id], |row| {
-                    Ok(SecretAuditRecord {
-                        job_id: row.get(0)?,
-                        secret_name: row.get(1)?,
-                        provider: row.get(2)?,
-                        accessed_at_ms: i64_to_u64(row.get::<_, i64>(3)?),
-                    })
-                })
-                .map_err(sql_err("Failed to query secret_audit"))?;
-            for r in rows {
-                secret_audits.push(r.map_err(sql_err("Decode secret_audit failed"))?);
-            }
-        }
-
-        Ok(Some(RunDetail {
-            run,
-            jobs,
-            cases,
-            artifacts,
-            secret_audits,
-        }))
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sql_err("Failed to begin read transaction for get_run"))?;
+        let detail = get_run_in_tx(&tx, run_id)?;
+        tx.commit()
+            .map_err(sql_err("Failed to finish read transaction for get_run"))?;
+        Ok(detail)
     }
 
     /// Computes a [`HistoryDiff`] comparing baseline `run_a` against `run_b`.
     pub fn diff_runs(&self, run_a: &str, run_b: &str) -> Result<HistoryDiff, EngineError> {
-        let detail_a = self
-            .get_run(run_a)?
-            .ok_or_else(|| EngineError::new(format!("Run {run_a:?} not found in history")))?;
-        let detail_b = self
-            .get_run(run_b)?
-            .ok_or_else(|| EngineError::new(format!("Run {run_b:?} not found in history")))?;
+        let (detail_a, detail_b) = {
+            let mut conn = self.lock_conn();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(sql_err("Failed to begin read transaction for diff_runs"))?;
+            let detail_a = get_run_in_tx(&tx, run_a)?
+                .ok_or_else(|| EngineError::new(format!("Run {run_a:?} not found in history")))?;
+            let detail_b = get_run_in_tx(&tx, run_b)?
+                .ok_or_else(|| EngineError::new(format!("Run {run_b:?} not found in history")))?;
+            tx.commit()
+                .map_err(sql_err("Failed to finish read transaction for diff_runs"))?;
+            (detail_a, detail_b)
+        };
         Ok(compute_history_diff(&detail_a, &detail_b))
     }
 
@@ -299,12 +148,17 @@ impl HistoryStore {
         &self,
         window: usize,
     ) -> Result<DiagnosticHistoryContext, EngineError> {
-        let conn = self.lock_conn();
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sql_err(
+                "Failed to begin read transaction for recent_diagnostic_context",
+            ))?;
         let clamped = window.clamp(1, MAX_FLAKY_WINDOW);
         let mut ctx = DiagnosticHistoryContext::default();
 
         {
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare_cached(
                     "SELECT j.run_id, j.job_id, j.status, j.flaky, r.git_sha
                      FROM job_runs j
@@ -344,7 +198,7 @@ impl HistoryStore {
         }
 
         {
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare_cached(
                     "SELECT c.run_id, c.job_id, c.case_id, c.status, c.flaky, r.git_sha
                      FROM case_runs c
@@ -384,6 +238,9 @@ impl HistoryStore {
             }
         }
 
+        tx.commit().map_err(sql_err(
+            "Failed to finish read transaction for recent_diagnostic_context",
+        ))?;
         Ok(ctx)
     }
 
@@ -393,13 +250,18 @@ impl HistoryStore {
         &self,
         window: usize,
     ) -> Result<BTreeMap<(String, String), Vec<CaseRunObservation>>, EngineError> {
-        let conn = self.lock_conn();
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sql_err(
+                "Failed to begin read transaction for recent_case_observations",
+            ))?;
         let clamped = window.clamp(1, MAX_FLAKY_WINDOW);
         let mut out: BTreeMap<(String, String), Vec<CaseRunObservation>> = BTreeMap::new();
         let mut jobs_with_cases: BTreeSet<(String, String)> = BTreeSet::new();
 
         {
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare_cached(
                     "SELECT c.run_id, c.job_id, c.case_id, r.git_sha, r.git_branch,
                             c.status, c.attempt_count, c.flaky, c.failure_kind,
@@ -424,7 +286,7 @@ impl HistoryStore {
                             commit_sha: row.get(3)?,
                             branch: row.get(4)?,
                             status: str_to_status(5, &row.get::<_, String>(5)?)?,
-                            attempt_count: u16::try_from(row.get::<_, i64>(6)?.max(1)).unwrap_or(1),
+                            attempt_count: i64_to_attempt_count(row.get::<_, i64>(6)?),
                             flaky: row.get::<_, i64>(7)? != 0,
                             failure_kind: row
                                 .get::<_, Option<String>>(8)?
@@ -446,7 +308,7 @@ impl HistoryStore {
 
         // Also include test jobs that do not declare nested sub-cases (e.g., declarative `exec` jobs).
         {
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare_cached(
                     "SELECT j.run_id, j.job_id, r.git_sha, r.git_branch,
                             j.status, j.attempt_count, j.flaky, j.failure_kind,
@@ -471,7 +333,7 @@ impl HistoryStore {
                             commit_sha: row.get(2)?,
                             branch: row.get(3)?,
                             status: str_to_status(4, &row.get::<_, String>(4)?)?,
-                            attempt_count: u16::try_from(row.get::<_, i64>(5)?.max(1)).unwrap_or(1),
+                            attempt_count: i64_to_attempt_count(row.get::<_, i64>(5)?),
                             flaky: row.get::<_, i64>(6)? != 0,
                             failure_kind: row
                                 .get::<_, Option<String>>(7)?
@@ -492,6 +354,170 @@ impl HistoryStore {
             }
         }
 
+        tx.commit().map_err(sql_err(
+            "Failed to finish read transaction for recent_case_observations",
+        ))?;
         Ok(out)
     }
+}
+
+fn get_run_in_tx(tx: &Transaction<'_>, run_id: &str) -> Result<Option<RunDetail>, EngineError> {
+    let run = {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT run_id, started_at_ms, duration_ms, status, title, description,
+                        git_sha, git_branch, trigger, snapshot_path, parent_run_id,
+                        cases_total, cases_passed, cases_failed, cases_skipped,
+                        cases_cancelled, cases_flaky, retries_total, jobs_skipped
+                 FROM runs WHERE run_id = ?1",
+            )
+            .map_err(sql_err("Failed to prepare run query"))?;
+        stmt.query_row(params![run_id], parse_run_row)
+            .optional()
+            .map_err(|err| EngineError::new(format!("Failed to query run {run_id:?}: {err}")))?
+    };
+
+    let Some(run) = run else {
+        return Ok(None);
+    };
+
+    let mut jobs = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT job_id, title, is_test, status, started_ms, duration_ms,
+                        attempt_count, flaky, failure_kind, skip_reason,
+                        origin_kind, parent_job_id, payload_sha256
+                 FROM job_runs WHERE run_id = ?1 ORDER BY job_id ASC",
+            )
+            .map_err(sql_err("Failed to prepare job_runs query"))?;
+        let rows = stmt
+            .query_map(params![run_id], |row| {
+                let origin_kind: String = row.get(10)?;
+                let parent_job_id: Option<String> = row.get(11)?;
+                let payload_sha256: Option<String> = row.get(12)?;
+                let origin = sql_to_job_origin(10, &origin_kind, parent_job_id, payload_sha256)?;
+                Ok(JobRunRecord {
+                    job_id: row.get(0)?,
+                    title: row.get(1)?,
+                    is_test: row.get::<_, i64>(2)? != 0,
+                    status: str_to_status(3, &row.get::<_, String>(3)?)?,
+                    started_ms: row.get::<_, Option<i64>>(4)?.map(i64_to_u64),
+                    duration_ms: row.get::<_, Option<i64>>(5)?.map(i64_to_u64),
+                    attempt_count: i64_to_attempt_count(row.get::<_, i64>(6)?),
+                    flaky: row.get::<_, i64>(7)? != 0,
+                    failure_kind: row
+                        .get::<_, Option<String>>(8)?
+                        .as_deref()
+                        .map(|raw| str_to_failure_kind(8, raw))
+                        .transpose()?,
+                    skip_reason: row
+                        .get::<_, Option<String>>(9)?
+                        .as_deref()
+                        .map(|raw| str_to_skip_reason(9, raw))
+                        .transpose()?,
+                    origin,
+                })
+            })
+            .map_err(sql_err("Failed to query job_runs"))?;
+        for r in rows {
+            jobs.push(r.map_err(sql_err("Decode job_run failed"))?);
+        }
+    }
+
+    let mut cases = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT job_id, case_id, title, status, started_ms, duration_ms,
+                        attempt_count, flaky, failure_kind, skip_reason
+                 FROM case_runs WHERE run_id = ?1 ORDER BY job_id ASC, case_id ASC",
+            )
+            .map_err(sql_err("Failed to prepare case_runs query"))?;
+        let rows = stmt
+            .query_map(params![run_id], |row| {
+                Ok(CaseRunRecord {
+                    job_id: row.get(0)?,
+                    case_id: row.get(1)?,
+                    title: row.get(2)?,
+                    status: str_to_status(3, &row.get::<_, String>(3)?)?,
+                    started_ms: row.get::<_, Option<i64>>(4)?.map(i64_to_u64),
+                    duration_ms: row.get::<_, Option<i64>>(5)?.map(i64_to_u64),
+                    attempt_count: i64_to_attempt_count(row.get::<_, i64>(6)?),
+                    flaky: row.get::<_, i64>(7)? != 0,
+                    failure_kind: row
+                        .get::<_, Option<String>>(8)?
+                        .as_deref()
+                        .map(|raw| str_to_failure_kind(8, raw))
+                        .transpose()?,
+                    skip_reason: row
+                        .get::<_, Option<String>>(9)?
+                        .as_deref()
+                        .map(|raw| str_to_skip_reason(9, raw))
+                        .transpose()?,
+                })
+            })
+            .map_err(sql_err("Failed to query case_runs"))?;
+        for r in rows {
+            cases.push(r.map_err(sql_err("Decode case_run failed"))?);
+        }
+    }
+
+    let mut artifacts = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT job_id, name, sha256, size_bytes, original_rel_path,
+                        created_at_ms, ttl_secs
+                 FROM run_artifacts WHERE run_id = ?1 ORDER BY job_id ASC, name ASC",
+            )
+            .map_err(sql_err("Failed to prepare run_artifacts query"))?;
+        let rows = stmt
+            .query_map(params![run_id], |row| {
+                Ok(ArtifactDescriptor {
+                    job_id: row.get(0)?,
+                    name: row.get(1)?,
+                    sha256: row.get(2)?,
+                    size_bytes: i64_to_u64(row.get::<_, i64>(3)?),
+                    original_rel_path: row.get(4)?,
+                    created_at_ms: i64_to_u64(row.get::<_, i64>(5)?),
+                    ttl_secs: row.get::<_, Option<i64>>(6)?.map(i64_to_u64),
+                })
+            })
+            .map_err(sql_err("Failed to query run_artifacts"))?;
+        for r in rows {
+            artifacts.push(r.map_err(sql_err("Decode artifact failed"))?);
+        }
+    }
+
+    let mut secret_audits = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT job_id, secret_name, provider, accessed_at_ms
+                 FROM secret_audit WHERE run_id = ?1 ORDER BY id ASC",
+            )
+            .map_err(sql_err("Failed to prepare secret_audit query"))?;
+        let rows = stmt
+            .query_map(params![run_id], |row| {
+                Ok(SecretAuditRecord {
+                    job_id: row.get(0)?,
+                    secret_name: row.get(1)?,
+                    provider: row.get(2)?,
+                    accessed_at_ms: i64_to_u64(row.get::<_, i64>(3)?),
+                })
+            })
+            .map_err(sql_err("Failed to query secret_audit"))?;
+        for r in rows {
+            secret_audits.push(r.map_err(sql_err("Decode secret_audit failed"))?);
+        }
+    }
+
+    Ok(Some(RunDetail {
+        run,
+        jobs,
+        cases,
+        artifacts,
+        secret_audits,
+    }))
 }

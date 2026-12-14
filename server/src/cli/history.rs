@@ -3,8 +3,9 @@
 //! CLI subcommand `kat0-pipeline history <list|show|diff|prune>`.
 
 use std::{
-    ffi::OsString,
-    fs,
+    env,
+    ffi::{OsStr, OsString},
+    fs, io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -521,15 +522,27 @@ pub(super) async fn execute(cmd: HistoryCommand) -> RunResult {
             let now_ms = current_unix_ms();
             let report = store.prune(keep_last, max_age_ms, now_ms)?;
 
-            // Clean orphaned snapshot files recorded for pruned runs (regular files only, no symlinks).
+            // Clean orphaned snapshot files recorded for pruned runs (regular `snapshot.json`
+            // files only, no symlinks, confined to expected history/workspace roots).
+            let allowed_roots = allowed_snapshot_roots(&db_path);
             let mut removed_snapshots = 0usize;
             for snap_path in &report.pruned_snapshot_paths {
                 let path = Path::new(snap_path);
-                if let Ok(meta) = fs::symlink_metadata(path)
-                    && meta.file_type().is_file()
-                    && fs::remove_file(path).is_ok()
-                {
-                    removed_snapshots += 1;
+                match try_remove_pruned_snapshot(path, &allowed_roots) {
+                    SnapshotCleanupOutcome::Removed => removed_snapshots += 1,
+                    SnapshotCleanupOutcome::Missing => {}
+                    SnapshotCleanupOutcome::Skipped(reason) => {
+                        eprintln!(
+                            "[kat0] warning: skipped pruned snapshot {}: {reason}",
+                            path.display()
+                        );
+                    }
+                    SnapshotCleanupOutcome::Failed(err) => {
+                        eprintln!(
+                            "[kat0] warning: failed to remove pruned snapshot {}: {err}",
+                            path.display()
+                        );
+                    }
                 }
             }
 
@@ -559,16 +572,100 @@ pub(super) async fn execute(cmd: HistoryCommand) -> RunResult {
     }
 }
 
-pub(crate) fn open_existing_history(path: &Path) -> RunResult<HistoryStore> {
-    if !path.exists() {
-        return Err(format!(
-            "History database {} does not exist yet (run `kat0-pipeline exec --history-db {} ...` first)",
-            path.display(),
-            path.display()
-        )
-        .into());
+#[derive(Debug)]
+enum SnapshotCleanupOutcome {
+    Removed,
+    Missing,
+    Skipped(&'static str),
+    Failed(io::Error),
+}
+
+fn allowed_snapshot_roots(db_path: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_canonical = |candidate: &Path| {
+        let dir = if candidate.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            candidate
+        };
+        if let Ok(canonical) = fs::canonicalize(dir)
+            && !roots.contains(&canonical)
+        {
+            roots.push(canonical);
+        }
+    };
+
+    if let Ok(cwd) = env::current_dir() {
+        push_canonical(&cwd);
     }
-    Ok(HistoryStore::open(path)?)
+    if let Some(parent) = db_path.parent() {
+        push_canonical(parent);
+        if parent.file_name() == Some(OsStr::new(".kat0"))
+            && let Some(grandparent) = parent.parent()
+        {
+            push_canonical(grandparent);
+        }
+    }
+    roots
+}
+
+fn try_remove_pruned_snapshot(path: &Path, allowed_roots: &[PathBuf]) -> SnapshotCleanupOutcome {
+    if path.file_name() != Some(OsStr::new("snapshot.json")) {
+        return SnapshotCleanupOutcome::Skipped("filename is not snapshot.json");
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return SnapshotCleanupOutcome::Skipped("not a regular file (symlinks rejected)");
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return SnapshotCleanupOutcome::Missing;
+        }
+        Err(err) => return SnapshotCleanupOutcome::Failed(err),
+    }
+    let Some(parent) = path.parent() else {
+        return SnapshotCleanupOutcome::Skipped("missing parent directory");
+    };
+    let parent_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let canonical_parent = match fs::canonicalize(parent_dir) {
+        Ok(canonical) => canonical,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return SnapshotCleanupOutcome::Missing;
+        }
+        Err(err) => return SnapshotCleanupOutcome::Failed(err),
+    };
+    if !allowed_roots
+        .iter()
+        .any(|root| canonical_parent.starts_with(root))
+    {
+        return SnapshotCleanupOutcome::Skipped("outside allowed history/workspace roots");
+    }
+    let target = canonical_parent.join("snapshot.json");
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return SnapshotCleanupOutcome::Skipped("not a regular file (symlinks rejected)");
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return SnapshotCleanupOutcome::Missing;
+        }
+        Err(err) => return SnapshotCleanupOutcome::Failed(err),
+    }
+    match fs::remove_file(&target) {
+        Ok(()) => SnapshotCleanupOutcome::Removed,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => SnapshotCleanupOutcome::Missing,
+        Err(err) => SnapshotCleanupOutcome::Failed(err),
+    }
+}
+
+pub(crate) fn open_existing_history(path: &Path) -> RunResult<HistoryStore> {
+    Ok(HistoryStore::open_existing(path)?)
 }
 
 fn current_unix_ms() -> u64 {
@@ -615,5 +712,85 @@ mod tests {
             })
         );
         assert!(parse(&os(&["prune"])).is_err());
+    }
+
+    #[test]
+    fn open_existing_history_rejects_missing_db_without_creating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_dir = dir.path().join("missing-kat0");
+        let db_path = missing_dir.join("history.db");
+
+        let err = open_existing_history(&db_path).unwrap_err();
+        assert!(
+            err.to_string().contains("does not exist yet"),
+            "unexpected error: {err}"
+        );
+        assert!(!db_path.exists());
+        assert!(!missing_dir.exists());
+    }
+
+    #[test]
+    fn pruned_snapshot_cleanup_only_removes_regular_snapshot_json_in_allowed_roots() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let kat0_dir = workspace.path().join(".kat0");
+        fs::create_dir_all(&kat0_dir).unwrap();
+        let db_path = kat0_dir.join("history.db");
+        let _store = HistoryStore::open(&db_path).unwrap();
+
+        let run_dir = workspace.path().join("reports/run-1");
+        fs::create_dir_all(&run_dir).unwrap();
+        let valid_snap = run_dir.join("snapshot.json");
+        fs::write(&valid_snap, "{}").unwrap();
+        let non_snap = run_dir.join("notes.txt");
+        fs::write(&non_snap, "keep").unwrap();
+
+        let outside_snap = outside.path().join("snapshot.json");
+        fs::write(&outside_snap, "{}").unwrap();
+
+        let allowed_roots = allowed_snapshot_roots(&db_path);
+
+        assert!(matches!(
+            try_remove_pruned_snapshot(&valid_snap, &allowed_roots),
+            SnapshotCleanupOutcome::Removed
+        ));
+        assert!(!valid_snap.exists());
+
+        assert!(matches!(
+            try_remove_pruned_snapshot(&non_snap, &allowed_roots),
+            SnapshotCleanupOutcome::Skipped(_)
+        ));
+        assert!(non_snap.exists());
+
+        assert!(matches!(
+            try_remove_pruned_snapshot(&outside_snap, &allowed_roots),
+            SnapshotCleanupOutcome::Skipped(_)
+        ));
+        assert!(outside_snap.exists());
+
+        assert!(matches!(
+            try_remove_pruned_snapshot(&run_dir.join("snapshot.json"), &allowed_roots),
+            SnapshotCleanupOutcome::Missing
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let victim = workspace.path().join("reports/run-1/victim.txt");
+            fs::write(&victim, "do-not-delete").unwrap();
+            let link_dir = workspace.path().join("reports/run-2");
+            fs::create_dir_all(&link_dir).unwrap();
+            let link_snap = link_dir.join("snapshot.json");
+            symlink(&victim, &link_snap).unwrap();
+
+            assert!(matches!(
+                try_remove_pruned_snapshot(&link_snap, &allowed_roots),
+                SnapshotCleanupOutcome::Skipped(_)
+            ));
+            assert!(victim.exists());
+            assert!(fs::symlink_metadata(&link_snap).is_ok());
+        }
     }
 }
