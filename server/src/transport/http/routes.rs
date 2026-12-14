@@ -77,12 +77,19 @@ struct LiveState {
     artifact_store: Option<RunArtifactStore>,
 }
 
-async fn live_panel_page(State(state): State<LiveState>) -> impl IntoResponse {
+async fn live_panel_page(State(state): State<LiveState>) -> Response {
     let published = state.updates.borrow().clone();
+    let Some(json) = published.json() else {
+        return (
+            [(header::CACHE_CONTROL, "no-store")],
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+            .into_response();
+    };
     let html = state
         .bundle
-        .render_live_json(published.json(), !published.is_terminal());
-    ([(header::CACHE_CONTROL, "no-store")], Html(html))
+        .render_live_json(json, !published.is_terminal());
+    ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
 }
 
 async fn live_panel_js(State(state): State<LiveState>) -> impl IntoResponse {
@@ -93,15 +100,23 @@ async fn live_panel_wasm(State(state): State<LiveState>) -> impl IntoResponse {
     panel_wasm_response(&state.bundle)
 }
 
-async fn live_snapshot(State(state): State<LiveState>) -> impl IntoResponse {
+async fn live_snapshot(State(state): State<LiveState>) -> Response {
     let published = state.updates.borrow().clone();
+    let Some(json) = published.json() else {
+        return (
+            [(header::CACHE_CONTROL, "no-store")],
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+            .into_response();
+    };
     (
         [
             (header::CACHE_CONTROL, "no-store"),
             (header::CONTENT_TYPE, "application/json"),
         ],
-        published.json().to_owned(),
+        json.to_owned(),
     )
+        .into_response()
 }
 
 async fn live_sse(State(state): State<LiveState>) -> Response {

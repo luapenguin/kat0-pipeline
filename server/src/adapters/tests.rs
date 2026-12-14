@@ -42,6 +42,22 @@ fn parses_valid_http_probe_urls_and_rejects_malformed_or_injection() {
             path_and_query: "/".into(),
         }
     );
+    assert_eq!(
+        parse_http_url("http://127.0.0.1:8080/healthz?ok=1#section").unwrap(),
+        ParsedHttpUrl {
+            connect_addr: "127.0.0.1:8080".into(),
+            host_header: "127.0.0.1:8080".into(),
+            path_and_query: "/healthz?ok=1".into(),
+        }
+    );
+    assert_eq!(
+        parse_http_url("http://localhost#top").unwrap(),
+        ParsedHttpUrl {
+            connect_addr: "localhost:80".into(),
+            host_header: "localhost".into(),
+            path_and_query: "/".into(),
+        }
+    );
     assert!(parse_http_url("https://example.com").is_err());
     assert!(parse_http_url("http://127.0.0.1:8080/a\r\nX-Inject: 1").is_err());
     assert!(parse_http_url("http://user@127.0.0.1:8080/").is_err());
@@ -59,6 +75,67 @@ fn strips_windows_verbatim_prefix_only_for_local_drive_paths() {
         None
     );
     assert_eq!(strip_verbatim_drive_str("/tmp/tools/adapter.sh"), None);
+}
+
+#[tokio::test]
+async fn http_adapter_records_diagnostic_errors_for_invalid_startup_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_path = dir.path().join("output.env");
+    let env = BTreeMap::new();
+    let adapters = BTreeMap::new();
+    let (_tx, mut cancel_rx) = watch::channel(false);
+    let redactor = Arc::new(Mutex::new(SecretRedactor::new()));
+
+    for (inputs, expected_snippet) in [
+        (BTreeMap::new(), "requires a `url` input"),
+        (
+            BTreeMap::from([
+                ("url".to_owned(), "http://127.0.0.1:8080/ok".to_owned()),
+                ("method".to_owned(), "DELETE".to_owned()),
+            ]),
+            "unsupported method",
+        ),
+        (
+            BTreeMap::from([
+                ("url".to_owned(), "http://127.0.0.1:8080/ok".to_owned()),
+                ("expect_status".to_owned(), "999".to_owned()),
+            ]),
+            "invalid expect_status",
+        ),
+    ] {
+        let notes = Mutex::new(StepErrorNotes::new());
+        let ctx = AdapterRunContext {
+            job_id: "j1",
+            step_id: "s1",
+            cwd: dir.path(),
+            workspace_root: dir.path(),
+            output_path: &output_path,
+            env: &env,
+            timeout_ms: Some(1_000),
+            shutdown_grace: Duration::from_millis(100),
+            external_adapters: &adapters,
+            redactor: &redactor,
+            scrub_stdio: false,
+            route_stdout_to_stderr: false,
+            step_error_notes: &notes,
+        };
+        let outcome = run_adapter_step("http", &inputs, &ctx, &mut cancel_rx).await;
+        assert!(matches!(
+            outcome,
+            StepRunOutcome::Failed(ProtocolFailureKind::Startup)
+        ));
+        let recorded = notes
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            recorded.contains(expected_snippet),
+            "expected diagnostic containing {expected_snippet:?}, got: {recorded:?}"
+        );
+    }
 }
 
 #[cfg(unix)]

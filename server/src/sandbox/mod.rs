@@ -117,8 +117,7 @@ impl SandboxRunner for ProcessSandboxRunner {
                                 "Apptainer .sif path is not valid UTF-8: {}",
                                 canonical_sif.display()
                             );
-                            eprintln!("[kat0-pipeline] {msg}");
-                            store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+                            log_and_capture_sandbox_error(ctx, &msg);
                             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
                         };
                         if let Some(slot) = effective_args
@@ -130,14 +129,12 @@ impl SandboxRunner for ProcessSandboxRunner {
                     }
                     Ok(Err(err)) => {
                         let msg = format!("Sandbox .sif verification failed: {err}");
-                        eprintln!("[kat0-pipeline] {msg}");
-                        store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+                        log_and_capture_sandbox_error(ctx, &msg);
                         return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
                     }
                     Err(err) => {
                         let msg = format!("Sandbox .sif verification task failed: {err}");
-                        eprintln!("[kat0-pipeline] {msg}");
-                        store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+                        log_and_capture_sandbox_error(ctx, &msg);
                         return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
                     }
                 }
@@ -165,8 +162,7 @@ impl SandboxRunner for ProcessSandboxRunner {
                         plan.backend.as_str(),
                         program.display()
                     );
-                    eprintln!("[kat0-pipeline] {msg}");
-                    store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+                    log_and_capture_sandbox_error(ctx, &msg);
                     return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
                 }
             };
@@ -233,6 +229,24 @@ impl SandboxRunner for ProcessSandboxRunner {
     }
 }
 
+pub(super) fn format_redacted_sandbox_error(
+    redactor: &Arc<Mutex<SecretRedactor>>,
+    raw: &str,
+) -> String {
+    scrub_with_redactor(redactor, raw.trim())
+}
+
+pub(super) fn log_and_capture_sandbox_error(ctx: &SandboxExecContext<'_>, raw: &str) {
+    let scrubbed = format_redacted_sandbox_error(ctx.redactor, raw);
+    if scrubbed.is_empty() {
+        return;
+    }
+    eprintln!("[kat0-pipeline] {scrubbed}");
+    if let Some(slot) = ctx.stderr_capture {
+        *lock_recover(slot) = Some(scrubbed);
+    }
+}
+
 pub(super) fn store_captured_stderr(
     target: Option<&Mutex<Option<String>>>,
     redactor: &Arc<Mutex<SecretRedactor>>,
@@ -241,11 +255,10 @@ pub(super) fn store_captured_stderr(
     let Some(slot) = target else {
         return;
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let scrubbed = format_redacted_sandbox_error(redactor, raw);
+    if scrubbed.is_empty() {
         return;
     }
-    let scrubbed = scrub_with_redactor(redactor, trimmed);
     *lock_recover(slot) = Some(scrubbed);
 }
 
@@ -553,6 +566,39 @@ mod tests {
             log.contains("rm -f kat0-test-cancel"),
             "missing cancel cleanup: {log}"
         );
+    }
+
+    #[test]
+    fn sandbox_error_logging_redacts_registered_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let redactor = Arc::new(Mutex::new({
+            let mut r = SecretRedactor::new();
+            r.register(&SecretString::new("sandbox-secret-token-987".to_owned()));
+            r
+        }));
+        let stderr_capture = Mutex::new(None);
+        let ctx = SandboxExecContext {
+            workspace_root: dir.path(),
+            timeout_ms: Some(1_000),
+            shutdown_grace: Duration::from_millis(100),
+            scrub_stdio: true,
+            route_stdout_to_stderr: false,
+            redactor: &redactor,
+            stderr_capture: Some(&stderr_capture),
+        };
+
+        let raw = "Failed to spawn backend with token=sandbox-secret-token-987";
+        let scrubbed = format_redacted_sandbox_error(&redactor, raw);
+        assert!(
+            !scrubbed.contains("sandbox-secret-token-987"),
+            "secret leaked in formatted sandbox error: {scrubbed}"
+        );
+        assert!(scrubbed.contains("[REDACTED]"), "got: {scrubbed}");
+
+        log_and_capture_sandbox_error(&ctx, raw);
+        let captured = stderr_capture.lock().unwrap().clone().unwrap_or_default();
+        assert!(!captured.contains("sandbox-secret-token-987"));
+        assert!(captured.contains("[REDACTED]"));
     }
 
     /// Opt-in real runtime test: requires `podman` installed and an alpine image pulled/available.

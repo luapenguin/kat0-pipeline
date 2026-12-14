@@ -86,7 +86,7 @@ pub(crate) fn resolve_confined_regular_file(
 
 /// Computes the streaming SHA-256 digest of `path` using a fixed 64 KiB buffer ($O(1)$ RAM).
 pub(crate) fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
-    let mut file = fs::File::open(path).map_err(|err| {
+    let mut file = crate::fs_read::open_regular_read(path).map_err(|err| {
         format!(
             "Failed to open {} for SHA-256 verification: {err}",
             path.display()
@@ -201,7 +201,7 @@ pub(crate) fn stage_verified_executable(
         .ok_or_else(|| format!("{label} {rel_path:?} is missing a filename"))?;
     let staged_path = staged_dir.path().join(file_name);
 
-    let mut src = fs::File::open(&canonical_src)
+    let mut src = crate::fs_read::open_regular_read(&canonical_src)
         .map_err(|err| format!("Failed to open {label} {rel_path:?} for verification: {err}"))?;
     let src_meta = src
         .metadata()
@@ -383,6 +383,51 @@ mod tests {
             started.elapsed() < Duration::from_millis(300),
             "NotFound should not enter ETXTBSY backoff (elapsed: {:?})",
             started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_sha256_and_staging_reject_fifo_and_symlink_without_blocking() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("input.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should be available on Unix");
+        assert!(status.success(), "mkfifo failed");
+
+        let started = Instant::now();
+        assert!(
+            sha256_file(&fifo).is_err(),
+            "sha256_file must reject FIFO without blocking"
+        );
+        assert!(
+            stage_verified_executable(
+                dir.path(),
+                "input.fifo",
+                &"a".repeat(64),
+                "Driver",
+                Some(1024)
+            )
+            .is_err(),
+            "stage_verified_executable must reject FIFO without blocking"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "FIFO handling blocked: {:?}",
+            started.elapsed()
+        );
+
+        let real = dir.path().join("real.bin");
+        fs::write(&real, b"hello").unwrap();
+        let link = dir.path().join("link.bin");
+        symlink(&real, &link).unwrap();
+        assert!(
+            sha256_file(&link).is_err(),
+            "sha256_file must reject symlink atomically via open_regular_read"
         );
     }
 }

@@ -602,6 +602,14 @@ async fn artifact_download_endpoint_enforces_attachment_disposition_nosniff_and_
     assert!(lower.contains("x-content-type-options: nosniff"));
     assert!(ok_resp.ends_with("PK\x03\x04payload"));
 
+    // Valid SHA-256 belonging to the active run requested under a different filename must 404.
+    let wrong_name_resp =
+        request(&server, &format!("/artifacts/{}/spoofed.exe", desc.sha256)).await;
+    assert!(
+        wrong_name_resp.starts_with("HTTP/1.1 404"),
+        "expected 404 for mismatched artifact filename, got: {wrong_name_resp}"
+    );
+
     // Blob belonging to another run in the same CAS is NOT served (least privilege).
     let other_run_resp = request(
         &server,

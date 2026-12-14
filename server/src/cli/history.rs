@@ -386,7 +386,7 @@ pub(super) async fn execute(cmd: HistoryCommand) -> RunResult {
                 println!(
                     "{:<22} {:<10} {:>6}ms {:>6} {:>6} {:>6}  {}",
                     run.run_id,
-                    format!("{:?}", run.status).to_ascii_lowercase(),
+                    run.status.as_str(),
                     run.duration_ms,
                     run.summary.cases_passed,
                     run.summary.cases_failed,
@@ -413,7 +413,7 @@ pub(super) async fn execute(cmd: HistoryCommand) -> RunResult {
             println!("Title:    {}", detail.run.title);
             println!(
                 "Status:   {} ({}ms)",
-                format!("{:?}", detail.run.status).to_ascii_lowercase(),
+                detail.run.status.as_str(),
                 detail.run.duration_ms
             );
             println!("Trigger:  {}", detail.run.trigger);
@@ -440,7 +440,7 @@ pub(super) async fn execute(cmd: HistoryCommand) -> RunResult {
                     println!(
                         "  - {} [{}] {}ms (attempts: {})",
                         job.job_id,
-                        format!("{:?}", job.status).to_ascii_lowercase(),
+                        job.status.as_str(),
                         job.duration_ms.unwrap_or(0),
                         job.attempt_count
                     );
@@ -482,8 +482,12 @@ pub(super) async fn execute(cmd: HistoryCommand) -> RunResult {
                 return Ok(());
             }
             println!(
-                "Diff {} ({:?}) -> {} ({:?}) | total duration delta: {:+}ms",
-                diff.run_a, diff.status_a, diff.run_b, diff.status_b, diff.total_duration_delta_ms
+                "Diff {} ({}) -> {} ({}) | total duration delta: {:+}ms",
+                diff.run_a,
+                diff.status_a.as_str(),
+                diff.run_b,
+                diff.status_b.as_str(),
+                diff.total_duration_delta_ms
             );
             println!(
                 "Regressions: {} | Fixes: {} | Other status changes: {}",
@@ -493,14 +497,20 @@ pub(super) async fn execute(cmd: HistoryCommand) -> RunResult {
             );
             for reg in &diff.regressions {
                 println!(
-                    "  [REGRESSION] {}/{}: {:?} -> {:?}",
-                    reg.job_id, reg.case_id, reg.before, reg.after
+                    "  [REGRESSION] {}/{}: {} -> {}",
+                    reg.job_id,
+                    reg.case_id,
+                    reg.before.map_or("none", Status::as_str),
+                    reg.after.map_or("none", Status::as_str)
                 );
             }
             for fix in &diff.fixes {
                 println!(
-                    "  [FIXED]      {}/{}: {:?} -> {:?}",
-                    fix.job_id, fix.case_id, fix.before, fix.after
+                    "  [FIXED]      {}/{}: {} -> {}",
+                    fix.job_id,
+                    fix.case_id,
+                    fix.before.map_or("none", Status::as_str),
+                    fix.after.map_or("none", Status::as_str)
                 );
             }
             for delta in diff.duration_deltas.iter().take(10) {
