@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-13
+
+This release includes all changes from [0.23.0-rc.1](https://github.com/luapenguin/kat0-pipeline/blob/v0.23.0-rc.1/CHANGELOG.md#0230-rc1---2026-12-13), including live report improvements and the SQLite history migration from v5 to v6. Back up the history database before upgrading from 0.22.x: older binaries cannot open the migrated database.
+
 ### Security
 
 - `kat0-pipeline-engine` & `kat0-pipeline` (`server`):
