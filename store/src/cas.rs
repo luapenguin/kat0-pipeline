@@ -51,9 +51,9 @@ impl LocalCasStore {
     /// Opens or initializes a local CAS store at `root` enforcing `quota`.
     pub fn open(root: impl Into<PathBuf>, quota: ArtifactQuota) -> Result<Self, EngineError> {
         let root = root.into();
-        create_dir_private(&root)?;
-        create_dir_private(&root.join("blobs"))?;
-        create_dir_private(&root.join("runs"))?;
+        crate::fs_util::create_dir_all_restricted(&root, "CAS")?;
+        crate::fs_util::create_dir_all_restricted(&root.join("blobs"), "CAS")?;
+        crate::fs_util::create_dir_all_restricted(&root.join("runs"), "CAS")?;
         Ok(Self {
             root,
             quota,
@@ -133,7 +133,7 @@ impl LocalCasStore {
             ))
         })?;
         let blobs_root = self.root.join("blobs");
-        create_dir_private(&blobs_root)?;
+        crate::fs_util::create_dir_all_restricted(&blobs_root, "CAS")?;
         let (staged, digest_bytes, size_bytes) = stream_hash_to_staged_file(
             &mut src,
             &blobs_root,
@@ -279,27 +279,11 @@ impl LocalCasStore {
     pub fn open_verified_blob(&self, sha256_hex: &str) -> Result<(fs::File, u64), EngineError> {
         validate_sha256_hex(sha256_hex)?;
         let path = self.blob_path(sha256_hex);
-        let meta = fs::symlink_metadata(&path).map_err(|err| {
-            EngineError::new(format!("Artifact blob {sha256_hex} not accessible: {err}"))
-        })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(EngineError::new(format!(
-                "Artifact blob {sha256_hex} is not a regular file"
-            )));
-        }
-        let mut file = fs::File::open(&path).map_err(|err| {
-            EngineError::new(format!("Failed to open artifact blob {sha256_hex}: {err}"))
-        })?;
-        let opened_meta = file.metadata().map_err(|err| {
+        let mut file = crate::fs_util::open_regular_nofollow(&path).map_err(|err| {
             EngineError::new(format!(
-                "Failed to inspect open artifact blob {sha256_hex}: {err}"
+                "Failed to open artifact blob {sha256_hex} (symlinks and non-regular files rejected): {err}"
             ))
         })?;
-        if !opened_meta.is_file() {
-            return Err(EngineError::new(format!(
-                "Artifact blob {sha256_hex} is not a regular file"
-            )));
-        }
         let (actual, size_bytes) = hash_open_file_bounded(
             &mut file,
             &path.display().to_string(),
@@ -374,7 +358,7 @@ impl LocalCasStore {
 
     fn write_manifest_locked(&self, manifest: &RunArtifactsManifest) -> Result<(), EngineError> {
         let dir = self.run_dir(&manifest.run_id);
-        create_dir_private(&dir)?;
+        crate::fs_util::create_dir_all_restricted(&dir, "CAS")?;
         let bytes = serde_json::to_vec_pretty(manifest).map_err(|err| {
             EngineError::new(format!("Failed to serialize run artifact manifest: {err}"))
         })?;
@@ -449,7 +433,7 @@ impl LocalCasStore {
     ) -> Result<(), EngineError> {
         let path = self.blob_path(digest);
         if let Some(parent) = path.parent() {
-            create_dir_private(parent)?;
+            crate::fs_util::create_dir_all_restricted(parent, "CAS")?;
         }
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -480,7 +464,7 @@ impl LocalCasStore {
     fn write_blob_if_absent(&self, digest: &str, bytes: &[u8]) -> Result<(), EngineError> {
         let path = self.blob_path(digest);
         if let Some(parent) = path.parent() {
-            create_dir_private(parent)?;
+            crate::fs_util::create_dir_all_restricted(parent, "CAS")?;
         }
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -502,11 +486,8 @@ impl LocalCasStore {
         let parent = path
             .parent()
             .ok_or_else(|| EngineError::new("CAS blob path missing parent directory"))?;
-        match stage_and_persist_noclobber(parent, &path, ".blob-", bytes) {
-            Ok(()) => Ok(()),
-            Err(err) if is_already_exists_error(&err) => Ok(()),
-            Err(err) => Err(err),
-        }
+        let _ = stage_and_persist_noclobber(parent, &path, ".blob-", bytes)?;
+        Ok(())
     }
 }
 
@@ -691,26 +672,6 @@ fn validate_identifier(value: &str, label: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn create_dir_private(path: &Path) -> Result<(), EngineError> {
-    fs::create_dir_all(path).map_err(|err| {
-        EngineError::new(format!(
-            "Failed to create directory {}: {err}",
-            path.display()
-        ))
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            EngineError::new(format!(
-                "Failed to enforce 0700 permissions on directory {}: {err}",
-                path.display()
-            ))
-        })?;
-    }
-    Ok(())
-}
-
 fn encode_sha256_hex(digest: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for &byte in digest {
@@ -827,12 +788,15 @@ fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, EngineError
     Ok(bytes)
 }
 
+/// Writes `bytes` to a temporary file in `parent_dir`, calls `sync_all`, and atomically
+/// publishes it to `dest` without clobbering. Returns `Ok(true)` if created, `Ok(false)` if
+/// `dest` already existed (`io::ErrorKind::AlreadyExists`).
 fn stage_and_persist_noclobber(
     parent_dir: &Path,
     dest: &Path,
     prefix: &str,
     bytes: &[u8],
-) -> Result<(), EngineError> {
+) -> Result<bool, EngineError> {
     let mut tmp: NamedTempFile = tempfile::Builder::new()
         .prefix(prefix)
         .tempfile_in(parent_dir)
@@ -847,19 +811,15 @@ fn stage_and_persist_noclobber(
     tmp.as_file()
         .sync_all()
         .map_err(|err| EngineError::new(format!("Failed to sync staged file: {err}")))?;
-    tmp.persist_noclobber(dest).map_err(|err| {
-        EngineError::new(format!(
+    match tmp.persist_noclobber(dest) {
+        Ok(_) => Ok(true),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(EngineError::new(format!(
             "Failed to persist staged file to {}: {}",
             dest.display(),
             err.error
-        ))
-    })?;
-    Ok(())
-}
-
-fn is_already_exists_error(err: &EngineError) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("file exists") || msg.contains("already exists")
+        ))),
+    }
 }
 
 /// Walks every path component of `rel_path` relative to `workspace_root`, rejecting any symlink.

@@ -18,7 +18,7 @@ use kat0_pipeline_engine::{
 };
 use kat0_pipeline_protocol::limits::{MAX_CHANGED_PATHS, MAX_WORKFLOW_BYTES};
 use kat0_pipeline_store::HistoryStore;
-use tokio::{fs, process::Command};
+use tokio::process::Command;
 
 use crate::{RunResult, wire};
 
@@ -158,11 +158,12 @@ impl WorkflowSource for FsWorkflowSource {
                 "Reusable workflow {normalized:?} escapes workspace root"
             )));
         }
-        std_fs::read_to_string(&canonical_file).map_err(|err| {
-            EngineError::new(format!(
-                "Failed to read reusable workflow {normalized:?}: {err}"
-            ))
-        })
+        crate::fs_read::read_bounded_regular_utf8(
+            &canonical_file,
+            MAX_WORKFLOW_BYTES,
+            &format!("Reusable workflow {normalized:?}"),
+        )
+        .map_err(EngineError::new)
     }
 }
 
@@ -180,20 +181,12 @@ async fn load_lockfile(
             default_path
         }
     };
-    let meta = fs::metadata(&path)
-        .await
-        .map_err(|err| format!("Failed to inspect lockfile {}: {err}", path.display()))?;
-    if meta.len() > MAX_WORKFLOW_BYTES as u64 {
-        return Err(format!(
-            "Workflow lockfile {} exceeds maximum of {} KiB",
-            path.display(),
-            MAX_WORKFLOW_BYTES / 1024
-        )
-        .into());
-    }
-    let content = fs::read_to_string(&path)
-        .await
-        .map_err(|err| format!("Failed to read lockfile {}: {err}", path.display()))?;
+    let content = crate::fs_read::read_bounded_regular_utf8_async(
+        &path,
+        MAX_WORKFLOW_BYTES,
+        "Workflow lockfile",
+    )
+    .await?;
     let lockfile = if path
         .extension()
         .and_then(OsStr::to_str)
@@ -363,20 +356,9 @@ pub(crate) async fn load_and_compile_workflow(
     lockfile_path: Option<&Path>,
 ) -> RunResult<CompiledWorkflow> {
     let format = WorkflowDoc::format_from_extension(path.extension().and_then(OsStr::to_str))?;
-    let meta = fs::metadata(path)
-        .await
-        .map_err(|error| format!("Failed to inspect workflow {}: {error}", path.display()))?;
-    if meta.len() > MAX_WORKFLOW_BYTES as u64 {
-        return Err(format!(
-            "Workflow {} exceeds maximum of {} KiB",
-            path.display(),
-            MAX_WORKFLOW_BYTES / 1024
-        )
-        .into());
-    }
-    let content = fs::read_to_string(path)
-        .await
-        .map_err(|error| format!("Failed to read workflow {}: {error}", path.display()))?;
+    let content =
+        crate::fs_read::read_bounded_regular_utf8_async(path, MAX_WORKFLOW_BYTES, "Workflow")
+            .await?;
     let doc = WorkflowDoc::parse(format, &content)?;
     let lockfile = load_lockfile(workspace_root, lockfile_path).await?;
     let source = FsWorkflowSource {

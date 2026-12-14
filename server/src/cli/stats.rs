@@ -2,7 +2,7 @@
 
 //! CLI subcommand `kat0-pipeline stats --flaky [--window 20] [--quarantine-file <FILE>] [--json]`.
 
-use std::{ffi::OsString, fs, path::PathBuf};
+use std::{ffi::OsString, path::PathBuf};
 
 use kat0_pipeline_engine::{
     DEFAULT_FLAKY_THRESHOLD, DEFAULT_FLAKY_WINDOW, QuarantinePolicy, analyze_flaky_history,
@@ -138,23 +138,12 @@ pub(super) async fn execute(cmd: StatsCommand) -> RunResult {
     let store = open_existing_history(&cmd.db_path)?;
     let quarantine = match &cmd.quarantine_file {
         Some(path) => {
-            let meta = fs::metadata(path).map_err(|err| {
-                format!(
-                    "Failed to inspect quarantine file {}: {err}",
-                    path.display()
-                )
-            })?;
-            if meta.len() > MAX_WORKFLOW_BYTES as u64 {
-                return Err(format!(
-                    "Quarantine file {} exceeds maximum size ({} KiB)",
-                    path.display(),
-                    MAX_WORKFLOW_BYTES / 1024
-                )
-                .into());
-            }
-            let raw = fs::read_to_string(path).map_err(|err| {
-                format!("Failed to read quarantine file {}: {err}", path.display())
-            })?;
+            let raw = crate::fs_read::read_bounded_regular_utf8_async(
+                path,
+                MAX_WORKFLOW_BYTES,
+                "Quarantine file",
+            )
+            .await?;
             let policy = if path
                 .extension()
                 .and_then(|e| e.to_str())

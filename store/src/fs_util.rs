@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Internal filesystem helpers shared by `vault` and `history` stores.
+//! Internal filesystem helpers shared by `cas`, `vault`, and `history` stores.
 
 use std::{
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -61,22 +61,16 @@ pub(crate) fn create_dir_all_restricted(dir: &Path, label: &str) -> Result<(), E
         }
     }
 
+    let mut dir_builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        dir_builder.mode(0o700);
+    }
+
     for path in missing.into_iter().rev() {
-        match fs::create_dir(&path) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(
-                        |err| {
-                            EngineError::new(format!(
-                                "Failed to enforce 0700 permissions on {label} directory {}: {err}",
-                                path.display()
-                            ))
-                        },
-                    )?;
-                }
-            }
+        match dir_builder.create(&path) {
+            Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                 let meta = fs::metadata(&path).map_err(|meta_err| {
                     EngineError::new(format!(
@@ -101,4 +95,44 @@ pub(crate) fn create_dir_all_restricted(dir: &Path, label: &str) -> Result<(), E
     }
 
     Ok(())
+}
+
+/// Opens `path` read-only without following symlinks and without blocking on FIFOs/devices,
+/// verifying that the opened descriptor is a regular file.
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if !FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Refusing to open symlink or non-regular file",
+            ));
+        }
+        Ok(fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Refusing to open symlink or non-regular file",
+            ));
+        }
+        let file = fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Refusing to open non-regular file",
+            ));
+        }
+        Ok(file)
+    }
 }

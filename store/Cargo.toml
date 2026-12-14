@@ -24,5 +24,8 @@ serde_json.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs"] }
+
 [lints]
 workspace = true

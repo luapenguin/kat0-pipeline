@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
 
 use kat0_pipeline_engine::{ShardSpec, ShardStrategy};
 use kat0_pipeline_protocol::limits::{MAX_EVENT_FIELDS, MAX_EVENT_VALUE_BYTES};
@@ -441,11 +441,8 @@ pub(super) async fn execute(parsed: ExecCommand) -> RunResult {
     options.vars_override = parsed.vars;
     let mut event_ctx = BTreeMap::new();
     if let Some(path) = &parsed.event_file {
-        let raw = fs::read(path)
-            .map_err(|err| format!("Failed to read --event-file {}: {err}", path.display()))?;
-        if raw.len() > 64 * 1024 {
-            return Err("--event-file exceeds maximum size of 64 KiB".into());
-        }
+        let raw = crate::fs_read::read_bounded_regular_bytes_async(path, 64 * 1024, "--event-file")
+            .await?;
         let map: BTreeMap<String, String> = serde_json::from_slice(&raw)
             .map_err(|err| format!("Invalid JSON object in --event-file: {err}"))?;
         if map.len() > MAX_EVENT_FIELDS {

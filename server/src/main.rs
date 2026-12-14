@@ -9,6 +9,7 @@ mod bundle;
 mod cli;
 mod confined;
 mod exec;
+mod fs_read;
 mod import;
 mod junit;
 mod prepare;

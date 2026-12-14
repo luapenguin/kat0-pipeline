@@ -169,14 +169,11 @@ impl EncryptedVaultProvider {
             )));
         }
         let path = path.into();
-        let entries = match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(EngineError::new(format!(
-                        "Vault path {} must be a regular file (symlinks rejected)",
-                        path.display()
-                    )));
-                }
+        let entries = match crate::fs_util::open_regular_nofollow(&path) {
+            Ok(file) => {
+                let meta = file.metadata().map_err(|err| {
+                    EngineError::new(format!("Failed to inspect vault {}: {err}", path.display()))
+                })?;
                 if meta.len() > MAX_VAULT_FILE_BYTES {
                     return Err(EngineError::new(format!(
                         "Vault file {} exceeds maximum of {} MiB",
@@ -184,9 +181,6 @@ impl EncryptedVaultProvider {
                         MAX_VAULT_FILE_BYTES / (1024 * 1024)
                     )));
                 }
-                let file = fs::File::open(&path).map_err(|err| {
-                    EngineError::new(format!("Failed to open vault {}: {err}", path.display()))
-                })?;
                 let mut raw = String::new();
                 file.take(MAX_VAULT_FILE_BYTES.saturating_add(1))
                     .read_to_string(&mut raw)
@@ -201,7 +195,7 @@ impl EncryptedVaultProvider {
             Err(err) if err.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(err) => {
                 return Err(EngineError::new(format!(
-                    "Failed to inspect vault {}: {err}",
+                    "Failed to open vault {} (must be a regular file, symlinks rejected): {err}",
                     path.display()
                 )));
             }
@@ -746,6 +740,39 @@ mod tests {
                 .mode()
                 & 0o777,
             0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_open_rejects_symlink_atomically() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let real_vault = outside.path().join("real.enc");
+        let mut vault = EncryptedVaultProvider::open_with_iterations(
+            &real_vault,
+            SecretString::new("master-pass-sym"),
+            10_000,
+        )
+        .unwrap();
+        vault
+            .set_secret("TOKEN", SecretString::new("secret-val"))
+            .unwrap();
+
+        let link_vault = dir.path().join("link.enc");
+        symlink(&real_vault, &link_vault).unwrap();
+
+        let err = EncryptedVaultProvider::open_with_iterations(
+            &link_vault,
+            SecretString::new("master-pass-sym"),
+            10_000,
+        )
+        .expect_err("symlinked vault path must be rejected via O_NOFOLLOW");
+        assert!(
+            err.to_string().contains("symlinks rejected"),
+            "expected symlink rejection error, got: {err}"
         );
     }
 }

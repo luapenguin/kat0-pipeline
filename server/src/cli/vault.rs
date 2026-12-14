@@ -9,6 +9,7 @@ use std::{
 };
 
 use kat0_pipeline_engine::{SecretProvider as _, SecretString, validate_secret_name};
+use kat0_pipeline_protocol::limits::MAX_SECRET_VALUE_BYTES;
 use kat0_pipeline_store::{EncryptedVaultProvider, VAULT_KEY_ENV};
 
 use crate::RunResult;
@@ -27,8 +28,8 @@ Requires the master passphrase in KAT0_PIPELINE_VAULT_KEY. Values are never echo
 
 OPTIONS:
     --vault <FILE>              Encrypted vault path (default: .kat0/vault.enc)
-    --from-env <ENV_VAR>        Read the secret value from host environment variable <ENV_VAR>
-    --value <VAL>               Provide secret value directly (or omit to read from stdin)
+    --from-env <ENV_VAR>        Read the secret value from host environment variable <ENV_VAR> (recommended)
+    --value <VAL>               Provide secret value directly (avoid on shared hosts—visible in argv/shell history; prefer --from-env or stdin)
     -h, --help                  Print help information";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -211,12 +212,7 @@ pub(super) async fn execute(cmd: VaultCommand) -> RunResult {
                     SecretString::new(raw)
                 }
                 VaultValueSource::Literal(secret) => secret,
-                VaultValueSource::Stdin => {
-                    let mut buf = String::new();
-                    io::stdin().read_to_string(&mut buf)?;
-                    let trimmed = buf.trim_end_matches(['\r', '\n']).to_owned();
-                    SecretString::new(trimmed)
-                }
+                VaultValueSource::Stdin => read_bounded_stdin_secret(io::stdin().lock())?,
             };
             let mut vault = EncryptedVaultProvider::open_from_env(&vault_path)?;
             vault.set_secret(&name, value)?;
@@ -253,6 +249,25 @@ pub(super) async fn execute(cmd: VaultCommand) -> RunResult {
     }
 }
 
+fn read_bounded_stdin_secret(reader: impl io::Read) -> Result<SecretString, String> {
+    let max_with_crlf = MAX_SECRET_VALUE_BYTES.saturating_add(2);
+    let mut buf = String::with_capacity(max_with_crlf.saturating_add(1));
+    reader
+        .take((max_with_crlf as u64).saturating_add(1))
+        .read_to_string(&mut buf)
+        .map_err(|err| format!("Failed to read secret from stdin: {err}"))?;
+    let trimmed_len = buf.trim_end_matches(['\r', '\n']).len();
+    buf.truncate(trimmed_len);
+    let secret = SecretString::new(buf);
+    if secret.expose_secret().len() > MAX_SECRET_VALUE_BYTES {
+        return Err(format!(
+            "Secret value from stdin exceeds maximum of {} KiB",
+            MAX_SECRET_VALUE_BYTES / 1024
+        ));
+    }
+    Ok(secret)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +294,21 @@ mod tests {
         );
         assert!(parse(&os(&["set", "bad-name", "--from-env", "X"])).is_err());
         assert!(parse(&os(&["set", "API_KEY", "--from-env", "A", "--value", "B"])).is_err());
+    }
+
+    #[test]
+    fn read_bounded_stdin_secret_trims_crlf_and_enforces_quota() {
+        let exact = format!("{}\r\n", "s".repeat(MAX_SECRET_VALUE_BYTES));
+        let parsed = read_bounded_stdin_secret(exact.as_bytes()).unwrap();
+        assert_eq!(parsed.expose_secret().len(), MAX_SECRET_VALUE_BYTES);
+        assert!(parsed.expose_secret().bytes().all(|b| b == b's'));
+
+        let over = "x".repeat(MAX_SECRET_VALUE_BYTES + 1);
+        let err = read_bounded_stdin_secret(over.as_bytes())
+            .expect_err("stdin secret exceeding MAX_SECRET_VALUE_BYTES must fail");
+        assert!(
+            err.contains("exceeds maximum"),
+            "unexpected oversized stdin secret error: {err}"
+        );
     }
 }

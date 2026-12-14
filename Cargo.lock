@@ -1344,6 +1344,7 @@ dependencies = [
  "kat0-pipeline-protocol",
  "pbkdf2",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
