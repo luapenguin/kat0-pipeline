@@ -577,7 +577,7 @@ fn unique_container_name(base: &str, used: &mut BTreeSet<String>) -> String {
     for idx in 2u32.. {
         let suffix = format!("-{idx}");
         let max_prefix = MAX_ID_BYTES.saturating_sub(suffix.len());
-        let prefix = &base[..base.len().min(max_prefix)];
+        let prefix = base.get(..base.len().min(max_prefix)).unwrap_or(base);
         let candidate = format!("{prefix}{suffix}");
         if used.insert(candidate.clone()) {
             return candidate;

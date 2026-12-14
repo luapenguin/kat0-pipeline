@@ -3,7 +3,7 @@
 //! Release binary compilation (`cargo build --release --locked --target <triple>`) and native
 //! smoke test (`--version` + `sample` producing `index.html`).
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 use super::{
     command::run_command,
@@ -106,7 +106,7 @@ fn run_native_smoke(binary: &Path) -> ReleaseResult {
         &[("PIPELINE_REPORT_ROOT", out_str), ("PIPELINE_NO_OPEN", "1")],
     )?;
 
-    if !contains_index_html(out_dir.path())? {
+    if !crate::contains_file_named(out_dir.path(), "index.html")? {
         return Err(format!(
             "Smoke test `sample` did not produce index.html under {}",
             out_dir.path().display()
@@ -115,18 +115,4 @@ fn run_native_smoke(binary: &Path) -> ReleaseResult {
     }
     println!("Native smoke test passed for {}", binary.display());
     Ok(())
-}
-
-fn contains_index_html(dir: &Path) -> ReleaseResult<bool> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_file() && entry.file_name() == "index.html" {
-            return Ok(true);
-        }
-        if file_type.is_dir() && contains_index_html(&entry.path())? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }

@@ -83,55 +83,56 @@ pub fn redact_common_credentials(input: &str) -> String {
 
 fn redact_url_userinfo(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-    while let Some(rel_scheme) = input[cursor..].find("://") {
-        let authority_start = cursor + rel_scheme + 3;
-        out.push_str(&input[cursor..authority_start]);
-        let rest = &input[authority_start..];
-        let authority_end = rest
+    let mut rest = input;
+    while let Some((before_scheme, after_scheme)) = rest.split_once("://") {
+        out.push_str(before_scheme);
+        out.push_str("://");
+        let authority_end = after_scheme
             .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '"' | '\'' | ')'))
-            .unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        if let Some(at_pos) = authority.rfind('@') {
+            .unwrap_or(after_scheme.len());
+        let authority = after_scheme.get(..authority_end).unwrap_or(after_scheme);
+        if let Some((_, host_part)) = authority.rsplit_once('@') {
             out.push_str(REDACTED);
             out.push('@');
-            out.push_str(&authority[at_pos + 1..]);
+            out.push_str(host_part);
         } else {
             out.push_str(authority);
         }
-        cursor = authority_start + authority_end;
+        rest = after_scheme.get(authority_end..).unwrap_or_default();
     }
-    out.push_str(&input[cursor..]);
+    out.push_str(rest);
     out
 }
 
 fn redact_bearer_tokens(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        let remaining = &input[cursor..];
-        if remaining.len() > 7
-            && remaining
+    let mut remaining = input;
+    while !remaining.is_empty() {
+        if let Some(prefix) = remaining.get(..7)
+            && prefix
                 .as_bytes()
                 .get(..6)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer"))
-            && remaining.as_bytes().get(6) == Some(&b' ')
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"bearer"))
+            && prefix.as_bytes().get(6) == Some(&b' ')
+            && let Some(after_prefix) = remaining.get(7..)
+            && !after_prefix.is_empty()
         {
-            out.push_str(&remaining[..7]);
-            let after_prefix = &remaining[7..];
             let token_len = after_prefix
                 .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | ')'))
                 .unwrap_or(after_prefix.len());
             if token_len > 0 {
+                out.push_str(prefix);
                 out.push_str(REDACTED);
-                cursor += 7 + token_len;
+                remaining = after_prefix.get(token_len..).unwrap_or_default();
                 continue;
             }
         }
-        let ch = remaining.chars().next().unwrap_or_default();
+        let mut chars = remaining.chars();
+        let Some(ch) = chars.next() else {
+            break;
+        };
         out.push(ch);
-        cursor += ch.len_utf8();
+        remaining = chars.as_str();
     }
     out
 }

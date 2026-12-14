@@ -956,7 +956,7 @@ publish_crates = "workflows/release-publish-crates.toml"
         ("\n  promote:\n", "GH_TOKEN:"),
     ] {
         let start = gh_a.find(job_header).expect("missing publish job");
-        let slice = &gh_a[start..];
+        let slice = gh_a.get(start..).expect("job header slice");
         let build_idx = slice
             .find("cargo build --locked -p xtask")
             .expect("missing precompile step");
@@ -1206,7 +1206,9 @@ native_smoke = true
     let draft_start = gh_a
         .find("\n  publish-draft:\n")
         .expect("missing publish-draft job");
-    let attest_block = &gh_a[attest_start..draft_start];
+    let attest_block = gh_a
+        .get(attest_start..draft_start)
+        .expect("attest block slice");
     assert!(attest_block.contains("needs: [verify, build, gate]"));
     assert!(attest_block.contains("contents: read"));
     assert!(attest_block.contains("id-token: write"));

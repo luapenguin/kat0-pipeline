@@ -334,7 +334,14 @@ pub(crate) fn parse_duration_ms(raw: &str) -> Result<u64, String> {
             "Invalid duration {raw:?}; expected <number><d|h|m|s> (e.g. 30d, 12h)"
         ));
     }
-    let (num_part, unit) = trimmed.split_at(trimmed.len() - 1);
+    let Some(unit) = trimmed.chars().next_back() else {
+        return Err(format!(
+            "Invalid duration {raw:?}; expected <number><d|h|m|s> (e.g. 30d, 12h)"
+        ));
+    };
+    let num_part = trimmed
+        .get(..trimmed.len().saturating_sub(unit.len_utf8()))
+        .unwrap_or_default();
     let amount: u64 = num_part
         .parse()
         .map_err(|_| format!("Invalid duration number in {raw:?}"))?;
@@ -342,10 +349,10 @@ pub(crate) fn parse_duration_ms(raw: &str) -> Result<u64, String> {
         return Err(format!("Duration {raw:?} must be greater than zero"));
     }
     let multiplier = match unit {
-        "s" => 1_000u64,
-        "m" => 60_000u64,
-        "h" => 3_600_000u64,
-        "d" => 86_400_000u64,
+        's' => 1_000u64,
+        'm' => 60_000u64,
+        'h' => 3_600_000u64,
+        'd' => 86_400_000u64,
         _ => {
             return Err(format!(
                 "Unsupported duration unit {unit:?} in {raw:?}; expected s, m, h, or d"
@@ -358,6 +365,12 @@ pub(crate) fn parse_duration_ms(raw: &str) -> Result<u64, String> {
 }
 
 pub(super) async fn execute(cmd: HistoryCommand) -> RunResult {
+    tokio::task::spawn_blocking(move || execute_sync(cmd))
+        .await
+        .map_err(|err| format!("History task failed: {err}"))?
+}
+
+fn execute_sync(cmd: HistoryCommand) -> RunResult {
     match cmd {
         HistoryCommand::List {
             db_path,
@@ -699,6 +712,7 @@ mod tests {
         assert_eq!(parse_duration_ms("12h").unwrap(), 12 * 3_600_000);
         assert!(parse_duration_ms("0d").is_err());
         assert!(parse_duration_ms("10w").is_err());
+        assert!(parse_duration_ms("30é").is_err());
 
         assert_eq!(
             parse(&os(&[

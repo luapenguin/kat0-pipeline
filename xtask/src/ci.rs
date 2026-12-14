@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{TaskResult, panel, policy};
+use crate::{TaskResult, contains_file_named, panel, policy};
 
 const MSRV_CORE: &str = "1.89.0";
 const MSRV_PLAYWRIGHT: &str = "1.95.0";
@@ -526,20 +526,6 @@ fn verify_crate_archive_sizes(package_dir: &Path, expected_count: usize) -> Task
         );
     }
     Ok(())
-}
-
-fn contains_file_named(dir: &Path, target_name: &str) -> TaskResult<bool> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_file() && entry.file_name() == target_name {
-            return Ok(true);
-        }
-        if file_type.is_dir() && contains_file_named(&entry.path(), target_name)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn extend_package_flags<'a>(args: &mut Vec<&'a str>, crates: &[&'a str]) {

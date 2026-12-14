@@ -156,7 +156,7 @@ fn truncate_message(input: &str, max_bytes: usize) -> String {
     while end > 0 && !input.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}...", &input[..end])
+    format!("{}...", input.get(..end).unwrap_or_default())
 }
 
 fn read_bounded_line<R: io::Read>(reader: &mut R) -> ReleaseResult<String> {

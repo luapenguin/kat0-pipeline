@@ -781,7 +781,7 @@ async fn artifact_download_rejects_tampered_blob_with_empty_404_and_streams_mult
     let blob_path = store_dir
         .path()
         .join("blobs")
-        .join(&desc.sha256[..2])
+        .join(desc.sha256.get(..2).unwrap())
         .join(&desc.sha256);
     let mut tampered = std::fs::read(&blob_path).unwrap();
     tampered[0] ^= 0x01;

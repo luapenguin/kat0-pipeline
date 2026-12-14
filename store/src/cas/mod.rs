@@ -124,10 +124,8 @@ impl LocalCasStore {
     }
 
     fn blob_path(&self, sha256_hex: &str) -> PathBuf {
-        self.root
-            .join("blobs")
-            .join(&sha256_hex[..2])
-            .join(sha256_hex)
+        let bucket = sha256_hex.get(..2).unwrap_or(sha256_hex);
+        self.root.join("blobs").join(bucket).join(sha256_hex)
     }
 
     fn run_dir(&self, run_id: &str) -> PathBuf {

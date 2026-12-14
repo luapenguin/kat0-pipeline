@@ -135,7 +135,6 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedStats, String> {
 }
 
 pub(super) async fn execute(cmd: StatsCommand) -> RunResult {
-    let store = open_existing_history(&cmd.db_path)?;
     let quarantine = match &cmd.quarantine_file {
         Some(path) => {
             let raw = crate::fs_read::read_bounded_regular_utf8_async(
@@ -158,13 +157,17 @@ pub(super) async fn execute(cmd: StatsCommand) -> RunResult {
         None => None,
     };
 
-    let observations = store.recent_case_observations(cmd.window)?;
-    let report = analyze_flaky_history(
-        &observations,
-        cmd.window,
-        cmd.threshold,
-        quarantine.as_ref(),
-    )?;
+    let db_path = cmd.db_path;
+    let window = cmd.window;
+    let threshold = cmd.threshold;
+    let report = tokio::task::spawn_blocking(move || -> RunResult<_> {
+        let store = open_existing_history(&db_path)?;
+        let observations = store.recent_case_observations(window)?;
+        let report = analyze_flaky_history(&observations, window, threshold, quarantine.as_ref())?;
+        Ok(report)
+    })
+    .await
+    .map_err(|err| format!("Stats analysis task failed: {err}"))??;
 
     if cmd.json {
         println!("{}", serde_json::to_string_pretty(&report)?);

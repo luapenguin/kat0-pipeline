@@ -198,6 +198,12 @@ fn parse_remove(args: &[OsString]) -> Result<ParsedVault, String> {
 }
 
 pub(super) async fn execute(cmd: VaultCommand) -> RunResult {
+    tokio::task::spawn_blocking(move || execute_sync(cmd))
+        .await
+        .map_err(|err| format!("Vault task failed: {err}"))?
+}
+
+fn execute_sync(cmd: VaultCommand) -> RunResult {
     match cmd {
         VaultCommand::Set {
             vault_path,
