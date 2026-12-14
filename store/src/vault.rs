@@ -170,113 +170,92 @@ impl EncryptedVaultProvider {
             )));
         }
         let path = path.into();
-        let entries = match crate::fs_util::open_regular_nofollow(&path) {
-            Ok(file) => {
-                let meta = file.metadata().map_err(|err| {
-                    EngineError::new(format!("Failed to inspect vault {}: {err}", path.display()))
-                })?;
-                if meta.len() > MAX_VAULT_FILE_BYTES {
-                    return Err(EngineError::new(format!(
-                        "Vault file {} exceeds maximum of {} MiB",
-                        path.display(),
-                        MAX_VAULT_FILE_BYTES / (1024 * 1024)
-                    )));
-                }
-                let mut raw = String::new();
-                file.take(MAX_VAULT_FILE_BYTES.saturating_add(1))
-                    .read_to_string(&mut raw)
-                    .map_err(|err| {
-                        EngineError::new(format!("Failed to read vault {}: {err}", path.display()))
-                    })?;
-                if raw.len() as u64 > MAX_VAULT_FILE_BYTES {
-                    return Err(EngineError::new("Vault file exceeds maximum allowed size"));
-                }
-                decrypt_envelope_json(&raw, &master_key)?
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(err) => {
-                return Err(EngineError::new(format!(
-                    "Failed to open vault {} (must be a regular file, symlinks rejected): {err}",
-                    path.display()
-                )));
-            }
+        let lock_path = vault_lock_path(&path);
+        let (entries, disk_iterations) = {
+            let _shared_lock =
+                crate::fs_util::FileLockGuard::try_lock_shared_if_exists(&lock_path, "vault")?;
+            load_vault_entries_from_disk(&path, &master_key)?
         };
+        let effective_iterations = disk_iterations.map_or(iterations, |disk| disk.max(iterations));
 
         Ok(Self {
             path,
             master_key,
-            iterations,
+            iterations: effective_iterations,
             entries,
         })
     }
 
     /// Inserts or updates a secret and atomically re-encrypts the vault on disk with `0600` perms.
+    ///
+    /// Acquires an exclusive advisory lock on the sibling `<vault>.lock` file, reloads the latest
+    /// on-disk vault state, applies only this mutation, enforces [`MAX_VAULT_FILE_BYTES`] before
+    /// publishing, and commits the updated map to memory only after atomic `persist` succeeds.
     pub fn set_secret(&mut self, name: &str, value: SecretString) -> Result<(), EngineError> {
         validate_secret_name(name)?;
         validate_secret_value(value.expose_secret())?;
-        if !self.entries.contains_key(name) && self.entries.len() >= MAX_VAULT_SECRETS {
-            return Err(EngineError::new(format!(
-                "Vault exceeds maximum of {MAX_VAULT_SECRETS} secrets"
-            )));
-        }
-        self.entries.insert(name.to_owned(), value);
-        self.save()
+        let key_name = name.to_owned();
+        self.mutate_locked(|entries| {
+            if !entries.contains_key(&key_name) && entries.len() >= MAX_VAULT_SECRETS {
+                return Err(EngineError::new(format!(
+                    "Vault exceeds maximum of {MAX_VAULT_SECRETS} secrets"
+                )));
+            }
+            entries.insert(key_name, value);
+            Ok(true)
+        })
+        .map(|_| ())
     }
 
     /// Removes a secret by name and atomically persists the updated encrypted vault.
+    ///
+    /// Acquires an exclusive advisory lock on `<vault>.lock`, reloads the latest on-disk vault
+    /// state, removes only `name` if present, persists atomically, and commits to memory only on
+    /// success.
     pub fn remove_secret(&mut self, name: &str) -> Result<bool, EngineError> {
         validate_secret_name(name)?;
-        let existed = self.entries.remove(name).is_some();
-        if existed {
-            self.save()?;
+        let lock_path = vault_lock_path(&self.path);
+        if !self.entries.contains_key(name) && is_not_found(&self.path) && is_not_found(&lock_path)
+        {
+            return Ok(false);
         }
-        Ok(existed)
+        self.mutate_locked(|entries| Ok(entries.remove(name).is_some()))
     }
 
-    fn save(&self) -> Result<(), EngineError> {
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+    fn mutate_locked<F>(&mut self, mutate: F) -> Result<bool, EngineError>
+    where
+        F: FnOnce(&mut BTreeMap<String, SecretString>) -> Result<bool, EngineError>,
+    {
+        let parent = vault_parent_dir(&self.path);
         crate::fs_util::create_dir_all_restricted(parent, "vault")?;
 
-        let envelope = encrypt_entries(&self.entries, &self.master_key, self.iterations)?;
-        let bytes = serde_json::to_vec_pretty(&envelope).map_err(|err| {
-            EngineError::new(format!("Failed to serialize vault envelope: {err}"))
-        })?;
+        let lock_path = vault_lock_path(&self.path);
+        let _guard = crate::fs_util::FileLockGuard::lock_exclusive(&lock_path, "vault")?;
 
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".vault-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            builder.permissions(fs::Permissions::from_mode(0o600));
-        }
-        let mut staged = builder
-            .tempfile_in(parent)
-            .map_err(|err| EngineError::new(format!("Failed to stage vault file: {err}")))?;
-        staged
-            .write_all(&bytes)
-            .map_err(|err| EngineError::new(format!("Failed to write vault file: {err}")))?;
-        staged
-            .as_file()
-            .sync_all()
-            .map_err(|err| EngineError::new(format!("Failed to sync vault file: {err}")))?;
-        staged
-            .persist(&self.path)
-            .map_err(|err| EngineError::new(format!("Failed to persist vault file: {err}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-                EngineError::new(format!(
-                    "Failed to enforce 0600 permissions on vault file {}: {err}",
-                    self.path.display()
-                ))
+        let (mut next_entries, disk_iterations) =
+            load_vault_entries_from_disk(&self.path, &self.master_key)?;
+        let effective_iterations =
+            disk_iterations.map_or(self.iterations, |disk| disk.max(self.iterations));
+
+        let changed = mutate(&mut next_entries)?;
+        if changed {
+            let envelope = encrypt_entries(&next_entries, &self.master_key, effective_iterations)?;
+            let bytes = serde_json::to_vec_pretty(&envelope).map_err(|err| {
+                EngineError::new(format!("Failed to serialize vault envelope: {err}"))
             })?;
+            if bytes.len() as u64 > MAX_VAULT_FILE_BYTES {
+                return Err(EngineError::new(format!(
+                    "Encrypted vault exceeds maximum file size of {} MiB ({} bytes)",
+                    MAX_VAULT_FILE_BYTES / (1024 * 1024),
+                    bytes.len()
+                )));
+            }
+            persist_vault_bytes(&self.path, parent, &bytes)?;
         }
-        Ok(())
+
+        self.entries = next_entries;
+        self.iterations = effective_iterations;
+        Ok(changed)
     }
 }
 
@@ -386,6 +365,13 @@ pub fn decrypt_envelope_json(
     raw_json: &str,
     master_key: &SecretString,
 ) -> Result<BTreeMap<String, SecretString>, EngineError> {
+    decrypt_envelope_json_with_iterations(raw_json, master_key).map(|(entries, _)| entries)
+}
+
+fn decrypt_envelope_json_with_iterations(
+    raw_json: &str,
+    master_key: &SecretString,
+) -> Result<(BTreeMap<String, SecretString>, u32), EngineError> {
     if raw_json.len() as u64 > MAX_VAULT_FILE_BYTES {
         return Err(EngineError::new("Vault envelope exceeds maximum size"));
     }
@@ -469,7 +455,98 @@ pub fn decrypt_envelope_json(
         }
         entries.insert(name, SecretString::new(value));
     }
-    Ok(entries)
+    Ok((entries, envelope.iterations))
+}
+
+fn vault_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn vault_lock_path(path: &Path) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(".lock");
+    PathBuf::from(raw)
+}
+
+fn is_not_found(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(err) if err.kind() == io::ErrorKind::NotFound)
+}
+
+fn load_vault_entries_from_disk(
+    path: &Path,
+    master_key: &SecretString,
+) -> Result<(BTreeMap<String, SecretString>, Option<u32>), EngineError> {
+    match crate::fs_util::open_regular_nofollow(path) {
+        Ok(file) => {
+            let meta = file.metadata().map_err(|err| {
+                EngineError::new(format!("Failed to inspect vault {}: {err}", path.display()))
+            })?;
+            if meta.len() > MAX_VAULT_FILE_BYTES {
+                return Err(EngineError::new(format!(
+                    "Vault file {} exceeds maximum of {} MiB",
+                    path.display(),
+                    MAX_VAULT_FILE_BYTES / (1024 * 1024)
+                )));
+            }
+            let mut raw = String::new();
+            file.take(MAX_VAULT_FILE_BYTES.saturating_add(1))
+                .read_to_string(&mut raw)
+                .map_err(|err| {
+                    EngineError::new(format!("Failed to read vault {}: {err}", path.display()))
+                })?;
+            if raw.len() as u64 > MAX_VAULT_FILE_BYTES {
+                return Err(EngineError::new("Vault file exceeds maximum allowed size"));
+            }
+            let (entries, iterations) = decrypt_envelope_json_with_iterations(&raw, master_key)?;
+            Ok((entries, Some(iterations)))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok((BTreeMap::new(), None)),
+        Err(err) => Err(EngineError::new(format!(
+            "Failed to open vault {} (must be a regular file, symlinks rejected): {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn persist_vault_bytes(path: &Path, parent: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".vault-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o600));
+    }
+    let mut staged = builder
+        .tempfile_in(parent)
+        .map_err(|err| EngineError::new(format!("Failed to stage vault file: {err}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Apply `fchmod` on the open descriptor before `persist` so the published file always has
+        // exact `0600` permissions regardless of umask without ever following symlinks.
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| {
+                EngineError::new(format!(
+                    "Failed to enforce 0600 permissions on staged vault file {}: {err}",
+                    path.display()
+                ))
+            })?;
+    }
+    staged
+        .write_all(bytes)
+        .map_err(|err| EngineError::new(format!("Failed to write vault file: {err}")))?;
+    staged
+        .as_file()
+        .sync_all()
+        .map_err(|err| EngineError::new(format!("Failed to sync vault file: {err}")))?;
+    staged
+        .persist(path)
+        .map_err(|err| EngineError::new(format!("Failed to persist vault file: {err}")))?;
+    Ok(())
 }
 
 fn encrypt_entries(
@@ -764,5 +841,276 @@ mod tests {
             err.to_string().contains("symlinks rejected"),
             "expected symlink rejection error, got: {err}"
         );
+    }
+
+    #[test]
+    fn vault_enforces_4mib_file_limit_at_exact_boundary_plus_one_and_json_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("bounded.enc");
+        let key = SecretString::new("master-pass-v1-quota");
+
+        // Seed a 63-entry vault in a single KDF pass so the test stays sub-second in debug builds
+        // while exercising `open_with_iterations` and `set_secret` right at the 4 MiB boundary.
+        let full_chunk = "a".repeat(32_768);
+        let mut seed_entries = BTreeMap::new();
+        for idx in 1..=63 {
+            seed_entries.insert(format!("DEMO_{idx}"), SecretString::new(full_chunk.clone()));
+        }
+        let seed_env = encrypt_entries(&seed_entries, &key, 10_000).unwrap();
+        let seed_bytes = serde_json::to_vec_pretty(&seed_env).unwrap();
+        persist_vault_bytes(&vault_path, dir.path(), &seed_bytes).unwrap();
+
+        let mut vault =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key.clone(), 10_000).unwrap();
+        let size_63 = fs::metadata(&vault_path).unwrap().len();
+        assert!(size_63 <= MAX_VAULT_FILE_BYTES);
+
+        // Compute the exact remaining value length so the serialized envelope hits MAX_VAULT_FILE_BYTES
+        // (or within 1 byte since each plaintext byte encodes to 2 hex characters).
+        // Adding key `"EDGE"` with an empty value adds `,"EDGE":""` = 10 plaintext bytes -> 20 hex bytes.
+        let remaining_bytes = usize::try_from(MAX_VAULT_FILE_BYTES - size_63).unwrap();
+        let overhead_for_edge_entry = 20usize;
+        let max_plain_chars = (remaining_bytes - overhead_for_edge_entry) / 2;
+        let odd_pad = (remaining_bytes - overhead_for_edge_entry) % 2;
+        let exact_key = if odd_pad == 1 { "EDGEX" } else { "EDGE" };
+        let exact_chars = if odd_pad == 1 {
+            max_plain_chars.saturating_sub(1)
+        } else {
+            max_plain_chars
+        };
+        vault
+            .set_secret(exact_key, SecretString::new("b".repeat(exact_chars)))
+            .unwrap();
+        let exact_size = fs::metadata(&vault_path).unwrap().len();
+        assert!(
+            exact_size <= MAX_VAULT_FILE_BYTES && MAX_VAULT_FILE_BYTES - exact_size <= 2,
+            "expected serialized size right at 4 MiB boundary, got {exact_size}"
+        );
+
+        // Every accepted write must be immediately reopenable.
+        let reopened_ok =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key.clone(), 10_000).unwrap();
+        assert_eq!(reopened_ok.list_names().unwrap().len(), 64);
+
+        let disk_before_overflow = fs::read(&vault_path).unwrap();
+
+        // +1 plaintext byte (exceeding 4 MiB by 1..=2 bytes) must be rejected without touching disk
+        // or mutating the in-memory provider state.
+        let overflow_err = vault
+            .set_secret(exact_key, SecretString::new("b".repeat(exact_chars + 2)))
+            .expect_err("write exceeding 4 MiB must fail before persist");
+        assert!(
+            overflow_err.to_string().contains("4 MiB"),
+            "unexpected overflow error: {overflow_err}"
+        );
+        assert_eq!(
+            fs::read(&vault_path).unwrap(),
+            disk_before_overflow,
+            "rejected write must leave previous vault file byte-for-byte intact"
+        );
+        assert_eq!(
+            vault
+                .get_secret(exact_key)
+                .unwrap()
+                .unwrap()
+                .expose_secret()
+                .len(),
+            exact_chars,
+            "rejected write must leave in-memory secret unchanged"
+        );
+
+        // JSON-escaped characters (`"` -> `\"`) double plaintext JSON size and must also be caught.
+        let escaped_err = vault
+            .set_secret("ESCAPED_OVERFLOW", SecretString::new("\"".repeat(100)))
+            .expect_err("JSON-escaped overflow must fail before persist");
+        assert!(escaped_err.to_string().contains("4 MiB"));
+        assert!(vault.get_secret("ESCAPED_OVERFLOW").unwrap().is_none());
+        assert_eq!(fs::read(&vault_path).unwrap(), disk_before_overflow);
+
+        // Vault remains readable after all rejected writes.
+        let reopened_after =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key, 10_000).unwrap();
+        assert_eq!(reopened_after.list_names().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn vault_concurrent_set_and_remove_across_instances_preserve_all_updates() {
+        use std::{
+            sync::{Arc, Barrier},
+            thread,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("concurrent.enc");
+        let key = SecretString::new("master-pass-v2-concurrent");
+
+        let mut seed =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key.clone(), 10_000).unwrap();
+        seed.set_secret("SEED", SecretString::new("0")).unwrap();
+        drop(seed);
+
+        // 1. Two independent instances opened before mutation concurrently add distinct secrets.
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for (name, val) in [("DEMO_A", "val_a"), ("DEMO_B", "val_b")] {
+            let p = vault_path.clone();
+            let k = key.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let mut v = EncryptedVaultProvider::open_with_iterations(&p, k, 10_000).unwrap();
+                b.wait();
+                v.set_secret(name, SecretString::new(val)).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let after_sets =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key.clone(), 10_000).unwrap();
+        assert_eq!(
+            after_sets.list_names().unwrap(),
+            vec!["DEMO_A", "DEMO_B", "SEED"]
+        );
+
+        // 2. Concurrent `set_secret` and `remove_secret` across two independent instances.
+        let barrier2 = Arc::new(Barrier::new(2));
+        let p_add = vault_path.clone();
+        let k_add = key.clone();
+        let b_add = Arc::clone(&barrier2);
+        let t_add = thread::spawn(move || {
+            let mut v =
+                EncryptedVaultProvider::open_with_iterations(&p_add, k_add, 10_000).unwrap();
+            b_add.wait();
+            v.set_secret("ADDED", SecretString::new("added_val"))
+                .unwrap();
+        });
+        let p_rm = vault_path.clone();
+        let k_rm = key.clone();
+        let b_rm = Arc::clone(&barrier2);
+        let t_rm = thread::spawn(move || {
+            let mut v = EncryptedVaultProvider::open_with_iterations(&p_rm, k_rm, 10_000).unwrap();
+            b_rm.wait();
+            assert!(v.remove_secret("SEED").unwrap());
+        });
+        t_add.join().unwrap();
+        t_rm.join().unwrap();
+
+        let after_mixed =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key, 10_000).unwrap();
+        assert_eq!(
+            after_mixed.list_names().unwrap(),
+            vec!["ADDED", "DEMO_A", "DEMO_B"]
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let lock_mode = fs::metadata(vault_lock_path(&vault_path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(lock_mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn vault_preserves_higher_pbkdf2_iterations_and_allows_upgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("kdf.enc");
+        let key = SecretString::new("master-pass-v3-kdf");
+
+        // Create vault with 100_000 iterations.
+        let mut high =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key.clone(), 100_000)
+                .unwrap();
+        high.set_secret("S1", SecretString::new("v1")).unwrap();
+        let env_before: VaultEnvelope =
+            serde_json::from_str(&fs::read_to_string(&vault_path).unwrap()).unwrap();
+        assert_eq!(env_before.iterations, 100_000);
+
+        // Reopen with lower requested iterations (10_000) and mutate -> must NOT downgrade.
+        let mut lower =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key.clone(), 10_000).unwrap();
+        lower.set_secret("S2", SecretString::new("v2")).unwrap();
+        let env_after_lower: VaultEnvelope =
+            serde_json::from_str(&fs::read_to_string(&vault_path).unwrap()).unwrap();
+        assert_eq!(
+            env_after_lower.iterations, 100_000,
+            "reopening with fewer iterations must never silently downgrade KDF work factor"
+        );
+
+        // Reopen with higher requested iterations (120_000) and mutate -> upgrade is allowed.
+        let mut higher =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key, 120_000).unwrap();
+        higher.set_secret("S3", SecretString::new("v3")).unwrap();
+        let env_after_upgrade: VaultEnvelope =
+            serde_json::from_str(&fs::read_to_string(&vault_path).unwrap()).unwrap();
+        assert_eq!(env_after_upgrade.iterations, 120_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_failed_persist_keeps_in_memory_state_consistent_with_disk() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ro_dir = dir.path().join("ro");
+        fs::create_dir(&ro_dir).unwrap();
+        let vault_path = ro_dir.join("vault.enc");
+        let key = SecretString::new("master-pass-r1-consistency");
+
+        let mut vault =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key.clone(), 10_000).unwrap();
+        vault.set_secret("INIT", SecretString::new("1")).unwrap();
+
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let save_res = vault.set_secret("GHOST", SecretString::new("2"));
+        assert!(
+            save_res.is_err(),
+            "set_secret must fail when parent directory is read-only"
+        );
+        assert!(
+            vault.get_secret("GHOST").unwrap().is_none(),
+            "failed set_secret must not leak uncommitted secret into in-memory state"
+        );
+        assert_eq!(vault.list_names().unwrap(), vec!["INIT"]);
+
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let reopened =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key, 10_000).unwrap();
+        assert_eq!(reopened.list_names().unwrap(), vec!["INIT"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_rejects_symlinked_lock_file_atomically() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("victim.txt");
+        fs::write(&outside_file, "untouched").unwrap();
+
+        let vault_path = dir.path().join("vault.enc");
+        let lock_path = vault_lock_path(&vault_path);
+        symlink(&outside_file, &lock_path).unwrap();
+
+        let key = SecretString::new("master-pass-lock-sym");
+        assert!(
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key.clone(), 10_000).is_err(),
+            "open must reject symlinked .lock file"
+        );
+
+        // Even if an instance was somehow held, mutating with a symlinked lock file must fail.
+        fs::remove_file(&lock_path).unwrap();
+        let mut vault =
+            EncryptedVaultProvider::open_with_iterations(&vault_path, key, 10_000).unwrap();
+        symlink(&outside_file, &lock_path).unwrap();
+        assert!(
+            vault.set_secret("TOKEN", SecretString::new("v")).is_err(),
+            "set_secret must reject symlinked .lock file"
+        );
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
     }
 }
