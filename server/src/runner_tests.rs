@@ -439,6 +439,7 @@ async fn redacted_secrets_never_leak_into_errors_snapshot_html_or_junit() {
         state: None,
         terminal: None,
         browser: None,
+        browser_dirty: false,
         bundle: None,
         uses_browser: false,
         open_browser: false,

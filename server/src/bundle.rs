@@ -3,6 +3,7 @@
 use std::{
     io::{self, Write as _},
     path::Path,
+    sync::OnceLock,
 };
 
 use axum::body::Bytes;
@@ -26,6 +27,7 @@ const SCRIPT_END: &str = "</script>";
 
 const LIVE_LOADER_BODY: &str = r#"import("/assets/panel.js").then((mod)=>mod.default({module_or_path:"/assets/panel.wasm"}).then(()=>mod.hydrate()));"#;
 
+#[derive(Clone)]
 struct RenderedTemplate {
     html: String,
     live_at: usize,
@@ -33,13 +35,8 @@ struct RenderedTemplate {
 }
 
 impl RenderedTemplate {
-    fn from_template(template: &str, css: &[u8], loader_element: &str) -> RunResult<Self> {
-        let mut html = template.to_owned();
-        replace_unique(
-            &mut html,
-            CSS_SLOT,
-            &data_url("text/css;charset=utf-8", css),
-        )?;
+    fn from_base(base_html: &str, loader_element: &str) -> RunResult<Self> {
+        let mut html = base_html.to_owned();
         replace_unique(&mut html, LOADER_SLOT, loader_element)?;
 
         let live_at =
@@ -77,7 +74,8 @@ impl RenderedTemplate {
 }
 
 pub(crate) struct Bundle {
-    offline: RenderedTemplate,
+    base_html: String,
+    offline: OnceLock<RenderedTemplate>,
     live: RenderedTemplate,
     loader_csp_hash: String,
     panel_js: Bytes,
@@ -134,8 +132,16 @@ impl Bundle {
         Ok(self.render_live_json(&serde_json::to_string(snapshot)?, live))
     }
 
+    fn offline_template(&self) -> &RenderedTemplate {
+        self.offline.get_or_init(|| {
+            let offline_loader = offline_inline_loader(&self.panel_js, &self.panel_wasm);
+            RenderedTemplate::from_base(&self.base_html, &offline_loader)
+                .unwrap_or_else(|_| self.live.clone())
+        })
+    }
+
     pub(crate) fn render_json(&self, json: &str, live: bool) -> String {
-        self.offline.render_json(json, live)
+        self.offline_template().render_json(json, live)
     }
 
     pub(crate) fn render_live_json(&self, json: &str, live: bool) -> String {
@@ -162,14 +168,19 @@ impl Bundle {
     }
 
     fn from_assets(template: &str, js: Bytes, wasm: Bytes, css: &[u8]) -> RunResult<Self> {
-        let offline_loader = offline_inline_loader(&js, &wasm)?;
-        let offline = RenderedTemplate::from_template(template, css, &offline_loader)?;
+        let mut base_html = template.to_owned();
+        replace_unique(
+            &mut base_html,
+            CSS_SLOT,
+            &data_url("text/css;charset=utf-8", css),
+        )?;
 
         let (live_loader, loader_csp_hash) = live_inline_loader();
-        let live = RenderedTemplate::from_template(template, css, &live_loader)?;
+        let live = RenderedTemplate::from_base(&base_html, &live_loader)?;
 
         Ok(Self {
-            offline,
+            base_html,
+            offline: OnceLock::new(),
             live,
             loader_csp_hash,
             panel_js: js,
@@ -196,13 +207,12 @@ fn publish_report(path: &Path, html: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn offline_inline_loader(js: &[u8], wasm: &[u8]) -> RunResult<String> {
-    let js_url = serde_json::to_string(&data_url("text/javascript", js))?;
-    let wasm_url = serde_json::to_string(&data_url("application/wasm", wasm))?;
-    let script_body = format!(
-        r#"import({js_url}).then((mod)=>mod.default({{module_or_path:{wasm_url}}}).then(()=>mod.hydrate()));"#
-    );
-    Ok(format!(r#"<script type="module">{script_body}</script>"#))
+fn offline_inline_loader(js: &[u8], wasm: &[u8]) -> String {
+    let js_url = data_url("text/javascript", js);
+    let wasm_url = data_url("application/wasm", wasm);
+    format!(
+        r#"<script type="module">import("{js_url}").then((mod)=>mod.default({{module_or_path:"{wasm_url}"}}).then(()=>mod.hydrate()));</script>"#
+    )
 }
 
 fn live_inline_loader() -> (String, String) {
@@ -249,22 +259,17 @@ mod tests {
     fn embedded_bundle_is_self_contained_and_renders_valid_loader() {
         let bundle = Bundle::embedded().expect("embedded panel assets must build");
         assert!(
-            bundle
-                .offline
-                .html
-                .contains("data:text/css;charset=utf-8;base64,")
+            bundle.offline.get().is_none(),
+            "offline data-URL template must initialize lazily on first offline render"
         );
-        assert!(bundle.offline.html.contains("data:text/javascript;base64,"));
-        assert!(
-            bundle
-                .offline
-                .html
-                .contains("data:application/wasm;base64,")
-        );
-        assert!(bundle.offline.html.contains("mod.default({module_or_path:"));
-        assert!(bundle.offline.html.contains("mod.hydrate()"));
-        assert!(!bundle.offline.html.contains(r#"rel="modulepreload""#));
-        assert!(!bundle.offline.html.contains(r#"rel="preload""#));
+        let offline = bundle.offline_template();
+        assert!(offline.html.contains("data:text/css;charset=utf-8;base64,"));
+        assert!(offline.html.contains("data:text/javascript;base64,"));
+        assert!(offline.html.contains("data:application/wasm;base64,"));
+        assert!(offline.html.contains("mod.default({module_or_path:"));
+        assert!(offline.html.contains("mod.hydrate()"));
+        assert!(!offline.html.contains(r#"rel="modulepreload""#));
+        assert!(!offline.html.contains(r#"rel="preload""#));
         assert!(bundle.live.html.contains(r#"import("/assets/panel.js")"#));
         assert!(
             bundle
@@ -292,14 +297,15 @@ mod tests {
             r#".then((mod)=>mod.default({module_or_path:"data:application/wasm;base64,AGFzbQ=="})"#,
             r#".then(()=>mod.hydrate()));</script>"#
         );
+        let offline = bundle.offline_template();
         assert_eq!(
-            bundle.offline.html,
+            offline.html,
             TEMPLATE
                 .replace(CSS_SLOT, "data:text/css;charset=utf-8;base64,Y3Nz")
                 .replace(LOADER_SLOT, expected_offline_loader)
         );
-        assert!(!bundle.offline.html.contains(r#"rel="modulepreload""#));
-        assert!(!bundle.offline.html.contains(r#"rel="preload""#));
+        assert!(!offline.html.contains(r#"rel="modulepreload""#));
+        assert!(!offline.html.contains(r#"rel="preload""#));
         let expected_hash = format!(
             "'sha256-{}'",
             STANDARD.encode(sha256::digest(LIVE_LOADER_BODY.as_bytes()))

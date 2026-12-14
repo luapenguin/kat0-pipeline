@@ -8,6 +8,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -16,6 +17,7 @@ use tokio::{sync::watch, time::interval};
 
 use crate::{
     RunResult,
+    bundle::Bundle,
     exec::{self, ExecOptions},
     prepare::OutputTarget,
     signal,
@@ -67,6 +69,11 @@ type WatchSnapshot = BTreeMap<PathBuf, FileStamp>;
 /// and graceful cancellation of any in-flight run).
 pub(crate) async fn execute(options: WatchOptions) -> RunResult {
     let watch_paths = resolve_watch_paths(&options.workflow_path, &options.watch_paths)?;
+    let shared_bundle = if options.ui.uses_browser() || options.write_html {
+        Some(Arc::new(Bundle::embedded()?))
+    } else {
+        None
+    };
     let mut baseline = scan_paths_async(&watch_paths).await?;
     let mut ticker = interval(options.poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -77,8 +84,13 @@ pub(crate) async fn execute(options: WatchOptions) -> RunResult {
     loop {
         run_index += 1;
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let exec_opts =
-            build_exec_options(&options, run_index, last_changed_path.as_deref(), cancel_rx);
+        let exec_opts = build_exec_options(
+            &options,
+            run_index,
+            last_changed_path.as_deref(),
+            cancel_rx,
+            shared_bundle.as_ref().map(Arc::clone),
+        );
 
         let mut run_fut = Box::pin(exec::execute(exec_opts));
         let mut pending_change_at: Option<Instant> = None;
@@ -179,6 +191,7 @@ fn build_exec_options(
     run_index: usize,
     changed_path: Option<&str>,
     cancel_rx: watch::Receiver<bool>,
+    bundle: Option<Arc<Bundle>>,
 ) -> ExecOptions {
     let mut exec_opts = ExecOptions::with_output(
         options.workflow_path.clone(),
@@ -187,6 +200,7 @@ fn build_exec_options(
     exec_opts.ui = options.ui;
     exec_opts.write_html = options.write_html;
     exec_opts.open_browser = options.open_browser;
+    exec_opts.bundle = bundle;
     if options.fail_fast {
         exec_opts.fail_fast_override = Some(true);
     }

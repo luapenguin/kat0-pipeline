@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `kat0-pipeline` (`server`):
+  - Fixed `serve` HTTP routes (`/snapshot` and `/`) returning `503` after monotonic dynamic graph expansions (`GraphExpanded` / `origin: dynamic` jobs) by sharing `is_compatible_snapshot` (`is_monotonic_extension`) between `transport/sse.rs` and `transport/http/routes.rs`.
+
+### Changed
+
+- `kat0-pipeline` (`server`):
+  - Deferred live `PublishedSnapshot` JSON serialization via a shared `Arc<OnceLock<Arc<str>>>` (zero JSON work when no browser client is connected, warning logged on serialization error), added bounded 75 ms live browser snapshot coalescing in `exec` and `run` event loops (with immediate flush on `RunStarted`, `GraphExpanded`, terminal transitions, and loop exit), and avoided cloning `Event` when no terminal presenter is active.
+  - Offloaded all 7 remaining synchronous SQLite `HistoryStore` calls in `runner.rs`, `exec/mod.rs`, `exec/workflow.rs`, and `exec/diagnostics.rs` onto `tokio::task::spawn_blocking` via shared `open_history_store_async` and `run_history_blocking` helpers so SQLite I/O and WAL retries never stall the `current_thread` Tokio reactor.
+  - Canonicalized `workspace_root` once per `exec` run in `JobRuntimeContext` instead of re-canonicalizing on every sandboxed step, made `Bundle`'s offline data-URL template lazy via `OnceLock`, and shared a single `Arc<Bundle>` across `watch` re-runs.
+
 ## [0.22.2] - 2026-12-13
 
 ### Security

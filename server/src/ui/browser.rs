@@ -21,6 +21,8 @@ use crate::{
 };
 
 pub(crate) const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(2);
+/// Upper bound on how long live browser snapshot publications are coalesced during event bursts.
+pub(crate) const LIVE_COALESCE_INTERVAL: Duration = Duration::from_millis(75);
 
 /// Owns the loopback Axum/SSE server for `--ui browser` and `--ui both`.
 pub(crate) struct BrowserSession {

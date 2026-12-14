@@ -115,11 +115,10 @@ pub(crate) async fn execute(mut options: RunOptions) -> RunResult {
         None if options.ui.uses_browser() => Some(Arc::new(Bundle::embedded()?)),
         None => None,
     };
-    let history_store = options
-        .history_db
-        .as_deref()
-        .map(HistoryStore::open)
-        .transpose()?;
+    let history_store = match options.history_db.clone() {
+        Some(path) => Some(open_history_store_async(path).await?),
+        None => None,
+    };
 
     let (parent_run_id, selection_guard) =
         stage_rerun_selection(options.rerun_failed.as_deref(), history_store.as_ref()).await?;
@@ -140,6 +139,7 @@ pub(crate) async fn execute(mut options: RunOptions) -> RunResult {
             .uses_terminal()
             .then(|| TerminalPresenter::stdout_with_options(options.verbose)),
         browser: None,
+        browser_dirty: false,
         bundle: bundle.as_ref().map(Arc::clone),
         uses_browser: options.ui.uses_browser(),
         open_browser: options.open_browser,
@@ -176,7 +176,8 @@ pub(crate) async fn execute(mut options: RunOptions) -> RunResult {
         interrupted,
         history_store.as_ref(),
         browser.as_ref(),
-    );
+    )
+    .await;
     let failures = collect_failures(&state, child_status, interrupted);
 
     let (html_target, snapshot_path) = match reserve_run_paths(&options.output).await {
@@ -231,8 +232,8 @@ async fn stage_rerun_selection(
         let store = history_store.ok_or(
             "--rerun-failed latest requires --history-db <PATH> to resolve the latest run",
         )?;
-        let latest = store
-            .latest_run()?
+        let latest = run_history_blocking(store, |s| s.latest_run())
+            .await?
             .ok_or("No previous runs recorded in history database for --rerun-failed latest")?;
         let snap_str = latest.snapshot_path.ok_or_else(|| {
             format!(
@@ -296,6 +297,8 @@ async fn drive_producer_loop(
 ) -> (Option<ExitStatus>, bool) {
     let mut interrupted = false;
     let mut shutdown_deadline: Option<Pin<Box<Sleep>>> = None;
+    let mut browser_flush = tokio::time::interval(crate::ui::browser::LIVE_COALESCE_INTERVAL);
+    browser_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let status = loop {
         tokio::select! {
@@ -332,6 +335,9 @@ async fn drive_producer_loop(
                     session.handle(message);
                 }
             }
+            _ = browser_flush.tick(), if session.has_pending_browser_update() => {
+                session.flush_browser();
+            }
             waited = child.wait() => {
                 break waited.ok();
             }
@@ -340,7 +346,7 @@ async fn drive_producer_loop(
     (status, interrupted)
 }
 
-fn finalize_run_state(
+async fn finalize_run_state(
     state: &mut RunState,
     started_at: Instant,
     interrupted: bool,
@@ -356,9 +362,12 @@ fn finalize_run_state(
         }
     }
     if state.snapshot().status != Status::Passed && state.snapshot().diagnostics().is_empty() {
-        let history = history_store
-            .and_then(|store| store.recent_diagnostic_context(20).ok())
-            .unwrap_or_default();
+        let history = match history_store {
+            Some(store) => run_history_blocking(store, |s| s.recent_diagnostic_context(20))
+                .await
+                .unwrap_or_default(),
+            None => Default::default(),
+        };
         let diag_ctx = DiagnosticContext {
             history,
             ..DiagnosticContext::default()
@@ -370,6 +379,33 @@ fn finalize_run_state(
     if let Some(browser) = browser {
         browser.publish(Arc::new(state.snapshot().clone()));
     }
+}
+
+/// Opens a [`HistoryStore`] on Tokio's blocking pool so SQLite connection setup, WAL retry
+/// sleeps, and schema migrations never stall the `current_thread` reactor.
+pub(crate) async fn open_history_store_async(
+    path: PathBuf,
+) -> Result<HistoryStore, Box<dyn std::error::Error + Send + Sync>> {
+    tokio::task::spawn_blocking(move || HistoryStore::open(path))
+        .await
+        .map_err(|err| format!("History store open task failed: {err}"))?
+        .map_err(Into::into)
+}
+
+/// Runs a synchronous [`HistoryStore`] operation on Tokio's blocking pool.
+pub(crate) async fn run_history_blocking<T, F>(
+    store: &HistoryStore,
+    op: F,
+) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
+where
+    T: Send + 'static,
+    F: FnOnce(&HistoryStore) -> Result<T, kat0_pipeline_engine::EngineError> + Send + 'static,
+{
+    let owned = store.clone();
+    tokio::task::spawn_blocking(move || op(&owned))
+        .await
+        .map_err(|err| format!("History store blocking task failed: {err}"))?
+        .map_err(Into::into)
 }
 
 async fn reserve_run_paths(
@@ -505,16 +541,31 @@ struct RunSession {
     state: Option<RunState>,
     terminal: Option<TerminalPresenter>,
     browser: Option<BrowserSession>,
+    browser_dirty: bool,
     bundle: Option<Arc<Bundle>>,
     uses_browser: bool,
     open_browser: bool,
 }
 
 impl RunSession {
+    fn has_pending_browser_update(&self) -> bool {
+        self.browser_dirty && self.browser.is_some()
+    }
+
+    fn flush_browser(&mut self) {
+        if self.browser_dirty {
+            self.browser_dirty = false;
+            if let (Some(browser), Some(run)) = (self.browser.as_ref(), self.state.as_ref()) {
+                browser.publish(Arc::new(run.snapshot().clone()));
+            }
+        }
+    }
+
     fn drain(&mut self, rx: &mut mpsc::Receiver<IncomingMessage>) {
         while let Ok(message) = rx.try_recv() {
             self.handle(message);
         }
+        self.flush_browser();
     }
 
     fn handle(&mut self, message: IncomingMessage) {
@@ -546,6 +597,7 @@ impl RunSession {
                                     }
                                 }
                             }
+                            self.browser_dirty = false;
                             self.state = Some(run);
                         }
                         Err(error) => {
@@ -555,13 +607,29 @@ impl RunSession {
                     return;
                 }
                 if let Some(run) = self.state.as_mut() {
-                    match run.apply(event.clone()) {
+                    let flush_now = matches!(
+                        event,
+                        kat0_pipeline_protocol::v3::Event::RunStarted { .. }
+                            | kat0_pipeline_protocol::v3::Event::GraphExpanded { .. }
+                            | kat0_pipeline_protocol::v3::Event::RunFinished { .. }
+                    );
+                    let for_terminal = self.terminal.is_some().then(|| event.clone());
+                    match run.apply(event) {
                         Ok(updated) => {
-                            if let Some(browser) = self.browser.as_ref() {
-                                browser.publish(Arc::new(updated.clone()));
+                            if self.browser.is_some() {
+                                if flush_now || updated.status.is_terminal() {
+                                    self.browser_dirty = false;
+                                    if let Some(browser) = self.browser.as_ref() {
+                                        browser.publish(Arc::new(updated.clone()));
+                                    }
+                                } else {
+                                    self.browser_dirty = true;
+                                }
                             }
-                            if let Some(terminal) = self.terminal.as_mut() {
-                                terminal.on_event(&event, run);
+                            if let (Some(terminal), Some(ev)) =
+                                (self.terminal.as_mut(), for_terminal.as_ref())
+                            {
+                                terminal.on_event(ev, run);
                             }
                         }
                         Err(error) => {

@@ -42,7 +42,7 @@ use kat0_pipeline_store::{
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
-    time::sleep,
+    time::{MissedTickBehavior, interval, sleep},
 };
 
 use crate::{
@@ -54,7 +54,7 @@ use crate::{
     signal::{self, DEFAULT_SHUTDOWN_GRACE},
     ui::{
         UiMode,
-        browser::{BrowserSession, DEFAULT_GRACE_PERIOD},
+        browser::{BrowserSession, DEFAULT_GRACE_PERIOD, LIVE_COALESCE_INTERVAL},
         terminal::TerminalPresenter,
     },
 };
@@ -162,6 +162,7 @@ struct LiveEmitter {
     state: RunState,
     terminal: Option<TerminalPresenter>,
     browser: Option<BrowserSession>,
+    browser_dirty: bool,
     started_at: Instant,
 }
 
@@ -171,13 +172,38 @@ impl LiveEmitter {
         elapsed.max(self.state.snapshot().elapsed_ms)
     }
 
-    fn apply(&mut self, event: Event) -> RunResult {
-        let updated = self.state.apply(event.clone())?;
-        if let Some(browser) = self.browser.as_ref() {
-            browser.publish(Arc::new(updated.clone()));
+    fn has_pending_browser_update(&self) -> bool {
+        self.browser_dirty && self.browser.is_some()
+    }
+
+    fn flush_browser(&mut self) {
+        if self.browser_dirty {
+            self.browser_dirty = false;
+            if let Some(browser) = self.browser.as_ref() {
+                browser.publish(Arc::new(self.state.snapshot().clone()));
+            }
         }
-        if let Some(terminal) = self.terminal.as_mut() {
-            terminal.on_event(&event, &self.state);
+    }
+
+    fn apply(&mut self, event: Event) -> RunResult {
+        let flush_now = matches!(
+            event,
+            Event::RunStarted { .. } | Event::GraphExpanded { .. } | Event::RunFinished { .. }
+        );
+        let for_terminal = self.terminal.is_some().then(|| event.clone());
+        let updated = self.state.apply(event)?;
+        if self.browser.is_some() {
+            if flush_now || updated.status.is_terminal() {
+                self.browser_dirty = false;
+                if let Some(browser) = self.browser.as_ref() {
+                    browser.publish(Arc::new(updated.clone()));
+                }
+            } else {
+                self.browser_dirty = true;
+            }
+        }
+        if let (Some(terminal), Some(ev)) = (self.terminal.as_mut(), for_terminal.as_ref()) {
+            terminal.on_event(ev, &self.state);
         }
         Ok(())
     }
@@ -203,11 +229,10 @@ pub(crate) async fn execute(mut options: ExecOptions) -> RunResult {
 
     let (_ephemeral_store_guard, artifact_store) =
         init_artifact_store(options.artifact_store.as_deref(), &workflow)?;
-    let history_store = options
-        .history_db
-        .as_deref()
-        .map(HistoryStore::open)
-        .transpose()?;
+    let history_store = match options.history_db.clone() {
+        Some(path) => Some(crate::runner::open_history_store_async(path).await?),
+        None => None,
+    };
 
     let (secret_provider, redactor) = init_secret_pipeline(
         &workflow,
@@ -258,9 +283,17 @@ pub(crate) async fn execute(mut options: ExecOptions) -> RunResult {
         shard_excluded_jobs,
     });
 
+    let canonical_workspace_root = std::fs::canonicalize(&workspace_root).map_err(|err| {
+        format!(
+            "Failed to canonicalize workspace root {}: {err}",
+            workspace_root.display()
+        )
+    })?;
+
     let job_runtime = Arc::new(JobRuntimeContext {
         run_id: run_id.clone(),
         workspace_root: workspace_root.clone(),
+        canonical_workspace_root,
         started_at: emitter.started_at,
         shutdown_grace: options.shutdown_grace,
         strict_digests: options.strict_digests,
@@ -310,7 +343,8 @@ pub(crate) async fn execute(mut options: ExecOptions) -> RunResult {
             &options.workflow_path,
             &step_error_notes,
             git_sha.clone(),
-        );
+        )
+        .await;
         let raw_hints = diagnose_failures(
             emitter.state.snapshot(),
             emitter.state.failures(),
@@ -502,6 +536,7 @@ fn start_live_emitter(
         state,
         terminal,
         browser,
+        browser_dirty: false,
         started_at: Instant::now(),
     })
 }
@@ -561,6 +596,9 @@ async fn run_exec_loop(
         strict_digests: options.strict_digests,
     };
 
+    let mut browser_flush = interval(LIVE_COALESCE_INTERVAL);
+    browser_flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
     loop {
         dispatch_ready_jobs(&mut loop_ctx)?;
         if loop_ctx.in_flight.is_empty() && loop_ctx.scheduler.is_complete() {
@@ -586,6 +624,9 @@ async fn run_exec_loop(
             Some(msg) = msg_rx.recv() => {
                 handle_worker_message(&mut loop_ctx, msg).await?;
             }
+            _ = browser_flush.tick(), if loop_ctx.emitter.has_pending_browser_update() => {
+                loop_ctx.emitter.flush_browser();
+            }
             Some(_) = loop_ctx.in_flight.join_next(), if !loop_ctx.in_flight.is_empty() => {}
         }
     }
@@ -600,6 +641,7 @@ async fn run_exec_loop(
             let _ = loop_ctx.emitter.apply(event);
         }
     }
+    loop_ctx.emitter.flush_browser();
     Ok((interrupted, expansion_error, overall_status))
 }
 

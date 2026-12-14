@@ -793,3 +793,93 @@ async fn artifact_download_rejects_tampered_blob_with_empty_404_and_streams_mult
 
     server.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn file_routes_accepts_monotonic_dynamic_expansion_and_rejects_incompatible_rewrite() {
+    use kat0_pipeline_protocol::{model::JobOrigin, v2};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let initial = minimal_snapshot(Status::Running, 10);
+    let initial_val: Value = serde_json::from_slice(&v2::encode(&initial).unwrap()).unwrap();
+    replace(&path, &initial_val).await;
+
+    let bundle = Arc::new(Bundle::for_test());
+    let hash = bundle.loader_csp_hash().to_owned();
+    let path_for_routes = path.clone();
+    let initial_for_routes = initial.clone();
+    let server = LocalServer::start(Some(&hash), move |shutdown| {
+        file_routes(path_for_routes, initial_for_routes, bundle, shutdown)
+    })
+    .unwrap();
+
+    // 1. Expand the snapshot monotonically with a dynamically added job (`origin: dynamic`)
+    //    in a later stage column than its `parent_job_id`.
+    let mut expanded_def = initial.definition().clone();
+    expanded_def.columns.push(Column {
+        title: "Dynamic".into(),
+        jobs: vec![Job {
+            id: "dyn_pkg_a".into(),
+            title: "Dynamic pkg A".into(),
+            is_test: true,
+            dependencies: vec!["check".into()],
+            steps: vec![],
+            cases: vec![],
+            matrix_group: Some("dyn".into()),
+            matrix_values: BTreeMap::from([("pkg".into(), "a".into())]),
+            origin: JobOrigin::Dynamic {
+                parent_job_id: "check".into(),
+                payload_sha256: "a".repeat(64),
+            },
+        }],
+    });
+    let mut expanded_jobs = initial.jobs().clone();
+    expanded_jobs.insert(
+        "dyn_pkg_a".into(),
+        JobState {
+            row: Row::running(15),
+            steps: BTreeMap::new(),
+            cases: BTreeMap::new(),
+        },
+    );
+    let expanded = Snapshot::from_parts(expanded_def, Status::Running, 25, expanded_jobs).unwrap();
+    let expanded_val: Value = serde_json::from_slice(&v2::encode(&expanded).unwrap()).unwrap();
+    replace(&path, &expanded_val).await;
+
+    let snap_resp = request(&server, "/snapshot").await;
+    assert!(
+        snap_resp.starts_with("HTTP/1.1 200"),
+        "monotonically expanded snapshot must return 200, got: {snap_resp}"
+    );
+    assert!(
+        snap_resp.contains("dyn_pkg_a"),
+        "GET /snapshot must include dynamic job: {snap_resp}"
+    );
+
+    let page_resp = request(&server, "/").await;
+    assert!(
+        page_resp.starts_with("HTTP/1.1 200"),
+        "GET / must return 200, got: {page_resp}"
+    );
+    assert!(
+        page_resp.contains("dyn_pkg_a"),
+        "GET / must render expanded snapshot with dynamic job"
+    );
+
+    // 2. Incompatible rewrite (changed definition title) must still return 503.
+    let mut bad_def = initial.definition().clone();
+    bad_def.title = "Unrelated workflow".into();
+    let incompatible =
+        Snapshot::from_parts(bad_def, Status::Running, 30, initial.jobs().clone()).unwrap();
+    let incompatible_val: Value =
+        serde_json::from_slice(&v2::encode(&incompatible).unwrap()).unwrap();
+    replace(&path, &incompatible_val).await;
+
+    let bad_resp = request(&server, "/snapshot").await;
+    assert!(
+        bad_resp.starts_with("HTTP/1.1 503"),
+        "incompatible title rewrite must still return 503, got: {bad_resp}"
+    );
+
+    server.close().await.unwrap();
+}

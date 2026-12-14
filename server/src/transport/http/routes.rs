@@ -19,7 +19,9 @@ use tokio::sync::watch;
 
 use crate::{
     bundle::Bundle,
-    transport::sse::{ClientPool, PublishedSnapshot, spawn_file_poller, watch_events},
+    transport::sse::{
+        ClientPool, PublishedSnapshot, is_compatible_snapshot, spawn_file_poller, watch_events,
+    },
     wire,
 };
 
@@ -113,7 +115,8 @@ async fn live_artifact_download(
     download_run_artifact(state.artifact_store.as_ref(), sha256, filename).await
 }
 
-/// The client keeps the initial definition; a live publisher may change only the rows and clock.
+/// Serves a file-backed snapshot; a live publisher may update rows/clock or monotonically expand
+/// the graph definition (e.g. dynamic matrix jobs). Incompatible rewrites return `503`.
 pub(crate) fn file_routes(
     path: PathBuf,
     initial: Snapshot,
@@ -151,7 +154,7 @@ struct FileState {
 
 async fn read_matching(state: &FileState) -> Option<Snapshot> {
     match wire::read(&state.path).await {
-        Ok(snapshot) if snapshot.definition() == state.initial.definition() => Some(snapshot),
+        Ok(snapshot) if is_compatible_snapshot(&state.initial, &snapshot) => Some(snapshot),
         _ => None,
     }
 }
