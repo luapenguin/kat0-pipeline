@@ -54,7 +54,7 @@ const CORE_MSRV_CRATES: [&str; 5] = [
 
 /// Individual local CI checks matching `.github/workflows/ci.yml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Check {
+pub(crate) enum Check {
     LintAndUnit,
     MsrvCore,
     MsrvPlaywright,
@@ -65,7 +65,7 @@ pub enum Check {
 
 impl Check {
     /// All 6 pre-push checks in canonical execution order.
-    pub const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::LintAndUnit,
         Self::MsrvCore,
         Self::MsrvPlaywright,
@@ -74,7 +74,7 @@ impl Check {
         Self::E2eFirefox,
     ];
 
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::LintAndUnit => "lint-and-unit",
             Self::MsrvCore => "msrv-core",
@@ -85,7 +85,7 @@ impl Check {
         }
     }
 
-    pub fn description(self) -> &'static str {
+    pub(crate) fn description(self) -> &'static str {
         match self {
             Self::LintAndUnit => {
                 "cargo fmt, policy (SPDX + layer boundaries), clippy (host + WASM), rustdoc, tests, and asset manifest"
@@ -127,13 +127,13 @@ impl fmt::Display for Check {
 
 /// Parsed action for `xtask ci`.
 #[derive(Debug, PartialEq, Eq)]
-pub enum CiAction {
+pub(crate) enum CiAction {
     List,
     Run(Vec<Check>),
 }
 
 /// Parses arguments passed after `ci`.
-pub fn parse_args(args: &[&str]) -> TaskResult<CiAction> {
+pub(crate) fn parse_args(args: &[&str]) -> TaskResult<CiAction> {
     if args.is_empty() {
         return Ok(CiAction::Run(Check::ALL.to_vec()));
     }
@@ -179,7 +179,7 @@ pub fn parse_args(args: &[&str]) -> TaskResult<CiAction> {
 }
 
 /// Executes the parsed `ci` action.
-pub fn execute(action: CiAction) -> TaskResult {
+pub(crate) fn execute(action: CiAction) -> TaskResult {
     match action {
         CiAction::List => {
             println!("Available local pre-push CI checks ({}):", Check::ALL.len());

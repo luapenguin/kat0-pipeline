@@ -6,8 +6,8 @@ use kat0_pipeline_protocol::limits::{
     MAX_RELEASE_CROSS_APT_PACKAGES, MAX_RELEASE_TARGETS,
 };
 
-use super::release_config::validate_debian_package_name;
 use super::*;
+use super::{github::actions_pins, release_config::validate_debian_package_name};
 
 fn minimal_workflow_toml(extra_sections: &str) -> String {
     format!(

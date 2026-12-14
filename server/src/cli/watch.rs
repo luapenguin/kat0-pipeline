@@ -92,56 +92,19 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedWatch, String> {
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(ParsedWatch::Help),
             Some("--paths" | "--path") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path after --paths".to_owned())?;
-                watch_paths.push(PathBuf::from(value));
+                watch_paths.push(parse_path_arg(args, index, "Missing path after --paths")?);
                 index += 2;
             }
             Some("--debounce-ms") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|v| v.to_str())
-                    .ok_or_else(|| "Missing integer value for --debounce-ms".to_owned())?;
-                let ms: u64 = raw
-                    .parse()
-                    .map_err(|_| format!("Invalid --debounce-ms value: {raw:?}"))?;
-                if !(50..=MAX_DEBOUNCE_MS).contains(&ms) {
-                    return Err(format!(
-                        "--debounce-ms must be within 50..={MAX_DEBOUNCE_MS} (got {ms})"
-                    ));
-                }
-                debounce = Duration::from_millis(ms);
+                debounce = parse_ranged_ms(args, index, "--debounce-ms", 50, MAX_DEBOUNCE_MS)?;
                 index += 2;
             }
             Some("--poll-ms") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|v| v.to_str())
-                    .ok_or_else(|| "Missing integer value for --poll-ms".to_owned())?;
-                let ms: u64 = raw
-                    .parse()
-                    .map_err(|_| format!("Invalid --poll-ms value: {raw:?}"))?;
-                if !(50..=MAX_POLL_MS).contains(&ms) {
-                    return Err(format!(
-                        "--poll-ms must be within 50..={MAX_POLL_MS} (got {ms})"
-                    ));
-                }
-                poll_interval = Duration::from_millis(ms);
+                poll_interval = parse_ranged_ms(args, index, "--poll-ms", 50, MAX_POLL_MS)?;
                 index += 2;
             }
             Some("--max-runs") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|v| v.to_str())
-                    .ok_or_else(|| "Missing integer value for --max-runs".to_owned())?;
-                let n: usize = raw
-                    .parse()
-                    .map_err(|_| format!("Invalid --max-runs value: {raw:?}"))?;
-                if n == 0 {
-                    return Err("--max-runs must be at least 1".to_owned());
-                }
-                max_runs = Some(n);
+                max_runs = Some(parse_positive_usize(args, index, "--max-runs")?);
                 index += 2;
             }
             Some("--ui") => {
@@ -171,84 +134,41 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedWatch, String> {
                 index += 1;
             }
             Some("--workers") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|v| v.to_str())
-                    .ok_or_else(|| "Missing integer value for --workers".to_owned())?;
-                let parsed: u16 = raw
-                    .parse()
-                    .map_err(|_| format!("Invalid --workers value: {raw:?}"))?;
-                if parsed == 0 {
-                    return Err("--workers must be at least 1".to_owned());
-                }
-                workers = Some(parsed);
+                workers = Some(parse_positive_u16(args, index, "--workers")?);
                 index += 2;
             }
             Some("--history-db") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path for --history-db".to_owned())?;
-                history_db = Some(PathBuf::from(value));
+                history_db = Some(parse_path_arg(
+                    args,
+                    index,
+                    "Missing path for --history-db",
+                )?);
                 index += 2;
             }
             Some("--vault") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path for --vault".to_owned())?;
-                vault_path = Some(PathBuf::from(value));
+                vault_path = Some(parse_path_arg(args, index, "Missing path for --vault")?);
                 index += 2;
             }
             Some("--var") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|v| v.to_str())
-                    .ok_or_else(|| "Missing KEY=VALUE after --var".to_owned())?;
-                let Some((key, value)) = raw.split_once('=') else {
-                    return Err(format!("Invalid --var {raw:?}; expected KEY=VALUE"));
-                };
-                if key.is_empty() {
-                    return Err("Empty variable name in --var".to_owned());
-                }
-                vars.insert(key.to_owned(), value.to_owned());
+                let (key, value) = parse_var_assignment(args, index)?;
+                vars.insert(key, value);
                 index += 2;
             }
             Some("--report-dir") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "Missing path for --report-dir".to_owned())?;
-                root = Some(PathBuf::from(value));
+                root = Some(parse_path_arg(
+                    args,
+                    index,
+                    "Missing path for --report-dir",
+                )?);
                 index += 2;
             }
             Some("--grace-ms") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|v| v.to_str())
-                    .ok_or_else(|| "Missing integer value for --grace-ms".to_owned())?;
-                let ms: u64 = raw
-                    .parse()
-                    .map_err(|_| format!("Invalid --grace-ms value: {raw:?}"))?;
-                if ms > MAX_GRACE_MS {
-                    return Err(format!(
-                        "--grace-ms must be at most {MAX_GRACE_MS} ms (got {ms})"
-                    ));
-                }
-                grace = Duration::from_millis(ms);
+                grace = parse_max_ms(args, index, "--grace-ms", MAX_GRACE_MS)?;
                 index += 2;
             }
             Some("--shutdown-grace-ms") => {
-                let raw = args
-                    .get(index + 1)
-                    .and_then(|v| v.to_str())
-                    .ok_or_else(|| "Missing integer value for --shutdown-grace-ms".to_owned())?;
-                let ms: u64 = raw
-                    .parse()
-                    .map_err(|_| format!("Invalid --shutdown-grace-ms value: {raw:?}"))?;
-                if ms > MAX_SHUTDOWN_GRACE_MS {
-                    return Err(format!(
-                        "--shutdown-grace-ms must be at most {MAX_SHUTDOWN_GRACE_MS} ms (got {ms})"
-                    ));
-                }
-                shutdown_grace = Duration::from_millis(ms);
+                shutdown_grace =
+                    parse_max_ms(args, index, "--shutdown-grace-ms", MAX_SHUTDOWN_GRACE_MS)?;
                 index += 2;
             }
             Some(other) if other.starts_with('-') => {
@@ -293,6 +213,88 @@ pub(super) fn parse(args: &[OsString]) -> Result<ParsedWatch, String> {
         grace,
         shutdown_grace,
     })))
+}
+
+fn parse_path_arg(args: &[OsString], index: usize, missing_msg: &str) -> Result<PathBuf, String> {
+    args.get(index + 1)
+        .map(PathBuf::from)
+        .ok_or_else(|| missing_msg.to_owned())
+}
+
+fn parse_ranged_ms(
+    args: &[OsString],
+    index: usize,
+    flag: &str,
+    min: u64,
+    max: u64,
+) -> Result<Duration, String> {
+    let raw = args
+        .get(index + 1)
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| format!("Missing integer value for {flag}"))?;
+    let ms: u64 = raw
+        .parse()
+        .map_err(|_| format!("Invalid {flag} value: {raw:?}"))?;
+    if !(min..=max).contains(&ms) {
+        return Err(format!("{flag} must be within {min}..={max} (got {ms})"));
+    }
+    Ok(Duration::from_millis(ms))
+}
+
+fn parse_max_ms(args: &[OsString], index: usize, flag: &str, max: u64) -> Result<Duration, String> {
+    let raw = args
+        .get(index + 1)
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| format!("Missing integer value for {flag}"))?;
+    let ms: u64 = raw
+        .parse()
+        .map_err(|_| format!("Invalid {flag} value: {raw:?}"))?;
+    if ms > max {
+        return Err(format!("{flag} must be at most {max} ms (got {ms})"));
+    }
+    Ok(Duration::from_millis(ms))
+}
+
+fn parse_positive_usize(args: &[OsString], index: usize, flag: &str) -> Result<usize, String> {
+    let raw = args
+        .get(index + 1)
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| format!("Missing integer value for {flag}"))?;
+    let value: usize = raw
+        .parse()
+        .map_err(|_| format!("Invalid {flag} value: {raw:?}"))?;
+    if value == 0 {
+        return Err(format!("{flag} must be at least 1"));
+    }
+    Ok(value)
+}
+
+fn parse_positive_u16(args: &[OsString], index: usize, flag: &str) -> Result<u16, String> {
+    let raw = args
+        .get(index + 1)
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| format!("Missing integer value for {flag}"))?;
+    let value: u16 = raw
+        .parse()
+        .map_err(|_| format!("Invalid {flag} value: {raw:?}"))?;
+    if value == 0 {
+        return Err(format!("{flag} must be at least 1"));
+    }
+    Ok(value)
+}
+
+fn parse_var_assignment(args: &[OsString], index: usize) -> Result<(String, String), String> {
+    let raw = args
+        .get(index + 1)
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| "Missing KEY=VALUE after --var".to_owned())?;
+    let Some((key, value)) = raw.split_once('=') else {
+        return Err(format!("Invalid --var {raw:?}; expected KEY=VALUE"));
+    };
+    if key.is_empty() {
+        return Err("Empty variable name in --var".to_owned());
+    }
+    Ok((key.to_owned(), value.to_owned()))
 }
 
 pub(super) async fn execute(parsed: WatchCommand) -> RunResult {

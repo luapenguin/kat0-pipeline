@@ -12,31 +12,12 @@ use kat0_pipeline_engine::{ci_export::release_layout, sha256, validate_sha256_he
 use serde::{Deserialize, Serialize};
 
 use super::model::{
-    ReleasePaths, ReleaseResult, sha256_file_hex, verify_regular_nonempty_file,
-    write_atomic_noclobber,
+    ReleasePaths, ReleaseResult, read_workspace_manifest, sha256_file_hex,
+    verify_regular_nonempty_file, write_atomic_noclobber,
 };
 
 const CYCLONEDX_BOM_FORMAT: &str = "CycloneDX";
 const CYCLONEDX_SPEC_VERSION: &str = "1.5";
-
-#[derive(Deserialize)]
-struct WorkspaceManifest {
-    workspace: WorkspaceMetaSection,
-}
-
-#[derive(Deserialize)]
-struct WorkspaceMetaSection {
-    package: WorkspacePackageMeta,
-}
-
-#[derive(Deserialize)]
-struct WorkspacePackageMeta {
-    version: String,
-    #[serde(default)]
-    license: Option<String>,
-    #[serde(default)]
-    repository: Option<String>,
-}
 
 #[derive(Deserialize)]
 struct CargoLockFile {
@@ -122,12 +103,7 @@ struct BomHash {
 
 /// Generates `target/kat0-release/dist/sbom.cdx.json` and its `.sha256` sidecar atomically.
 pub(super) fn run(paths: &ReleasePaths) -> ReleaseResult {
-    let cargo_toml_path = paths.cargo_toml_path();
-    verify_regular_nonempty_file(&cargo_toml_path, "Cargo.toml")?;
-    let manifest_raw = fs::read_to_string(&cargo_toml_path)
-        .map_err(|err| format!("Failed to read {}: {err}", cargo_toml_path.display()))?;
-    let manifest: WorkspaceManifest = toml::from_str(&manifest_raw)
-        .map_err(|err| format!("Failed to parse {}: {err}", cargo_toml_path.display()))?;
+    let manifest = read_workspace_manifest(paths)?;
 
     let lock_path = paths.workspace_root().join("Cargo.lock");
     verify_regular_nonempty_file(&lock_path, "Cargo.lock")?;

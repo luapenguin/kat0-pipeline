@@ -166,27 +166,37 @@ impl TargetTriple {
 }
 
 #[derive(Deserialize)]
-struct WorkspaceManifest {
-    workspace: WorkspaceSection,
+pub(super) struct WorkspaceManifest {
+    pub(super) workspace: WorkspaceSection,
 }
 
 #[derive(Deserialize)]
-struct WorkspaceSection {
-    package: WorkspacePackageSection,
+pub(super) struct WorkspaceSection {
+    pub(super) package: WorkspacePackageSection,
 }
 
 #[derive(Deserialize)]
-struct WorkspacePackageSection {
-    version: String,
+pub(super) struct WorkspacePackageSection {
+    pub(super) version: String,
+    #[serde(default)]
+    pub(super) license: Option<String>,
+    #[serde(default)]
+    pub(super) repository: Option<String>,
+}
+
+/// Reads and parses the root `<root>/Cargo.toml` workspace manifest.
+pub(super) fn read_workspace_manifest(paths: &ReleasePaths) -> ReleaseResult<WorkspaceManifest> {
+    let manifest_path = paths.cargo_toml_path();
+    verify_regular_nonempty_file(&manifest_path, "Cargo.toml")?;
+    let content = fs::read_to_string(&manifest_path)
+        .map_err(|err| format!("Failed to read {}: {err}", manifest_path.display()))?;
+    toml::from_str(&content)
+        .map_err(|err| format!("Failed to parse {}: {err}", manifest_path.display()).into())
 }
 
 /// Reads and validates `[workspace.package].version` from `<root>/Cargo.toml`.
 pub(super) fn read_workspace_version(paths: &ReleasePaths) -> ReleaseResult<ReleaseVersion> {
-    let manifest_path = paths.cargo_toml_path();
-    let content = fs::read_to_string(&manifest_path)
-        .map_err(|err| format!("Failed to read {}: {err}", manifest_path.display()))?;
-    let parsed: WorkspaceManifest = toml::from_str(&content)
-        .map_err(|err| format!("Failed to parse {}: {err}", manifest_path.display()))?;
+    let parsed = read_workspace_manifest(paths)?;
     ReleaseVersion::parse(&parsed.workspace.package.version)
 }
 
