@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Security
+
+- `kat0-pipeline-store`:
+  - Pre-created `history.db` with `0600` permissions on Unix before WAL initialization and enforced `0600` on `history.db`, `-wal`, and `-shm` sidecars (rejecting symlink sidecars).
+  - Created newly allocated private directories in `fs_util::create_dir_all_restricted` atomically with `DirBuilderExt::mode(0o700)` on Unix (closing the `umask` race window) and unified CAS directory creation onto the same helper.
+  - Eliminated open-time symlink TOCTOU in `LocalCasStore::open_verified_blob` and `EncryptedVaultProvider::open_with_iterations` via shared `fs_util::open_regular_nofollow` (`rustix::fs::open` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` regular-file verification on Unix).
+- `kat0-pipeline` (`server`) & `kat0-pipeline-reporter`:
+  - Added unified bounded, anti-symlink, non-blocking regular-file readers in `server/src/fs_read.rs`, consolidating `exec/output_file.rs` and migrating all bounded CLI/workflow/sandbox readers (`ingest`, `--event-file`, `stats --quarantine-file`, reusable workflows, lockfiles, `export-ci`/`export-release`, and external sandbox driver manifests) onto `Read::take(max + 1)`.
+  - Bounded `kat0-pipeline vault set` `stdin` reads to `MAX_SECRET_VALUE_BYTES` (trimming `\r\n` in-place into zeroizing `SecretString`) and documented preferring `--from-env` or `stdin` over `--value` in `--help` and `SECURITY.md`.
+  - Hardened `kat0-pipeline-reporter` `read_bounded_file` to open the descriptor first, verify `is_file()`, and cap reads with `AsyncReadExt::take(max + 1)`.
+
+### Fixed
+
+- `kat0-pipeline-store`:
+  - Replaced locale-dependent string matching in `LocalCasStore` (`is_already_exists_error`) with typed `io::ErrorKind::AlreadyExists` handling in `stage_and_persist_noclobber` for reliable concurrent blob deduplication on localized Windows and Unix hosts.
+
 ## [0.22.1] - 2026-12-13
 
 ### Security

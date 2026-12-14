@@ -12,7 +12,7 @@
 //!   bounded JSON-line `SandboxDriverRequest` (`env_keys` only) or `argv`.
 //! - Guaranteed forced `cleanup` RPC invocation on failure, timeout, or cancellation.
 
-use std::{ffi::OsStr, fs, path::Path, process::Stdio, time::Duration};
+use std::{ffi::OsStr, path::Path, process::Stdio, time::Duration};
 
 use kat0_pipeline_engine::{
     CONTAINER_ARTIFACTS_DIR, CONTAINER_OUTPUT_FILE, ExternalSandboxDriverConfig,
@@ -71,9 +71,11 @@ pub(crate) fn verify_pinned_sandbox_driver(
             "External sandbox driver manifest",
             Some(MAX_SANDBOX_DRIVER_MANIFEST_BYTES as u64),
         )?;
-        let raw = fs::read_to_string(&canonical_manifest).map_err(|err| {
-            format!("Failed to read sandbox driver manifest {manifest_rel:?}: {err}")
-        })?;
+        let raw = crate::fs_read::read_bounded_regular_utf8(
+            &canonical_manifest,
+            MAX_SANDBOX_DRIVER_MANIFEST_BYTES,
+            &format!("Sandbox driver manifest {manifest_rel:?}"),
+        )?;
         let manifest = if canonical_manifest
             .extension()
             .and_then(OsStr::to_str)
@@ -371,6 +373,7 @@ async fn run_external_cleanup(
 mod tests {
     use std::{
         collections::BTreeMap,
+        fs,
         sync::{Arc, Mutex},
     };
 

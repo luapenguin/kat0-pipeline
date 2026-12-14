@@ -253,3 +253,94 @@ fn streaming_upload_and_download_multi_chunk_and_tamper_never_publishes() {
         "corrupted CAS blob must never publish bytes into workspace"
     );
 }
+
+#[test]
+fn concurrent_put_same_blob_handles_already_exists_cleanly() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        LocalCasStore::open(store_dir.path().join("cas_root"), ArtifactQuota::default()).unwrap(),
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root_mode = fs::metadata(store_dir.path().join("cas_root"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(root_mode, 0o700, "newly created CAS root must be 0700");
+        let blobs_mode = fs::metadata(store_dir.path().join("cas_root/blobs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            blobs_mode, 0o700,
+            "newly created CAS blobs dir must be 0700"
+        );
+    }
+
+    let handles: Vec<_> = (0..6)
+        .map(|i| {
+            let store = std::sync::Arc::clone(&store);
+            std::thread::spawn(move || {
+                store
+                    .put_bytes(
+                        req(
+                            &format!("run-c-{i}"),
+                            "build",
+                            "shared",
+                            "shared.bin",
+                            1_000,
+                            None,
+                        ),
+                        b"identical-concurrent-payload",
+                    )
+                    .unwrap()
+            })
+        })
+        .collect();
+
+    let mut digests = Vec::new();
+    for handle in handles {
+        digests.push(handle.join().unwrap().sha256);
+    }
+    assert!(digests.windows(2).all(|w| w[0] == w[1]));
+    let (mut file, len) = store.open_verified_blob(&digests[0]).unwrap();
+    assert_eq!(len, b"identical-concurrent-payload".len() as u64);
+    let mut read_back = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut read_back).unwrap();
+    assert_eq!(read_back, b"identical-concurrent-payload");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_verified_blob_rejects_symlink_atomically() {
+    use std::os::unix::fs::symlink;
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let store = LocalCasStore::open(store_dir.path(), ArtifactQuota::default()).unwrap();
+
+    let desc = store
+        .put_bytes(
+            req("run-sym", "j1", "art", "a.txt", 1_000, None),
+            b"real-payload",
+        )
+        .unwrap();
+    let blob_path = store.blob_path(&desc.sha256);
+    let outside_file = outside.path().join("other.bin");
+    fs::write(&outside_file, b"real-payload").unwrap();
+
+    fs::remove_file(&blob_path).unwrap();
+    symlink(&outside_file, &blob_path).unwrap();
+
+    let err = store
+        .open_verified_blob(&desc.sha256)
+        .expect_err("symlinked CAS blob must be rejected via O_NOFOLLOW");
+    assert!(
+        err.to_string().contains("symlinks"),
+        "expected symlink rejection error, got: {err}"
+    );
+}

@@ -2,25 +2,19 @@
 
 //! Hardened read/append access to the per-job `KAT0_PIPELINE_OUTPUT` file.
 //!
-//! Both directions open the target path without following symlinks and without blocking on FIFOs
-//! or devices, then verify that the opened descriptor is a regular file. Blocking I/O is confined
-//! to a single `tokio::task::spawn_blocking` call per operation so the `current_thread` runtime
-//! reactor is never stalled.
+//! Reads delegate to [`crate::fs_read::read_bounded_regular_utf8_opt_async`], while appends open
+//! the target without following symlinks or blocking on FIFOs/devices, verify the opened
+//! descriptor is a regular file, and flush via `sync_data` inside a single `spawn_blocking` task
+//! so the `current_thread` runtime reactor is never stalled.
 
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, Read as _, Write as _},
+    io::{self, Write as _},
     path::Path,
 };
 
 use kat0_pipeline_protocol::limits::{MAX_JOB_OUTPUTS, MAX_OUTPUT_VALUE_BYTES};
-
-#[derive(Clone, Copy)]
-enum Access {
-    Read,
-    Append,
-}
 
 /// Appends `bytes` to the job output file at `path` (creating it if missing) and returns only
 /// after the data has been written and synced (`sync_data`), so callers observe either the full
@@ -36,11 +30,7 @@ pub(crate) async fn append_job_output(path: &Path, bytes: Vec<u8>) -> io::Result
 /// protocol output quota.
 pub(super) async fn read_job_outputs(path: &Path) -> io::Result<BTreeMap<String, String>> {
     let max_bytes = MAX_JOB_OUTPUTS.saturating_mul(MAX_OUTPUT_VALUE_BYTES + 128);
-    let owned_path = path.to_path_buf();
-    let Some(raw) =
-        tokio::task::spawn_blocking(move || read_bounded_regular_file(&owned_path, max_bytes))
-            .await
-            .map_err(io::Error::other)??
+    let Some(raw) = crate::fs_read::read_bounded_regular_utf8_opt_async(path, max_bytes).await?
     else {
         return Ok(BTreeMap::new());
     };
@@ -71,27 +61,12 @@ pub(super) async fn read_job_outputs(path: &Path) -> io::Result<BTreeMap<String,
 }
 
 fn append_regular_file_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = open_regular_file(path, Access::Append)?;
+    let mut file = open_regular_file_append(path)?;
     if !bytes.is_empty() {
         file.write_all(bytes)?;
         file.sync_data()?;
     }
     Ok(())
-}
-
-/// Reads `path` into a UTF-8 string without allocating more than `max_bytes + 1` bytes. Returns
-/// `Ok(None)` when the file exceeds `max_bytes`.
-fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> io::Result<Option<String>> {
-    let file = open_regular_file(path, Access::Read)?;
-    let mut bytes = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Ok(None);
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 fn non_regular_file_error() -> io::Error {
@@ -102,7 +77,7 @@ fn non_regular_file_error() -> io::Error {
 }
 
 #[cfg(unix)]
-fn open_regular_file(path: &Path, access: Access) -> io::Result<File> {
+fn open_regular_file_append(path: &Path) -> io::Result<File> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 
     // `rw-rw-rw-` (`0o666`) before umask, identical to `std::fs::OpenOptions`, so files created
@@ -114,19 +89,17 @@ fn open_regular_file(path: &Path, access: Access) -> io::Result<File> {
         .union(Mode::ROTH)
         .union(Mode::WOTH);
 
-    let (flags, mode) = match access {
-        Access::Read => (OFlags::RDONLY, Mode::empty()),
-        Access::Append => (
-            OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND,
-            DEFAULT_APPEND_MODE,
-        ),
-    };
     // NOFOLLOW: atomic symlink rejection (ELOOP/EMLINK). NONBLOCK: FIFOs/devices fail fast
     // instead of hanging a `spawn_blocking` thread; it has no effect on regular-file I/O.
     let fd = open(
         path,
-        flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        mode,
+        OFlags::WRONLY
+            | OFlags::CREATE
+            | OFlags::APPEND
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
+        DEFAULT_APPEND_MODE,
     )?;
     if !FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
         return Err(non_regular_file_error());
@@ -135,22 +108,19 @@ fn open_regular_file(path: &Path, access: Access) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_regular_file(path: &Path, access: Access) -> io::Result<File> {
+fn open_regular_file_append(path: &Path) -> io::Result<File> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
             return Err(non_regular_file_error());
         }
         Ok(_) => {}
-        Err(err) if matches!(access, Access::Append) && err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    let file = match access {
-        Access::Read => File::open(path)?,
-        Access::Append => std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?,
-    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(non_regular_file_error());
     }

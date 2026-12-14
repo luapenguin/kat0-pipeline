@@ -19,7 +19,7 @@ use kat0_pipeline_protocol::{
     model::{Definition, SkipReason, Status},
     v2,
 };
-use tokio::task::JoinSet;
+use tokio::{io::AsyncReadExt as _, task::JoinSet};
 
 use crate::{
     error::{BoxError, RunResult, classify_error},
@@ -46,10 +46,22 @@ pub(super) fn expand_matrix_needs(
 }
 
 async fn read_bounded_file(path: &Path, max_bytes: usize) -> RunResult<Vec<u8>> {
-    let meta = tokio::fs::metadata(path)
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
+    let meta = file
+        .metadata()
         .await
         .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?;
-    if meta.len() > max_bytes as u64 {
+    if !meta.is_file() {
+        return Err(format!("Refusing to read non-regular file {}", path.display()).into());
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    if bytes.len() > max_bytes {
         return Err(format!(
             "{} exceeds maximum of {} KiB",
             path.display(),
@@ -57,9 +69,7 @@ async fn read_bounded_file(path: &Path, max_bytes: usize) -> RunResult<Vec<u8>> 
         )
         .into());
     }
-    tokio::fs::read(path)
-        .await
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()).into())
+    Ok(bytes)
 }
 
 pub(super) async fn load_rerun_selection(

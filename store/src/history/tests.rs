@@ -935,3 +935,74 @@ fn migrates_populated_v4_database_to_v5_strict_preserving_rows_and_indexes_and_b
         "expected anti-downgrade rejection for v6 DB, got: {err}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn history_open_enforces_0600_on_db_and_wal_shm_sidecars() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let nested_dir = dir.path().join("private/history");
+    let db_path = nested_dir.join("history.db");
+
+    let store = HistoryStore::open(&db_path).unwrap();
+    let meta = RunMetadata {
+        run_id: "run-perm-1".into(),
+        started_at_ms: 1_000,
+        git_sha: None,
+        git_branch: None,
+        trigger: "exec".into(),
+        snapshot_path: None,
+        parent_run_id: None,
+    };
+    store
+        .record_run(&meta, &sample_snapshot(Status::Passed, 10), &[], &[])
+        .unwrap();
+
+    assert_eq!(
+        std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "newly created history directory must have 0700 permissions"
+    );
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "history.db must have 0600 permissions"
+    );
+    for suffix in ["-wal", "-shm"] {
+        let mut raw = db_path.as_os_str().to_os_string();
+        raw.push(suffix);
+        let sidecar = std::path::PathBuf::from(raw);
+        if sidecar.exists() {
+            assert_eq!(
+                std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "SQLite sidecar {} must have 0600 permissions",
+                sidecar.display()
+            );
+        }
+    }
+
+    // Re-opening a pre-existing 0644 database must tighten it and its WAL/SHM sidecars to 0600.
+    drop(store);
+    std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _reopened = HistoryStore::open(&db_path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "re-opened history.db must be tightened to 0600"
+    );
+    for suffix in ["-wal", "-shm"] {
+        let mut raw = db_path.as_os_str().to_os_string();
+        raw.push(suffix);
+        let sidecar = std::path::PathBuf::from(raw);
+        if sidecar.exists() {
+            assert_eq!(
+                std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "re-opened SQLite sidecar {} must have 0600 permissions",
+                sidecar.display()
+            );
+        }
+    }
+}

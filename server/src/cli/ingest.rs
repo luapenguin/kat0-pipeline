@@ -290,23 +290,9 @@ pub(super) async fn execute(command: IngestCommand) -> RunResult {
 async fn read_bounded_input(
     path: &Path,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    let meta = tokio::fs::symlink_metadata(path)
+    crate::fs_read::read_bounded_regular_bytes_async(path, MAX_INGEST_BYTES, "Report")
         .await
-        .map_err(|err| format!("Failed to access report {}: {err}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("Refusing to read symlinked report: {}", path.display()).into());
-    }
-    if meta.len() > MAX_INGEST_BYTES as u64 {
-        return Err(format!(
-            "Report {} exceeds maximum ingest size of {MAX_INGEST_BYTES} bytes",
-            path.display()
-        )
-        .into());
-    }
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|err| format!("Failed to read report {}: {err}", path.display()))?;
-    Ok(bytes)
+        .map_err(Into::into)
 }
 
 async fn write_ndjson_atomic(path: &Path, ndjson: &str) -> RunResult {

@@ -96,18 +96,12 @@ impl HistoryStore {
                 )));
             }
         }
+        #[cfg(unix)]
+        ensure_private_db_file(&path)?;
         let mut conn = open_configured_connection(&path)?;
         migrate(&mut conn)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-                EngineError::new(format!(
-                    "Failed to enforce 0600 permissions on history database {}: {err}",
-                    path.display()
-                ))
-            })?;
-        }
+        enforce_private_db_and_sidecars(&path)?;
         Ok(Self {
             path,
             conn: Arc::new(Mutex::new(conn)),
@@ -151,6 +145,75 @@ fn open_configured_connection(path: &Path) -> Result<Connection, EngineError> {
     )
     .map_err(sql_err("Failed to configure SQLite pragmas"))?;
     Ok(conn)
+}
+
+#[cfg(unix)]
+fn ensure_private_db_file(path: &Path) -> Result<(), EngineError> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|perm_err| {
+                EngineError::new(format!(
+                    "Failed to enforce 0600 permissions on history database {}: {perm_err}",
+                    path.display()
+                ))
+            })
+        }
+        Err(err) => Err(EngineError::new(format!(
+            "Failed to pre-create private history database {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+#[cfg(unix)]
+fn enforce_private_db_and_sidecars(path: &Path) -> Result<(), EngineError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+        EngineError::new(format!(
+            "Failed to enforce 0600 permissions on history database {}: {err}",
+            path.display()
+        ))
+    })?;
+    for suffix in ["-wal", "-shm"] {
+        let mut raw = path.as_os_str().to_os_string();
+        raw.push(suffix);
+        let sidecar = PathBuf::from(raw);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(EngineError::new(format!(
+                        "SQLite sidecar {} must be a regular file (symlinks rejected)",
+                        sidecar.display()
+                    )));
+                }
+                fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).map_err(
+                    |err| {
+                        EngineError::new(format!(
+                            "Failed to enforce 0600 permissions on SQLite sidecar {}: {err}",
+                            sidecar.display()
+                        ))
+                    },
+                )?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(EngineError::new(format!(
+                    "Failed to inspect SQLite sidecar {}: {err}",
+                    sidecar.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn sql_err(context: &str) -> impl FnOnce(rusqlite::Error) -> EngineError + '_ {
