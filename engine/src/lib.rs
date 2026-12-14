@@ -112,7 +112,9 @@ pub use ingest::{
     ingest_report_with_diagnostics,
 };
 pub use kat0_pipeline_protocol as protocol;
-pub use matrix::{DynamicMatrixPayload, ExpandedMatrixEntry, MatrixSpec, parse_from_output_ref};
+#[doc(hidden)]
+pub use matrix::parse_from_output_ref;
+pub use matrix::{DynamicMatrixPayload, ExpandedMatrixEntry, MatrixSpec};
 pub use merge::merge_snapshots;
 pub use rerun::{
     RERUN_SELECTION_SCHEMA_VERSION, RerunSelection, compute_rerun_plan, compute_rerun_plan_for_dag,
@@ -124,15 +126,15 @@ pub use reusable::{
 };
 pub use sandbox::{
     ApptainerDriver, CONTAINER_ARTIFACTS_DIR, CONTAINER_OUTPUT_DIR, CONTAINER_OUTPUT_FILE,
-    CONTAINER_WORKSPACE_DIR, DEFAULT_SERVICE_ENGINE_CLI, ExternalSandboxDriverConfig,
-    KNOWN_OCI_ENGINE_CLIS, MicrosandboxDriver, OciDriver, OciRuntimeName, PlannedService,
-    SANDBOX_DRIVER_MANIFEST_SCHEMA_VERSION, SANDBOX_DRIVER_PROTOCOL_SCHEMA_VERSION, SandboxBackend,
-    SandboxDriver, SandboxDriverAction, SandboxDriverManifest, SandboxDriverRequest,
-    SandboxDriverResponse, SandboxInvocationPlan, SandboxMountRequest, SandboxNetwork, SandboxSpec,
-    ServiceCommandPlan, ServiceContainerSpec, ServiceLifecyclePlan, ServiceReadyCheck,
-    builtin_sandbox_driver, validate_job_services, validate_sandbox_cli, validate_sandbox_digest,
-    validate_service_name,
+    CONTAINER_WORKSPACE_DIR, ExternalSandboxDriverConfig, MicrosandboxDriver, OciDriver,
+    OciRuntimeName, PlannedService, SANDBOX_DRIVER_MANIFEST_SCHEMA_VERSION,
+    SANDBOX_DRIVER_PROTOCOL_SCHEMA_VERSION, SandboxBackend, SandboxDriver, SandboxDriverAction,
+    SandboxDriverManifest, SandboxDriverRequest, SandboxDriverResponse, SandboxInvocationPlan,
+    SandboxMountRequest, SandboxNetwork, SandboxSpec, ServiceCommandPlan, ServiceContainerSpec,
+    ServiceLifecyclePlan, ServiceReadyCheck, builtin_sandbox_driver, validate_job_services,
 };
+#[doc(hidden)]
+pub use sandbox::{validate_sandbox_cli, validate_sandbox_digest, validate_service_name};
 pub use secret::{
     MemorySecretProvider, REDACTED_MARKER, SecretAuditRecord, SecretProvider, SecretRedactor,
     SecretString, resolve_job_secrets, validate_secret_name, validate_secret_value,

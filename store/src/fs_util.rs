@@ -117,7 +117,28 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
         }
         Ok(fs::File::from(fd))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+        // Win32 `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h) and `FILE_ATTRIBUTE_REPARSE_POINT` (winnt.h).
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Refusing to open symlink, reparse point, or non-regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -236,7 +257,31 @@ fn open_lock_file_rw(path: &Path) -> io::Result<fs::File> {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         Ok(file)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+        // Win32 `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h) and `FILE_ATTRIBUTE_REPARSE_POINT` (winnt.h).
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Refusing to use symlink, reparse point, or non-regular lock file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         match fs::symlink_metadata(path) {
             Ok(meta) => {

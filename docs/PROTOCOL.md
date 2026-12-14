@@ -397,5 +397,5 @@ Persisted as `snapshot.json`, served at `GET /snapshot`, and accepted by `kat0-p
   - Reusable Workflow Lockfile (`.kat0/workflows.lock`): `schema_version = 1`
   - External Adapter RPC (`AdapterRequest` / `AdapterResponse`): `schema_version = 1`
   - External Sandbox Driver Manifest & RPC (`SandboxDriverManifest`, `SandboxDriverRequest` / `SandboxDriverResponse`): `schema_version = 1`
-  - SQLite `HistoryStore`: `HISTORY_SCHEMA_VERSION = 3` (forward-migrated automatically)
+  - SQLite `HistoryStore`: `HISTORY_SCHEMA_VERSION = 7` (forward-migrated automatically)
   - These versions describe the current implementation, not a stability freeze. `#[serde(default)]` can let a newer reader accept older payloads that omit a field, but an older reader using `#[serde(deny_unknown_fields)]` can reject newer payloads that include it.

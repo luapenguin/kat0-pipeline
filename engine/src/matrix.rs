@@ -133,6 +133,7 @@ impl DynamicMatrixPayload {
 }
 
 /// Parses `"needs.<job_id>.outputs.<output_key>"` and validates both identifiers.
+#[doc(hidden)]
 pub fn parse_from_output_ref(raw: &str) -> Result<(String, String), EngineError> {
     let trimmed = raw.trim();
     let Some(rest) = trimmed.strip_prefix("needs.") else {

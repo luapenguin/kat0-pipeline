@@ -45,13 +45,15 @@ pub mod cas;
 pub mod history;
 pub mod vault;
 
-pub use cas::{LocalCasStore, RUN_ARTIFACTS_MANIFEST_SCHEMA_VERSION, RunArtifactsManifest};
+pub use cas::{LocalCasStore, RUN_ARTIFACTS_MANIFEST_SCHEMA_VERSION};
 pub use history::{HISTORY_SCHEMA_VERSION, HistoryStore, PruneReport, RunMetadata};
 pub use kat0_pipeline_engine::{
     ArtifactDescriptor, ArtifactPutRequest, ArtifactQuota, ArtifactStore, EngineError,
     SecretAuditRecord, SecretProvider, SecretString,
 };
+#[doc(hidden)]
+pub use vault::decrypt_envelope_json;
 pub use vault::{
     ChainedSecretProvider, DEFAULT_PBKDF2_ITERATIONS, EncryptedVaultProvider, EnvAllowlistProvider,
-    VAULT_KEY_ENV, VAULT_SCHEMA_VERSION, VaultEnvelope, decrypt_envelope_json,
+    VAULT_KEY_ENV, VAULT_SCHEMA_VERSION,
 };

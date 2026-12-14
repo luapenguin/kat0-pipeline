@@ -27,7 +27,7 @@ mod tests;
 use migrations::{enable_wal_mode, migrate, parse_schema_version};
 
 /// Current SQLite schema migration version for `history.db`.
-pub const HISTORY_SCHEMA_VERSION: u32 = 6;
+pub const HISTORY_SCHEMA_VERSION: u32 = 7;
 
 /// Metadata supplied when recording a finished pipeline run in [`HistoryStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]

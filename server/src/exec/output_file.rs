@@ -102,7 +102,27 @@ fn open_regular_file_append(path: &Path) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_regular_file_append(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // Win32 `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h) and `FILE_ATTRIBUTE_REPARSE_POINT` (winnt.h).
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+        return Err(non_regular_file_error());
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_regular_file_append(path: &Path) -> io::Result<File> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
@@ -215,5 +235,37 @@ mod tests {
         .await
         .expect("append_job_output must not block on a FIFO");
         assert!(fifo_res.is_err(), "FIFO output path must be rejected");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn append_job_output_rejects_windows_reparse_point_when_permitted() {
+        use std::os::windows::fs::symlink_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target_file = outside.path().join("outside.txt");
+        std_fs::write(&target_file, "keep-me\n").unwrap();
+
+        let link_path = dir.path().join("link.env");
+        match symlink_file(&target_file, &link_path) {
+            Ok(()) => {
+                assert!(
+                    append_job_output(&link_path, b"FORGED=1\n".to_vec())
+                        .await
+                        .is_err(),
+                    "Windows symlink output path must be rejected"
+                );
+                assert_eq!(
+                    std_fs::read_to_string(&target_file).unwrap(),
+                    "keep-me\n",
+                    "symlink target must remain untouched"
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                // Standard Windows accounts without Developer Mode / SeCreateSymbolicLinkPrivilege.
+            }
+            Err(err) => panic!("failed to create Windows test symlink: {err}"),
+        }
     }
 }

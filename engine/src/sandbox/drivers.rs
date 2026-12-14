@@ -375,7 +375,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::sandbox::{KNOWN_OCI_ENGINE_CLIS, OciRuntimeName, builtin_sandbox_driver};
+    use crate::sandbox::{OciRuntimeName, builtin_sandbox_driver};
+
+    const KNOWN_OCI_ENGINE_CLIS: &[&str] =
+        &["podman", "docker", "nerdctl", "finch", "lima-nerdctl"];
 
     fn sample_request() -> SandboxMountRequest {
         SandboxMountRequest {

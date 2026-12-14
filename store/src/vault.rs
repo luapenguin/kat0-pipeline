@@ -51,21 +51,21 @@ const VAULT_AAD: &[u8] = b"kat0-pipeline-vault-v1";
 /// Versioned authenticated-encryption envelope stored on disk (`.kat0/vault.enc`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct VaultEnvelope {
+pub(crate) struct VaultEnvelope {
     /// Format version; must equal [`VAULT_SCHEMA_VERSION`] (`1`).
-    pub schema_version: u32,
+    pub(crate) schema_version: u32,
     /// Key derivation algorithm (`"pbkdf2-hmac-sha256"`).
-    pub kdf: String,
+    pub(crate) kdf: String,
     /// PBKDF2 iteration count (`10_000..=2_000_000`).
-    pub iterations: u32,
+    pub(crate) iterations: u32,
     /// 16-byte random salt encoded as 32 lowercase hex characters.
-    pub salt_hex: String,
+    pub(crate) salt_hex: String,
     /// AEAD cipher (`"chacha20-poly1305"`).
-    pub cipher: String,
+    pub(crate) cipher: String,
     /// 12-byte random nonce encoded as 24 lowercase hex characters.
-    pub nonce_hex: String,
+    pub(crate) nonce_hex: String,
     /// Hex-encoded AEAD ciphertext + 16-byte Poly1305 authentication tag.
-    pub ciphertext_hex: String,
+    pub(crate) ciphertext_hex: String,
 }
 
 /// Environment provider restricted to an explicit allowlist of secret names (least privilege).
@@ -360,7 +360,8 @@ impl SecretProvider for ChainedSecretProvider {
     }
 }
 
-/// Decrypts and authenticates a JSON-encoded [`VaultEnvelope`] with `master_key`.
+/// Decrypts and authenticates a JSON-encoded vault envelope with `master_key`.
+#[doc(hidden)]
 pub fn decrypt_envelope_json(
     raw_json: &str,
     master_key: &SecretString,
