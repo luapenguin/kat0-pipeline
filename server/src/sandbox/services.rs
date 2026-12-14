@@ -35,7 +35,12 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const EXEC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OCI_CMD_OUTPUT_BYTES: usize = 64 * 1024;
-const DROP_TEARDOWN_BUDGET: Duration = Duration::from_secs(3);
+/// Cumulative wall-clock ceiling for synchronous `Drop` teardown across all services/networks
+/// so an aborted job never blocks the single-threaded Tokio runtime for tens of seconds.
+const DROP_TEARDOWN_TOTAL_BUDGET: Duration = Duration::from_secs(5);
+/// Per-command cap within [`DROP_TEARDOWN_TOTAL_BUDGET`] so a single hung command cannot starve
+/// the remaining teardown steps.
+const DROP_TEARDOWN_PER_CMD_BUDGET: Duration = Duration::from_secs(2);
 
 /// Typed error returned when starting or waiting for a job's ephemeral service containers fails.
 #[derive(Debug)]
@@ -126,23 +131,28 @@ impl ActiveJobServices {
     }
 }
 
-impl Drop for ActiveJobServices {
-    fn drop(&mut self) {
+impl ActiveJobServices {
+    fn run_sync_teardown_with_budget(&mut self, total_budget: Duration) {
         if self.cleaned_up {
             return;
         }
-        // Intentionally bounded synchronous safety-net teardown (`DROP_TEARDOWN_BUDGET` per
-        // command, max ~2s each): only reached if an async task is cancelled/dropped before
-        // `shutdown().await` ran (normal completion always awaits `shutdown().await`, making
-        // `Drop` a no-op). Because Rust's `Drop` cannot be `async` and orphaned containers must
-        // not outlive aborted jobs, we kill+remove synchronously with a strict per-command wall
-        // budget so a stuck OCI daemon can never hang the runtime indefinitely.
+        let total_deadline = Instant::now() + total_budget;
+        // Intentionally bounded synchronous safety-net teardown (`DROP_TEARDOWN_TOTAL_BUDGET`
+        // cumulative across all commands): only reached if an async task is cancelled/dropped
+        // before `shutdown().await` ran (normal completion always awaits `shutdown().await`,
+        // making `Drop` a no-op).
         for cmd_plan in self.teardown_commands.iter().rev() {
             let program = self.resolve_program(&cmd_plan.program);
             if let [cmd, flag, container] = cmd_plan.args.as_slice()
                 && cmd == "rm"
                 && flag == "-f"
             {
+                let Some(budget) = remaining_teardown_budget(total_deadline) else {
+                    eprintln!(
+                        "[kat0-pipeline] warning: synchronous service teardown budget exhausted; skipping remaining cleanup"
+                    );
+                    break;
+                };
                 let mut kill_cmd = std::process::Command::new(&program);
                 kill_cmd
                     .args(["kill", container.as_str()])
@@ -150,8 +160,14 @@ impl Drop for ActiveJobServices {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 signal::scrub_std_child_env(&mut kill_cmd);
-                run_bounded_sync_teardown(&mut kill_cmd, DROP_TEARDOWN_BUDGET);
+                run_bounded_sync_teardown(&mut kill_cmd, budget);
             }
+            let Some(budget) = remaining_teardown_budget(total_deadline) else {
+                eprintln!(
+                    "[kat0-pipeline] warning: synchronous service teardown budget exhausted; skipping remaining cleanup"
+                );
+                break;
+            };
             let mut teardown_cmd = std::process::Command::new(&program);
             teardown_cmd
                 .args(&cmd_plan.args)
@@ -160,9 +176,24 @@ impl Drop for ActiveJobServices {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             signal::scrub_std_child_env(&mut teardown_cmd);
-            run_bounded_sync_teardown(&mut teardown_cmd, DROP_TEARDOWN_BUDGET);
+            run_bounded_sync_teardown(&mut teardown_cmd, budget);
         }
         self.cleaned_up = true;
+    }
+}
+
+fn remaining_teardown_budget(total_deadline: Instant) -> Option<Duration> {
+    let remaining = total_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        None
+    } else {
+        Some(remaining.min(DROP_TEARDOWN_PER_CMD_BUDGET))
+    }
+}
+
+impl Drop for ActiveJobServices {
+    fn drop(&mut self) {
+        self.run_sync_teardown_with_budget(DROP_TEARDOWN_TOTAL_BUDGET);
     }
 }
 

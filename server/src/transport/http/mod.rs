@@ -32,6 +32,11 @@ use guards::{SecurityState, build_csp_header, security_guard};
 pub(crate) struct ShutdownSignal(watch::Receiver<bool>);
 
 impl ShutdownSignal {
+    #[cfg(test)]
+    pub(crate) fn from_receiver(rx: watch::Receiver<bool>) -> Self {
+        Self(rx)
+    }
+
     pub(crate) fn is_triggered(&self) -> bool {
         *self.0.borrow()
     }

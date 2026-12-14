@@ -366,3 +366,44 @@ async fn service_manager_starts_probes_readiness_and_tears_down_zero_orphans_on_
     );
     active_oci.shutdown().await;
 }
+
+#[cfg(unix)]
+#[test]
+fn sync_drop_teardown_caps_cumulative_budget_across_multiple_hanging_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let hanging_cli = dir.path().join("hang-oci.sh");
+    crate::test_support::install_executable_script(&hanging_cli, "#!/bin/sh\nsleep 30\n").unwrap();
+
+    // 4 services (`kill` + `rm -f` each) + 1 `network rm` = 9 hanging commands.
+    // With a 300ms cumulative cap, teardown must finish promptly instead of blocking 9 * 2s.
+    let mut teardown_commands = Vec::new();
+    teardown_commands.push(ServiceCommandPlan {
+        program: "docker".into(),
+        args: vec!["network".into(), "rm".into(), "kat0-net-cap".into()],
+        env: BTreeMap::new(),
+    });
+    for i in 0..4 {
+        teardown_commands.push(ServiceCommandPlan {
+            program: "docker".into(),
+            args: vec!["rm".into(), "-f".into(), format!("kat0-svc-cap-{i}")],
+            env: BTreeMap::new(),
+        });
+    }
+
+    let mut active = ActiveJobServices {
+        network_name: "kat0-net-cap".into(),
+        injected_env: BTreeMap::new(),
+        teardown_commands,
+        cleaned_up: false,
+        program_override: Some(hanging_cli),
+    };
+
+    let started = Instant::now();
+    active.run_sync_teardown_with_budget(Duration::from_millis(300));
+    let elapsed = started.elapsed();
+    assert!(active.cleaned_up);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "cumulative sync teardown exceeded total budget: {elapsed:?}"
+    );
+}
