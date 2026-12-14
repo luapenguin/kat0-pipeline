@@ -60,11 +60,12 @@ pub(super) async fn download_run_artifact(
     let store = Arc::clone(&scoped.store);
     let run_id = Arc::clone(&scoped.run_id);
     let sha256_for_io = sha256.clone();
+    let filename_for_io = filename.clone();
     let (file, size_bytes) = match tokio::task::spawn_blocking(move || {
         let allowed = store
             .list_run_artifacts(&run_id)?
             .into_iter()
-            .any(|entry| entry.sha256 == sha256_for_io);
+            .any(|entry| entry.sha256 == sha256_for_io && entry.name == filename_for_io);
         if !allowed {
             return Ok(None);
         }

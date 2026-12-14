@@ -75,7 +75,7 @@ async fn read_connection<R: AsyncRead + Unpin>(
                 let _ = tx
                     .send(IncomingMessage::ProtocolError(format!(
                         "NDJSON line exceeds the maximum of {} KiB; closing IPC connection",
-                        MAX_RUN_STARTED_LINE_BYTES / 1024
+                        MAX_WIRE_LINE_BYTES / 1024
                     )))
                     .await;
                 break;
@@ -345,7 +345,8 @@ mod transport {
             ));
             assert!(matches!(
                 rx.recv().await,
-                Some(IncomingMessage::ProtocolError(_))
+                Some(IncomingMessage::ProtocolError(msg))
+                    if msg.contains(&format!("{} KiB", MAX_WIRE_LINE_BYTES / 1024))
             ));
             drop(client);
 
@@ -609,7 +610,8 @@ mod transport {
             ));
             assert!(matches!(
                 rx.recv().await,
-                Some(IncomingMessage::ProtocolError(_))
+                Some(IncomingMessage::ProtocolError(msg))
+                    if msg.contains(&format!("{} KiB", MAX_WIRE_LINE_BYTES / 1024))
             ));
             drop(client);
 

@@ -122,25 +122,25 @@ fn download_job_artifacts_sync(
         match store.download_to_workspace(&desc, &runtime.workspace_root, &target_rel) {
             Ok(dest) => {
                 #[cfg(unix)]
-                if !job.sandbox.backend.is_native() {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    if let Err(err) =
-                        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))
-                    {
-                        let msg = format!(
-                            "Failed to set permissions on downloaded artifact {:?} for job {:?}: {err}",
-                            dl.name, job.id
-                        );
-                        eprintln!("[kat0-pipeline] {msg}");
-                        record_step_error_note(
-                            &runtime.step_error_notes,
-                            &runtime.redactor,
-                            &job.id,
-                            None,
-                            &msg,
-                        );
-                        return Err(ProtocolFailureKind::Startup);
-                    }
+                if !job.sandbox.backend.is_native()
+                    && let Err(err) = chmod_regular_nofollow_0644(&dest)
+                {
+                    let msg = format!(
+                        "Failed to set permissions on downloaded artifact {:?} for job {:?}: {err}",
+                        dl.name, job.id
+                    );
+                    eprintln!(
+                        "[kat0-pipeline] {}",
+                        scrub_with_redactor(&runtime.redactor, &msg)
+                    );
+                    record_step_error_note(
+                        &runtime.step_error_notes,
+                        &runtime.redactor,
+                        &job.id,
+                        None,
+                        &msg,
+                    );
+                    return Err(ProtocolFailureKind::Startup);
                 }
                 #[cfg(not(unix))]
                 let _ = dest;
@@ -262,6 +262,15 @@ fn upload_job_artifacts_sync(
     Ok(())
 }
 
+#[cfg(unix)]
+fn chmod_regular_nofollow_0644(path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{Mode, fchmod};
+
+    let file = crate::fs_read::open_regular_read(path)?;
+    let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
+    fchmod(&file, mode).map_err(std::io::Error::from)
+}
+
 fn compose_workspace_rel_path(working_dir: Option<&str>, rel: &str) -> String {
     match working_dir
         .map(|dir| dir.trim_end_matches('/'))
@@ -269,5 +278,39 @@ fn compose_workspace_rel_path(working_dir: Option<&str>, rel: &str) -> String {
     {
         Some(dir) => format!("{dir}/{rel}"),
         None => rel.to_owned(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use super::chmod_regular_nofollow_0644;
+
+    #[test]
+    fn chmod_regular_nofollow_0644_updates_regular_file_and_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("artifact.bin");
+        std::fs::write(&regular, b"payload").unwrap();
+        std::fs::set_permissions(&regular, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        chmod_regular_nofollow_0644(&regular).unwrap();
+        assert_eq!(
+            std::fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let victim = dir.path().join("victim.key");
+        std::fs::write(&victim, b"secret").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link.bin");
+        symlink(&victim, &link).unwrap();
+
+        assert!(chmod_regular_nofollow_0644(&link).is_err());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "symlink target permissions must remain unchanged"
+        );
     }
 }

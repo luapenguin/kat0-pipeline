@@ -20,7 +20,7 @@ use kat0_pipeline_engine::{
     SandboxMountRequest, SandboxNetwork, SandboxSpec, sha256::ct_eq,
 };
 use kat0_pipeline_protocol::{
-    limits::MAX_SANDBOX_DRIVER_MANIFEST_BYTES,
+    limits::{MAX_ARTIFACT_BYTES, MAX_SANDBOX_DRIVER_MANIFEST_BYTES},
     model::{FailureKind as ProtocolFailureKind, Status},
 };
 use tokio::{
@@ -39,7 +39,9 @@ use crate::{
     signal,
 };
 
-use super::{CLEANUP_TIMEOUT, SandboxExecContext, store_captured_stderr};
+use super::{
+    CLEANUP_TIMEOUT, SandboxExecContext, log_and_capture_sandbox_error, store_captured_stderr,
+};
 
 /// Resolves an external sandbox driver executable (and optional [`SandboxDriverManifest`])
 /// confined inside `workspace_root`, rejecting symlinks and traversal and verifying streaming
@@ -60,7 +62,7 @@ pub(crate) fn verify_pinned_sandbox_driver(
         &config.path,
         &config.sha256,
         &format!("External sandbox driver {driver_name:?}"),
-        None,
+        Some(MAX_ARTIFACT_BYTES),
     )?;
     let expected_bytes = verified.digest();
 
@@ -151,16 +153,14 @@ pub(crate) async fn run_external_sandbox_driver(
         Ok(Ok(verified)) => verified,
         Ok(Err(err)) => {
             let msg = format!("Refusing to execute external sandbox driver {driver_name:?}: {err}");
-            eprintln!("[kat0-pipeline] {msg}");
-            store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+            log_and_capture_sandbox_error(ctx, &msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
         Err(err) => {
             let msg = format!(
                 "External sandbox driver verification task failed for {driver_name:?}: {err}"
             );
-            eprintln!("[kat0-pipeline] {msg}");
-            store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+            log_and_capture_sandbox_error(ctx, &msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
@@ -171,8 +171,7 @@ pub(crate) async fn run_external_sandbox_driver(
             Ok(req) => req,
             Err(err) => {
                 let msg = format!("Invalid external sandbox driver request: {err}");
-                eprintln!("[kat0-pipeline] {msg}");
-                store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+                log_and_capture_sandbox_error(ctx, &msg);
                 return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
             }
         };
@@ -180,8 +179,7 @@ pub(crate) async fn run_external_sandbox_driver(
         Ok(line) => format!("{line}\n"),
         Err(err) => {
             let msg = format!("Failed to encode external sandbox driver request: {err}");
-            eprintln!("[kat0-pipeline] {msg}");
-            store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+            log_and_capture_sandbox_error(ctx, &msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
@@ -205,8 +203,7 @@ pub(crate) async fn run_external_sandbox_driver(
                 "Failed to spawn external sandbox driver {driver_name:?} ({}): {err}",
                 binary_path.display()
             );
-            eprintln!("[kat0-pipeline] {msg}");
-            store_captured_stderr(ctx.stderr_capture, ctx.redactor, &msg);
+            log_and_capture_sandbox_error(ctx, &msg);
             return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
         }
     };
@@ -758,6 +755,38 @@ head -c {flood_bytes} /dev/zero | tr '\0' 'B'
         assert!(
             !dumped.contains("CARGO_MANIFEST_DIR="),
             "unlisted host env variable must be stripped by env_clear(): {dumped}"
+        );
+    }
+
+    #[test]
+    fn verify_pinned_sandbox_driver_rejects_oversized_binary_without_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let drivers_dir = ws.join("drivers");
+        fs::create_dir_all(&drivers_dir).unwrap();
+
+        let huge_bin = drivers_dir.join("huge-driver.bin");
+        let file = fs::File::create(&huge_bin).unwrap();
+        file.set_len(MAX_ARTIFACT_BYTES + 1).unwrap();
+        drop(file);
+
+        let cfg = ExternalSandboxDriverConfig {
+            path: "drivers/huge-driver.bin".to_owned(),
+            sha256: "a".repeat(64),
+            manifest_path: None,
+        };
+        let spec = SandboxSpec {
+            backend: SandboxBackend::External,
+            driver: Some("huge".to_owned()),
+            image: Some("alpine:3.20".to_owned()),
+            ..SandboxSpec::default()
+        };
+
+        let err = verify_pinned_sandbox_driver(ws, "huge", &cfg, &spec, false)
+            .expect_err("driver exceeding MAX_ARTIFACT_BYTES must be rejected");
+        assert!(
+            err.contains("exceeds maximum size"),
+            "expected size limit error, got: {err}"
         );
     }
 }

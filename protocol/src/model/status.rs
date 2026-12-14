@@ -47,6 +47,18 @@ impl Status {
         matches!(self, Self::Passed | Self::Failed | Self::Cancelled)
     }
 
+    /// Returns the canonical lowercase string representation of this status.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
     /// Transitions [`Status::Pending`] to [`Status::Skipped`], leaving other statuses unchanged.
     pub fn skip_if_pending(&mut self) {
         if *self == Self::Pending {
@@ -108,6 +120,26 @@ impl FailureOrigin {
             Self::KnownFlaky => "Known flaky",
             Self::PersistentFailure => "Persistent failure",
             Self::EnvironmentIssue => "Environment issue",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Status;
+
+    #[test]
+    fn status_as_str_matches_canonical_serde_representation() {
+        for status in [
+            Status::Pending,
+            Status::Running,
+            Status::Passed,
+            Status::Failed,
+            Status::Skipped,
+            Status::Cancelled,
+        ] {
+            let serialized = serde_json::to_value(status).unwrap();
+            assert_eq!(serialized.as_str(), Some(status.as_str()));
         }
     }
 }

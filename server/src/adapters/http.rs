@@ -39,9 +39,12 @@ pub(super) fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
                 .to_owned(),
         );
     };
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    // Strip `#fragment` before splitting authority and path/query (RFC 9110 §7.1 forbids sending
+    // fragments in the HTTP request-target).
+    let without_fragment = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_and_query) = match without_fragment.find('/') {
+        Some(idx) => (&without_fragment[..idx], &without_fragment[idx..]),
+        None => (without_fragment, "/"),
     };
     if authority.is_empty() || authority.contains('@') || authority.contains(' ') {
         return Err("Invalid HTTP authority in probe URL".to_owned());
@@ -92,32 +95,35 @@ pub(super) async fn run_builtin_http(
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> StepRunOutcome {
     let Some(url) = inputs.get("url") else {
-        return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        return record_http_startup_error(ctx, "HTTP adapter requires a `url` input");
     };
     let parsed = match parse_http_url(url) {
         Ok(p) => p,
         Err(err) => {
-            let msg = format!("HTTP adapter invalid URL: {err}");
-            eprintln!(
-                "[kat0-pipeline] {}",
-                scrub_with_redactor(ctx.redactor, &msg)
-            );
-            ctx.record_error(&msg);
-            return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+            return record_http_startup_error(ctx, &format!("HTTP adapter invalid URL: {err}"));
         }
     };
     let method = inputs.get("method").map(String::as_str).unwrap_or("GET");
     if !matches!(method, "GET" | "HEAD" | "POST") {
-        return StepRunOutcome::Failed(ProtocolFailureKind::Startup);
+        return record_http_startup_error(
+            ctx,
+            &format!("HTTP adapter unsupported method {method:?}; expected GET, HEAD, or POST"),
+        );
     }
-    let expect_status: u16 = match inputs
+    let raw_expect_status = inputs
         .get("expect_status")
         .map(String::as_str)
-        .unwrap_or("200")
-        .parse()
-    {
+        .unwrap_or("200");
+    let expect_status: u16 = match raw_expect_status.parse() {
         Ok(code) if (100..=599).contains(&code) => code,
-        _ => return StepRunOutcome::Failed(ProtocolFailureKind::Startup),
+        _ => {
+            return record_http_startup_error(
+                ctx,
+                &format!(
+                    "HTTP adapter invalid expect_status {raw_expect_status:?}; expected integer in 100..=599"
+                ),
+            );
+        }
     };
     let expect_body = inputs.get("expect_body_contains").map(String::as_str);
 
@@ -207,6 +213,12 @@ pub(super) async fn run_builtin_http(
             Err(_) => StepRunOutcome::Failed(ProtocolFailureKind::Timeout),
         }
     }
+}
+
+fn record_http_startup_error(ctx: &AdapterRunContext<'_>, msg: &str) -> StepRunOutcome {
+    eprintln!("[kat0-pipeline] {}", scrub_with_redactor(ctx.redactor, msg));
+    ctx.record_error(msg);
+    StepRunOutcome::Failed(ProtocolFailureKind::Startup)
 }
 
 fn parse_http_status_line(response: &str) -> Option<u16> {

@@ -20,8 +20,10 @@ fn non_regular_file_error() -> io::Error {
     )
 }
 
+/// Opens `path` read-only without following symlinks and without blocking on FIFOs or special
+/// devices, verifying that the open descriptor is a regular file.
 #[cfg(unix)]
-fn open_regular_read(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_read(path: &Path) -> io::Result<File> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, open};
 
     let fd = open(
@@ -35,8 +37,10 @@ fn open_regular_read(path: &Path) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
+/// Opens `path` read-only without following symlinks, verifying that the open descriptor is a
+/// regular file.
 #[cfg(not(unix))]
-fn open_regular_read(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_read(path: &Path) -> io::Result<File> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(non_regular_file_error());

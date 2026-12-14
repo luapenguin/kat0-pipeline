@@ -35,7 +35,7 @@ const FILE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Clone, Debug)]
 pub(crate) struct PublishedSnapshot {
     snapshot: Arc<Snapshot>,
-    json: Arc<OnceLock<Arc<str>>>,
+    json: Arc<OnceLock<Option<Arc<str>>>>,
 }
 
 impl PublishedSnapshot {
@@ -46,16 +46,16 @@ impl PublishedSnapshot {
         }
     }
 
-    pub(crate) fn json(&self) -> &str {
+    pub(crate) fn json(&self) -> Option<&str> {
         self.json
             .get_or_init(|| match serde_json::to_string(self.snapshot.as_ref()) {
-                Ok(encoded) => Arc::from(encoded),
+                Ok(encoded) => Some(Arc::from(encoded)),
                 Err(err) => {
                     eprintln!("[kat0-pipeline] warning: failed to serialize live snapshot: {err}");
-                    Arc::from("{}")
+                    None
                 }
             })
-            .as_ref()
+            .as_deref()
     }
 
     pub(crate) fn is_terminal(&self) -> bool {
@@ -108,8 +108,8 @@ impl Drop for ClientGuard {
     }
 }
 
-fn event_for(published: &PublishedSnapshot) -> Event {
-    Event::default().data(published.json())
+fn event_for(published: &PublishedSnapshot) -> Option<Event> {
+    published.json().map(|json| Event::default().data(json))
 }
 
 fn no_store_sse<S>(stream: S) -> Response
@@ -190,26 +190,33 @@ pub(crate) fn watch_events(
     let initial = updates.borrow_and_update().clone();
     let stream = stream::unfold(
         (Some(initial), updates, shutdown, guard, false),
-        |(pending, mut updates, mut shutdown, guard, done)| async move {
-            if done {
-                return None;
-            }
-            if let Some(published) = pending {
-                let terminal = published.is_terminal();
-                let event = event_for(&published);
-                return Some((Ok(event), (None, updates, shutdown, guard, terminal)));
-            }
-            tokio::select! {
-                biased;
-                () = shutdown.triggered() => None,
-                changed = updates.changed() => {
-                    if changed.is_err() {
-                        return None;
-                    }
-                    let published = updates.borrow_and_update().clone();
+        |(mut pending, mut updates, mut shutdown, guard, mut done)| async move {
+            loop {
+                if done {
+                    return None;
+                }
+                if let Some(published) = pending.take() {
                     let terminal = published.is_terminal();
-                    let event = event_for(&published);
-                    Some((Ok(event), (None, updates, shutdown, guard, terminal)))
+                    if let Some(event) = event_for(&published) {
+                        return Some((Ok(event), (None, updates, shutdown, guard, terminal)));
+                    }
+                    done = terminal;
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    () = shutdown.triggered() => return None,
+                    changed = updates.changed() => {
+                        if changed.is_err() {
+                            return None;
+                        }
+                        let published = updates.borrow_and_update().clone();
+                        let terminal = published.is_terminal();
+                        if let Some(event) = event_for(&published) {
+                            return Some((Ok(event), (None, updates, shutdown, guard, terminal)));
+                        }
+                        done = terminal;
+                    }
                 }
             }
         },
@@ -251,12 +258,12 @@ mod tests {
             "PublishedSnapshot::new must defer serde_json::to_string until first reader"
         );
         let cloned = published.clone();
-        let first = published.json();
+        let first = published.json().expect("valid snapshot must serialize");
         assert!(first.contains("\"Lazy SSE\""));
         assert!(
             cloned.json.get().is_some(),
             "clones must share the same initialized OnceLock JSON payload"
         );
-        assert_eq!(cloned.json(), first);
+        assert_eq!(cloned.json(), Some(first));
     }
 }
