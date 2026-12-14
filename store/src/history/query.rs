@@ -3,7 +3,7 @@
 //! Read queries, run detail hydration, duration aggregates, diagnostics context, and flaky
 //! observations for [`HistoryStore`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use kat0_pipeline_engine::{
     ArtifactDescriptor, CaseRunObservation, CaseRunRecord, DiagnosticHistoryContext, EngineError,
@@ -257,8 +257,10 @@ impl HistoryStore {
                 "Failed to begin read transaction for recent_case_observations",
             ))?;
         let clamped = window.clamp(1, MAX_FLAKY_WINDOW);
-        let mut out: BTreeMap<(String, String), Vec<CaseRunObservation>> = BTreeMap::new();
-        let mut jobs_with_cases: BTreeSet<(String, String)> = BTreeSet::new();
+        // Nested map avoids allocating `(job_id, case_id)` `String` keys on repeated rows via
+        // borrowed `&str` lookups before flattening into the canonical `(job_id, case_id)` map.
+        let mut by_job: BTreeMap<String, BTreeMap<String, Vec<CaseRunObservation>>> =
+            BTreeMap::new();
 
         {
             let mut stmt = tx
@@ -276,33 +278,29 @@ impl HistoryStore {
                      ORDER BY r.started_at_ms ASC, c.run_id ASC",
                 )
                 .map_err(sql_err("Failed to prepare flaky case query"))?;
-            let rows = stmt
-                .query_map(params![usize_to_i64(clamped)], |row| {
-                    Ok((
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        CaseRunObservation {
-                            run_id: row.get(0)?,
-                            commit_sha: row.get(3)?,
-                            branch: row.get(4)?,
-                            status: str_to_status(5, &row.get::<_, String>(5)?)?,
-                            attempt_count: i64_to_attempt_count(row.get::<_, i64>(6)?),
-                            flaky: row.get::<_, i64>(7)? != 0,
-                            failure_kind: row
-                                .get::<_, Option<String>>(8)?
-                                .as_deref()
-                                .map(|raw| str_to_failure_kind(8, raw))
-                                .transpose()?,
-                            duration_ms: row.get::<_, Option<i64>>(9)?.map(i64_to_u64),
-                            started_at_ms: i64_to_u64(row.get::<_, i64>(10)?),
-                        },
-                    ))
-                })
+            let mut rows = stmt
+                .query(params![usize_to_i64(clamped)])
                 .map_err(sql_err("Failed to query flaky cases"))?;
-            for row in rows {
-                let (job_id, case_id, obs) = row.map_err(sql_err("Decode flaky row failed"))?;
-                jobs_with_cases.insert((obs.run_id.clone(), job_id.clone()));
-                out.entry((job_id, case_id)).or_default().push(obs);
+            while let Some(row) = rows.next().map_err(sql_err("Decode flaky row failed"))? {
+                let (job_id, case_id, obs) =
+                    decode_flaky_case_row(row).map_err(sql_err("Decode flaky row failed"))?;
+                if let Some(bucket) = by_job.get_mut(job_id).and_then(|m| m.get_mut(case_id)) {
+                    bucket.push(obs);
+                } else {
+                    by_job
+                        .entry(job_id.to_owned())
+                        .or_default()
+                        .entry(case_id.to_owned())
+                        .or_default()
+                        .push(obs);
+                }
+            }
+        }
+
+        let mut out: BTreeMap<(String, String), Vec<CaseRunObservation>> = BTreeMap::new();
+        for (job_id, cases) in by_job {
+            for (case_id, observations) in cases {
+                out.insert((job_id.clone(), case_id), observations);
             }
         }
 
@@ -321,23 +319,27 @@ impl HistoryStore {
                          LIMIT ?1
                      ) r ON j.run_id = r.run_id
                      WHERE j.is_test = 1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM case_runs c
+                           WHERE c.run_id = j.run_id AND c.job_id = j.job_id
+                       )
                      ORDER BY r.started_at_ms ASC, j.run_id ASC",
                 )
                 .map_err(sql_err("Failed to prepare flaky job query"))?;
             let rows = stmt
                 .query_map(params![usize_to_i64(clamped)], |row| {
+                    let status_raw = row.get_ref(4)?.as_str()?;
+                    let failure_kind_raw = row.get_ref(7)?.as_str_or_null()?;
                     Ok((
                         row.get::<_, String>(1)?,
                         CaseRunObservation {
                             run_id: row.get(0)?,
                             commit_sha: row.get(2)?,
                             branch: row.get(3)?,
-                            status: str_to_status(4, &row.get::<_, String>(4)?)?,
+                            status: str_to_status(4, status_raw)?,
                             attempt_count: i64_to_attempt_count(row.get::<_, i64>(5)?),
                             flaky: row.get::<_, i64>(6)? != 0,
-                            failure_kind: row
-                                .get::<_, Option<String>>(7)?
-                                .as_deref()
+                            failure_kind: failure_kind_raw
                                 .map(|raw| str_to_failure_kind(7, raw))
                                 .transpose()?,
                             duration_ms: row.get::<_, Option<i64>>(8)?.map(i64_to_u64),
@@ -348,9 +350,7 @@ impl HistoryStore {
                 .map_err(sql_err("Failed to query flaky jobs"))?;
             for row in rows {
                 let (job_id, obs) = row.map_err(sql_err("Decode flaky job failed"))?;
-                if !jobs_with_cases.contains(&(obs.run_id.clone(), job_id.clone())) {
-                    out.entry((job_id.clone(), job_id)).or_default().push(obs);
-                }
+                out.entry((job_id.clone(), job_id)).or_default().push(obs);
             }
         }
 
@@ -359,6 +359,29 @@ impl HistoryStore {
         ))?;
         Ok(out)
     }
+}
+
+fn decode_flaky_case_row<'a>(
+    row: &'a rusqlite::Row<'_>,
+) -> rusqlite::Result<(&'a str, &'a str, CaseRunObservation)> {
+    let job_id = row.get_ref(1)?.as_str()?;
+    let case_id = row.get_ref(2)?.as_str()?;
+    let status_raw = row.get_ref(5)?.as_str()?;
+    let failure_kind_raw = row.get_ref(8)?.as_str_or_null()?;
+    let obs = CaseRunObservation {
+        run_id: row.get(0)?,
+        commit_sha: row.get(3)?,
+        branch: row.get(4)?,
+        status: str_to_status(5, status_raw)?,
+        attempt_count: i64_to_attempt_count(row.get::<_, i64>(6)?),
+        flaky: row.get::<_, i64>(7)? != 0,
+        failure_kind: failure_kind_raw
+            .map(|raw| str_to_failure_kind(8, raw))
+            .transpose()?,
+        duration_ms: row.get::<_, Option<i64>>(9)?.map(i64_to_u64),
+        started_at_ms: i64_to_u64(row.get::<_, i64>(10)?),
+    };
+    Ok((job_id, case_id, obs))
 }
 
 fn get_run_in_tx(tx: &Transaction<'_>, run_id: &str) -> Result<Option<RunDetail>, EngineError> {

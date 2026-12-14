@@ -1877,3 +1877,126 @@ fn prune_excludes_snapshot_path_still_referenced_by_retained_run() {
         "shared snapshot_path still referenced by retained run-latest must not be marked for deletion"
     );
 }
+
+#[test]
+fn recent_case_observations_separates_cases_test_jobs_without_cases_and_non_test_jobs() {
+    use kat0_pipeline_engine::analyze_flaky_history;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::open(dir.path().join("flaky-equiv.db")).unwrap();
+
+    let def = Definition {
+        title: "Mixed Jobs".into(),
+        description: String::new(),
+        columns: vec![Column {
+            title: "CI".into(),
+            jobs: vec![
+                Job {
+                    id: "build".into(),
+                    title: "Build".into(),
+                    is_test: false,
+                    dependencies: vec![],
+                    steps: vec![],
+                    cases: vec![],
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
+                    origin: JobOrigin::Static,
+                },
+                Job {
+                    id: "unit".into(),
+                    title: "Unit".into(),
+                    is_test: true,
+                    dependencies: vec![],
+                    steps: vec![],
+                    cases: vec![
+                        Case {
+                            id: "alpha".into(),
+                            title: "Alpha".into(),
+                            steps: vec![],
+                        },
+                        Case {
+                            id: "beta".into(),
+                            title: "Beta".into(),
+                            steps: vec![],
+                        },
+                    ],
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
+                    origin: JobOrigin::Static,
+                },
+                Job {
+                    id: "smoke".into(),
+                    title: "Smoke".into(),
+                    is_test: true,
+                    dependencies: vec![],
+                    steps: vec![],
+                    cases: vec![],
+                    matrix_group: None,
+                    matrix_values: BTreeMap::new(),
+                    origin: JobOrigin::Static,
+                },
+            ],
+        }],
+    };
+
+    for (idx, status) in [
+        (1_u64, Status::Passed),
+        (2_u64, Status::Failed),
+        (3_u64, Status::Passed),
+    ] {
+        let mut snap = Snapshot::new(def.clone()).unwrap();
+        snap.status = status;
+        snap.elapsed_ms = 50;
+        let mut jobs = snap.jobs().clone();
+        let set_row = |row: &mut kat0_pipeline_protocol::model::Row, st: Status| {
+            row.status = st;
+            row.started_ms = Some(0);
+            row.duration_ms = Some(10);
+        };
+        if let Some(u) = jobs.get_mut("unit") {
+            set_row(&mut u.row, status);
+            if let Some(c) = u.cases.get_mut("alpha") {
+                set_row(&mut c.row, status);
+            }
+            if let Some(c) = u.cases.get_mut("beta") {
+                set_row(&mut c.row, Status::Passed);
+            }
+        }
+        if let Some(s) = jobs.get_mut("smoke") {
+            set_row(&mut s.row, status);
+        }
+        if let Some(b) = jobs.get_mut("build") {
+            set_row(&mut b.row, status);
+        }
+        let snap = Snapshot::from_parts(def.clone(), status, 50, jobs).unwrap();
+        let meta = RunMetadata {
+            run_id: format!("run-{idx}"),
+            started_at_ms: idx * 1_000,
+            git_sha: Some(format!("sha-{idx}")),
+            git_branch: Some("main".into()),
+            trigger: "exec".into(),
+            snapshot_path: None,
+            parent_run_id: None,
+        };
+        store.record_run(&meta, &snap, &[], &[]).unwrap();
+    }
+
+    let obs = store.recent_case_observations(10).unwrap();
+    // Must include `unit/alpha`, `unit/beta`, and `smoke/smoke` (test job without sub-cases),
+    // and must NOT include `unit/unit` (already has sub-cases) or `build/build` (is_test = false).
+    assert_eq!(
+        obs.len(),
+        3,
+        "unexpected keys: {:?}",
+        obs.keys().collect::<Vec<_>>()
+    );
+    assert!(obs.contains_key(&("unit".into(), "alpha".into())));
+    assert!(obs.contains_key(&("unit".into(), "beta".into())));
+    assert!(obs.contains_key(&("smoke".into(), "smoke".into())));
+    assert!(!obs.contains_key(&("unit".into(), "unit".into())));
+    assert!(!obs.contains_key(&("build".into(), "build".into())));
+
+    let report = analyze_flaky_history(&obs, 10, 0.1, None).unwrap();
+    assert_eq!(report.total_cases_analyzed, 3);
+    assert_eq!(report.flaky_cases.len(), 2);
+}

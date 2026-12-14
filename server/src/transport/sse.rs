@@ -7,7 +7,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -124,11 +124,34 @@ where
     ([(header::CACHE_CONTROL, "no-store")], sse).into_response()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+async fn file_change_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.ino()
+    };
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
 /// Spawns a single shared file-polling task backing all SSE subscribers of `serve <file>`.
 ///
-/// Reads and validates the snapshot file at most once per `FILE_POLL_INTERVAL` regardless of
-/// subscriber count, publishing pre-serialized [`PublishedSnapshot`] updates over `watch`,
-/// and exits cleanly when `shutdown` triggers.
+/// Pre-filters unchanged files via metadata (`len`, `modified`, and `ino` on Unix) so idle ticks
+/// avoid reading or decoding disk, stores `last` as `Arc<Snapshot>` without deep clones, and exits
+/// cleanly when `shutdown` triggers.
 pub(crate) fn spawn_file_poller(
     path: Arc<Path>,
     initial: Arc<Snapshot>,
@@ -136,7 +159,8 @@ pub(crate) fn spawn_file_poller(
 ) -> watch::Receiver<PublishedSnapshot> {
     let (tx, rx) = watch::channel(PublishedSnapshot::new(Arc::clone(&initial)));
     tokio::spawn(async move {
-        let mut last = initial.as_ref().clone();
+        let mut last = Arc::clone(&initial);
+        let mut last_stamp: Option<FileStamp> = None;
         let mut ticker = time::interval(FILE_POLL_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -144,13 +168,18 @@ pub(crate) fn spawn_file_poller(
                 biased;
                 () = shutdown.triggered() => break,
                 _ = ticker.tick() => {
-                    if let Ok(next) = wire::read(&path).await
-                        && is_compatible_snapshot(&initial, &next)
-                        && last != next
-                    {
-                        last = next.clone();
-                        if tx.send(PublishedSnapshot::new(Arc::new(next))).is_err() {
-                            break;
+                    let current_stamp = file_change_stamp(&path).await;
+                    if current_stamp.is_some() && current_stamp == last_stamp {
+                        continue;
+                    }
+                    if let Ok(next) = wire::read(&path).await {
+                        last_stamp = current_stamp;
+                        if is_compatible_snapshot(&initial, &next) && *last != next {
+                            let next = Arc::new(next);
+                            last = Arc::clone(&next);
+                            if tx.send(PublishedSnapshot::new(next)).is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -265,5 +294,69 @@ mod tests {
             "clones must share the same initialized OnceLock JSON payload"
         );
         assert_eq!(cloned.json(), Some(first));
+    }
+
+    #[tokio::test]
+    async fn file_poller_skips_unchanged_metadata_and_publishes_on_atomic_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_path = dir.path().join("snapshot.json");
+        let make_snap = |elapsed_ms: u64| {
+            let mut snap = Snapshot::new(Definition {
+                title: "Poller Test".into(),
+                description: String::new(),
+                columns: vec![Column {
+                    title: "Stage".into(),
+                    jobs: vec![Job {
+                        id: "build".into(),
+                        title: "Build".into(),
+                        is_test: false,
+                        dependencies: vec![],
+                        steps: vec![],
+                        cases: vec![],
+                        matrix_group: None,
+                        matrix_values: Default::default(),
+                        origin: JobOrigin::Static,
+                    }],
+                }],
+            })
+            .unwrap();
+            snap.elapsed_ms = elapsed_ms;
+            snap
+        };
+
+        let initial = Arc::new(make_snap(10));
+        let encoded_initial = kat0_pipeline_protocol::v2::encode(&initial).unwrap();
+        std::fs::write(&snap_path, &encoded_initial).unwrap();
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let shutdown = ShutdownSignal::from_receiver(stop_rx);
+        let mut rx = spawn_file_poller(
+            Arc::from(snap_path.as_path()),
+            Arc::clone(&initial),
+            shutdown,
+        );
+
+        // Wait >2 poll ticks with no file change: metadata stamp matches and no spurious updates fire.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert!(
+            !rx.has_changed().unwrap(),
+            "unchanged snapshot file must not publish spurious updates"
+        );
+
+        // Atomically replace snapshot file (new inode + new content): poller detects and publishes.
+        let updated = make_snap(42);
+        let encoded_updated = kat0_pipeline_protocol::v2::encode(&updated).unwrap();
+        let tmp_path = dir.path().join("snapshot.tmp");
+        std::fs::write(&tmp_path, &encoded_updated).unwrap();
+        std::fs::rename(&tmp_path, &snap_path).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("poller must publish after atomic file replacement")
+            .unwrap();
+        let observed = rx.borrow().json().unwrap().to_owned();
+        assert!(observed.contains("\"elapsed_ms\":42"), "got: {observed}");
+
+        let _ = stop_tx.send(true);
     }
 }

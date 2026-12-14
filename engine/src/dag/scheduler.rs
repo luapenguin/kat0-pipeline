@@ -281,28 +281,32 @@ impl DagScheduler {
     /// Advances the scheduler, resolving all newly skippable and ready-to-start jobs.
     pub fn poll(&mut self) -> Vec<ScheduleAction> {
         let mut actions = Vec::new();
-        let order = self.plan.topological_order().to_vec();
+        let order_len = self.plan.topological_order().len();
 
         // First cascade all skips to a fixed point so downstream `always()` jobs become ready immediately.
         loop {
             let mut progressed = false;
-            for job_id in &order {
-                if self.states.get(job_id) != Some(&JobRuntimeState::Pending) {
-                    continue;
-                }
-                let Some(spec) = self.plan.job(job_id) else {
-                    continue;
+            for idx in 0..order_len {
+                let skip = {
+                    let Some(job_id) = self.plan.topological_order().get(idx) else {
+                        continue;
+                    };
+                    if self.states.get(job_id) != Some(&JobRuntimeState::Pending) {
+                        continue;
+                    }
+                    let Some(spec) = self.plan.job(job_id) else {
+                        continue;
+                    };
+                    if !self.all_dependencies_terminal(&spec.needs) {
+                        continue;
+                    }
+                    self.skip_reason_for(spec)
+                        .map(|reason| (job_id.clone(), reason))
                 };
-                if !self.all_dependencies_terminal(&spec.needs) {
-                    continue;
-                }
-                if let Some(reason) = self.skip_reason_for(spec) {
+                if let Some((job_id, reason)) = skip {
                     self.states
                         .insert(job_id.clone(), JobRuntimeState::Terminal(Status::Skipped));
-                    actions.push(ScheduleAction::Skip {
-                        job_id: job_id.clone(),
-                        reason,
-                    });
+                    actions.push(ScheduleAction::Skip { job_id, reason });
                     progressed = true;
                 }
             }
@@ -315,36 +319,43 @@ impl DagScheduler {
         let mut active = self.active_count();
         let limit = usize::from(self.options.max_workers);
         let mut active_by_group = self.active_matrix_group_counts();
-        for job_id in &order {
+        for idx in 0..order_len {
             if active >= limit {
                 break;
             }
-            if self.states.get(job_id) != Some(&JobRuntimeState::Pending) {
-                continue;
-            }
-            let Some(spec) = self.plan.job(job_id) else {
-                continue;
-            };
-            if !self.all_dependencies_terminal(&spec.needs) {
-                continue;
-            }
-            if let (Some(group), Some(group_cap)) = (&spec.matrix_group, spec.matrix_max_parallel) {
-                let current_group_active =
-                    active_by_group.get(group.as_str()).copied().unwrap_or(0);
-                if current_group_active >= usize::from(group_cap.max(1)) {
+            let start = {
+                let Some(job_id) = self.plan.topological_order().get(idx) else {
+                    continue;
+                };
+                if self.states.get(job_id) != Some(&JobRuntimeState::Pending) {
                     continue;
                 }
+                let Some(spec) = self.plan.job(job_id) else {
+                    continue;
+                };
+                if !self.all_dependencies_terminal(&spec.needs) {
+                    continue;
+                }
+                if let (Some(group), Some(group_cap)) =
+                    (&spec.matrix_group, spec.matrix_max_parallel)
+                {
+                    let current_group_active =
+                        active_by_group.get(group.as_str()).copied().unwrap_or(0);
+                    if current_group_active >= usize::from(group_cap.max(1)) {
+                        continue;
+                    }
+                }
+                Some((job_id.clone(), spec.matrix_group.clone()))
+            };
+            if let Some((job_id, matrix_group)) = start {
+                self.states
+                    .insert(job_id.clone(), JobRuntimeState::Running { attempt: 1 });
+                active += 1;
+                if let Some(group) = matrix_group {
+                    *active_by_group.entry(group).or_insert(0) += 1;
+                }
+                actions.push(ScheduleAction::Start { job_id, attempt: 1 });
             }
-            self.states
-                .insert(job_id.clone(), JobRuntimeState::Running { attempt: 1 });
-            active += 1;
-            if let Some(group) = &spec.matrix_group {
-                *active_by_group.entry(group.clone()).or_insert(0) += 1;
-            }
-            actions.push(ScheduleAction::Start {
-                job_id: job_id.clone(),
-                attempt: 1,
-            });
         }
 
         actions
