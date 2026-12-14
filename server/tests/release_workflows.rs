@@ -693,14 +693,12 @@ fn github_release_yml_matches_export_release_and_enforces_security_guards() -> T
     assert!(yaml.contains("workflows/release-build.toml"));
     assert!(yaml.contains("workflows/release-gate.toml"));
     if has_attest_job {
-        let attest_start = yaml
-            .find("\n  attest:\n")
+        let (_, from_attest) = yaml
+            .split_once("\n  attest:\n")
             .ok_or("release.yml must emit dedicated attest job when supply_chain is enabled")?;
-        let next_job = yaml[attest_start + 10..]
-            .find("\n  publish-")
-            .map(|rel| attest_start + 10 + rel)
-            .unwrap_or(yaml.len());
-        let attest_block = &yaml[attest_start..next_job];
+        let attest_block = from_attest
+            .split_once("\n  publish-")
+            .map_or(from_attest, |(block, _)| block);
         assert!(
             !attest_block.contains("cargo "),
             "attest job must never invoke cargo while holding id-token/attestations permissions"

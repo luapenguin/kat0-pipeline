@@ -448,7 +448,7 @@ fn format_bounded_warning(raw: &str, max_bytes: usize) -> String {
     while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = trimmed[..end].to_owned();
+    let mut out = trimmed.get(..end).unwrap_or_default().to_owned();
     out.push_str("...");
     out
 }

@@ -62,8 +62,15 @@ pub(super) fn sparse_index_rel_path(crate_name: &str) -> ReleaseResult<String> {
     let rel = match lower.len() {
         1 => format!("1/{lower}"),
         2 => format!("2/{lower}"),
-        3 => format!("3/{}/{lower}", &lower[..1]),
-        _ => format!("{}/{}/{lower}", &lower[..2], &lower[2..4]),
+        3 => {
+            let p1 = lower.get(..1).unwrap_or_default();
+            format!("3/{p1}/{lower}")
+        }
+        _ => {
+            let p1 = lower.get(..2).unwrap_or_default();
+            let p2 = lower.get(2..4).unwrap_or_default();
+            format!("{p1}/{p2}/{lower}")
+        }
     };
     Ok(rel)
 }

@@ -393,14 +393,13 @@ fn tokenize(input: &str) -> Result<Vec<Token>, EngineError> {
                 let mut value = String::new();
                 let mut closed = false;
                 while index < bytes.len() {
-                    let rest = &input[index..];
-                    let Some(ch) = rest.chars().next() else {
+                    let Some(ch) = input.get(index..).and_then(|rest| rest.chars().next()) else {
                         break;
                     };
                     index += ch.len_utf8();
                     if ch == '\\' {
-                        let next_rest = &input[index..];
-                        let Some(escaped) = next_rest.chars().next() else {
+                        let Some(escaped) = input.get(index..).and_then(|rest| rest.chars().next())
+                        else {
                             return Err(EngineError::new(
                                 "Unterminated escape sequence in string literal",
                             ));

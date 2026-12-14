@@ -114,7 +114,7 @@ pub(super) fn run(paths: &ReleasePaths) -> ReleaseResult {
         "Packaged {} ({} bytes, sha256:{})",
         archive_dest.display(),
         archive_bytes.len(),
-        &digest[..12]
+        digest.get(..12).unwrap_or(&digest)
     );
     Ok(())
 }

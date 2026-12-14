@@ -37,25 +37,27 @@ pub(super) fn parse_junit_xml(
     let mut current_suite: Option<ParsedSuite> = None;
     let mut current_case: Option<ParsedCase> = None;
     let mut pos = 0usize;
-    let bytes = trimmed.as_bytes();
 
-    while pos < bytes.len() {
-        let Some(lt_rel) = trimmed[pos..].find('<') else {
+    while let Some(slice) = trimmed.get(pos..) {
+        let Some(lt_rel) = slice.find('<') else {
             break;
         };
         let tag_start = pos + lt_rel;
+        let Some(from_tag) = trimmed.get(tag_start..) else {
+            break;
+        };
 
         // Skip XML comments `<!-- ... -->`.
-        if trimmed[tag_start..].starts_with("<!--") {
-            let Some(end_rel) = trimmed[tag_start + 4..].find("-->") else {
+        if let Some(after_comment) = from_tag.strip_prefix("<!--") {
+            let Some(end_rel) = after_comment.find("-->") else {
                 return Err(EngineError::new("Unterminated XML comment in JUnit input"));
             };
             pos = tag_start + 4 + end_rel + 3;
             continue;
         }
         // Skip CDATA `<![CDATA[ ... ]]>`.
-        if trimmed[tag_start..].starts_with("<![CDATA[") {
-            let Some(end_rel) = trimmed[tag_start + 9..].find("]]>") else {
+        if let Some(after_cdata) = from_tag.strip_prefix("<![CDATA[") {
+            let Some(end_rel) = after_cdata.find("]]>") else {
                 return Err(EngineError::new(
                     "Unterminated CDATA section in JUnit input",
                 ));
@@ -64,8 +66,8 @@ pub(super) fn parse_junit_xml(
             continue;
         }
         // Skip XML processing instructions `<? ... ?>`.
-        if trimmed[tag_start..].starts_with("<?") {
-            let Some(end_rel) = trimmed[tag_start + 2..].find("?>") else {
+        if let Some(after_pi) = from_tag.strip_prefix("<?") {
+            let Some(end_rel) = after_pi.find("?>") else {
                 return Err(EngineError::new(
                     "Unterminated XML processing instruction in JUnit input",
                 ));
@@ -77,7 +79,9 @@ pub(super) fn parse_junit_xml(
         let Some(gt_end) = find_xml_tag_end(trimmed, tag_start + 1) else {
             return Err(EngineError::new("Unterminated XML tag in JUnit input"));
         };
-        let tag_body = trimmed[tag_start + 1..gt_end].trim();
+        let Some(tag_body) = trimmed.get(tag_start + 1..gt_end).map(str::trim) else {
+            return Err(EngineError::new("Unterminated XML tag in JUnit input"));
+        };
         pos = gt_end + 1;
         if tag_body.is_empty() {
             continue;
@@ -360,11 +364,9 @@ fn parse_xml_attributes(raw: &str) -> Result<BTreeMap<String, String>, EngineErr
 fn decode_xml_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let entity = &after[..semi];
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        if let Some((entity, remaining)) = after.split_once(';') {
             match entity {
                 "amp" => out.push('&'),
                 "lt" => out.push('<'),
@@ -377,7 +379,8 @@ fn decode_xml_entities(input: &str) -> String {
                     } else if let Some(hex) = num.strip_prefix("#X") {
                         u32::from_str_radix(hex, 16).ok()
                     } else {
-                        num[1..].parse::<u32>().ok()
+                        num.strip_prefix('#')
+                            .and_then(|dec| dec.parse::<u32>().ok())
                     };
                     if let Some(ch) = parsed.and_then(char::from_u32)
                         && !ch.is_control()
@@ -391,7 +394,7 @@ fn decode_xml_entities(input: &str) -> String {
                     out.push(';');
                 }
             }
-            rest = &after[semi + 1..];
+            rest = remaining;
         } else {
             out.push('&');
             rest = after;
@@ -403,10 +406,9 @@ fn decode_xml_entities(input: &str) -> String {
 
 fn extract_junit_element_text(xml: &str, start_pos: usize, tag_name: &str) -> String {
     let close_tag = format!("</{tag_name}>");
-    let Some(rel_end) = xml[start_pos..].find(&close_tag) else {
+    let Some((raw, _)) = xml.get(start_pos..).and_then(|s| s.split_once(&close_tag)) else {
         return String::new();
     };
-    let raw = &xml[start_pos..start_pos + rel_end];
     let stripped = raw
         .trim()
         .strip_prefix("<![CDATA[")

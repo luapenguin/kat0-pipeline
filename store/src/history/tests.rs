@@ -492,18 +492,16 @@ fn record_run_rejects_duplicate_run_id_fail_fast() {
 }
 
 fn extract_sql_in_literals(ddl: &str, column_prefix: &str) -> Vec<String> {
-    let start = ddl
-        .find(column_prefix)
+    let (_, after_prefix) = ddl
+        .split_once(column_prefix)
         .unwrap_or_else(|| panic!("missing `{column_prefix}` in DDL: {ddl}"));
-    let after_prefix = &ddl[start + column_prefix.len()..];
-    let in_idx = after_prefix
-        .find("IN (")
+    let (_, list_start) = after_prefix
+        .split_once("IN (")
         .unwrap_or_else(|| panic!("missing `IN (` after `{column_prefix}` in DDL: {ddl}"));
-    let list_start = &after_prefix[in_idx + "IN (".len()..];
-    let close_idx = list_start
-        .find(')')
+    let (literals, _) = list_start
+        .split_once(')')
         .unwrap_or_else(|| panic!("unterminated `IN (...)` after `{column_prefix}` in DDL"));
-    list_start[..close_idx]
+    literals
         .split(',')
         .map(|item| item.trim().trim_matches('\'').to_owned())
         .collect()

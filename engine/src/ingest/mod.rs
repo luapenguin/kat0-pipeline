@@ -543,7 +543,7 @@ pub(super) fn bound_excerpt(raw: &str) -> String {
     while end > 0 && !raw.is_char_boundary(end) {
         end -= 1;
     }
-    raw[..end].to_owned()
+    raw.get(..end).unwrap_or_default().to_owned()
 }
 
 pub(super) fn seconds_to_ms(secs: f64) -> u64 {
@@ -588,7 +588,7 @@ fn unique_ascii_id(raw: &str, fallback: &str, used: &mut BTreeSet<String>) -> St
     for suffix in 2usize.. {
         let tag = format!("-{suffix}");
         let max_prefix = MAX_ID_BYTES.saturating_sub(tag.len());
-        let prefix = &base[..base.len().min(max_prefix)];
+        let prefix = base.get(..base.len().min(max_prefix)).unwrap_or(&base);
         let candidate = format!("{prefix}{tag}");
         if used.insert(candidate.clone()) {
             return candidate;

@@ -7,9 +7,39 @@ mod panel;
 mod policy;
 mod release;
 
-use std::{error::Error, process::ExitCode};
+use std::{
+    error::Error,
+    fs, io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 pub(crate) type TaskResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// Maximum directory recursion depth when searching generated smoke-test / packaging trees.
+const MAX_DIR_SCAN_DEPTH: usize = 32;
+
+/// Iteratively checks whether `root` contains a regular file named `target_name` within
+/// [`MAX_DIR_SCAN_DEPTH`] directory levels (skipping symlinks to avoid cycles).
+pub(crate) fn contains_file_named(root: &Path, target_name: &str) -> io::Result<bool> {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_file() && entry.file_name() == target_name {
+                return Ok(true);
+            }
+            if file_type.is_dir() && depth < MAX_DIR_SCAN_DEPTH {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    Ok(false)
+}
 
 const USAGE: &str = "\
 Usage:

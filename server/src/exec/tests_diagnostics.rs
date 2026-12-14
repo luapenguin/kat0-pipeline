@@ -775,8 +775,14 @@ steps = [{{ id = "run", title = "Check API", run = {fail_cmd:?} }}]
     );
     assert_eq!(hint.source_file.as_deref(), Some("src/lib.rs"));
     assert_eq!(hint.source_line, Some(42));
-    assert!(hint.probable_cause.contains(&sha_green[..8]));
-    assert!(hint.probable_cause.contains(&sha_red[..8]));
+    assert!(
+        hint.probable_cause
+            .contains(sha_green.get(..8).unwrap_or(&sha_green))
+    );
+    assert!(
+        hint.probable_cause
+            .contains(sha_red.get(..8).unwrap_or(&sha_red))
+    );
 
     // Verify terminal presenter renders Location and Last green commit cleanly.
     let mut term_buf = Vec::new();
@@ -794,7 +800,10 @@ steps = [{{ id = "run", title = "Check API", run = {fail_cmd:?} }}]
     let rendered = String::from_utf8(term_buf).unwrap();
     assert!(rendered.contains("Location: src/lib.rs:42"), "{rendered}");
     assert!(
-        rendered.contains(&format!("Last green: {}", &sha_green[..8])),
+        rendered.contains(&format!(
+            "Last green: {}",
+            sha_green.get(..8).unwrap_or(&sha_green)
+        )),
         "{rendered}"
     );
 

@@ -383,36 +383,33 @@ pub(crate) fn interpolate_matrix(template: &str, matrix: &BTreeMap<String, Strin
     if !template.contains("${") || matrix.is_empty() {
         return template.to_owned();
     }
-    let bytes = template.as_bytes();
     let mut out = String::with_capacity(template.len());
-    let mut index = 0usize;
+    let mut rest = template;
 
-    while index < bytes.len() {
-        if template[index..].starts_with("${{")
-            && let Some(end_rel) = template[index + 3..].find("}}")
+    while !rest.is_empty() {
+        if let Some(after_open) = rest.strip_prefix("${{")
+            && let Some((inner, tail)) = after_open.split_once("}}")
+            && let Some(key) = inner.trim().strip_prefix("matrix.")
+            && let Some(value) = matrix.get(key.trim())
         {
-            let inner = template[index + 3..index + 3 + end_rel].trim();
-            if let Some(key) = inner.strip_prefix("matrix.")
-                && let Some(value) = matrix.get(key.trim())
-            {
-                out.push_str(value);
-                index += 3 + end_rel + 2;
-                continue;
-            }
+            out.push_str(value);
+            rest = tail;
+            continue;
         }
-        if template[index..].starts_with("${matrix.")
-            && let Some(end_rel) = template[index + 9..].find('}')
+        if let Some(after_open) = rest.strip_prefix("${matrix.")
+            && let Some((key, tail)) = after_open.split_once('}')
+            && let Some(value) = matrix.get(key.trim())
         {
-            let key = template[index + 9..index + 9 + end_rel].trim();
-            if let Some(value) = matrix.get(key) {
-                out.push_str(value);
-                index += 9 + end_rel + 1;
-                continue;
-            }
+            out.push_str(value);
+            rest = tail;
+            continue;
         }
-        let ch = template[index..].chars().next().unwrap_or_default();
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else {
+            break;
+        };
         out.push(ch);
-        index += ch.len_utf8();
+        rest = chars.as_str();
     }
     out
 }

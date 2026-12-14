@@ -620,7 +620,10 @@ fn prune_expired_garbage_collects_stale_orphan_blob_staging_files_only() {
         .unwrap();
 
     let orphan_root = store.root().join("blobs").join(".blob-orphan-root");
-    let bucket_dir = store.root().join("blobs").join(&live.sha256[..2]);
+    let bucket_dir = store
+        .root()
+        .join("blobs")
+        .join(live.sha256.get(..2).unwrap());
     let orphan_bucket = bucket_dir.join(".blob-orphan-bucket");
     fs::write(&orphan_root, b"partial-upload").unwrap();
     fs::write(&orphan_bucket, b"partial-put").unwrap();

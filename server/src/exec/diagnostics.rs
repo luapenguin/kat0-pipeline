@@ -65,7 +65,7 @@ pub(super) fn truncate_tail_utf8(text: &str, max_bytes: usize) -> String {
     while start < text.len() && !text.is_char_boundary(start) {
         start += 1;
     }
-    text[start..].to_owned()
+    text.get(start..).unwrap_or_default().to_owned()
 }
 
 pub(super) async fn build_exec_diagnostic_context(

@@ -6,7 +6,7 @@ use kat0_pipeline_protocol::limits::{MAX_GIT_SHA_BYTES, MAX_SOURCE_FILE_BYTES};
 
 pub(super) fn short_sha(sha: &str) -> &str {
     let len = sha.len().min(8);
-    &sha[..len]
+    sha.get(..len).unwrap_or(sha)
 }
 
 pub(super) fn normalize_git_sha(raw: &str) -> Option<String> {
@@ -117,20 +117,14 @@ pub fn extract_source_location(excerpt: &str) -> Option<(String, u32)> {
 }
 
 fn extract_python_traceback_location(line: &str) -> Option<(String, u32)> {
-    let marker = "File \"";
-    let start = line.find(marker)?;
-    let rest = &line[start + marker.len()..];
-    let quote_end = rest.find('"')?;
-    let raw_path = &rest[..quote_end];
-    let after_quote = &rest[quote_end + 1..];
-    let line_marker = ", line ";
-    let line_pos = after_quote.find(line_marker)?;
-    let digits_str = &after_quote[line_pos + line_marker.len()..];
+    let (_, rest) = line.split_once("File \"")?;
+    let (raw_path, after_quote) = rest.split_once('"')?;
+    let (_, digits_str) = after_quote.split_once(", line ")?;
     let digits_len = digits_str.bytes().take_while(u8::is_ascii_digit).count();
     if digits_len == 0 {
         return None;
     }
-    let line_num = digits_str[..digits_len].parse::<u32>().ok()?;
+    let line_num = digits_str.get(..digits_len)?.parse::<u32>().ok()?;
     if line_num == 0 {
         return None;
     }

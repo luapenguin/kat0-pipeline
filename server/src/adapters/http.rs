@@ -43,7 +43,10 @@ pub(super) fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
     // fragments in the HTTP request-target).
     let without_fragment = rest.split('#').next().unwrap_or(rest);
     let (authority, path_and_query) = match without_fragment.find('/') {
-        Some(idx) => (&without_fragment[..idx], &without_fragment[idx..]),
+        Some(idx) => (
+            without_fragment.get(..idx).unwrap_or(without_fragment),
+            without_fragment.get(idx..).unwrap_or("/"),
+        ),
         None => (without_fragment, "/"),
     };
     if authority.is_empty() || authority.contains('@') || authority.contains(' ') {
@@ -54,11 +57,9 @@ pub(super) fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
     }
 
     let (host, port) = if let Some(bracket_rest) = authority.strip_prefix('[') {
-        let Some(end) = bracket_rest.find(']') else {
+        let Some((ipv6, after)) = bracket_rest.split_once(']') else {
             return Err("Malformed IPv6 host in probe URL".to_owned());
         };
-        let ipv6 = &bracket_rest[..end];
-        let after = &bracket_rest[end + 1..];
         let port = if after.is_empty() {
             80u16
         } else if let Some(port_str) = after.strip_prefix(':') {
