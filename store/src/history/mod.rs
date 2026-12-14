@@ -26,7 +26,7 @@ mod tests;
 use migrations::{enable_wal_mode, migrate, parse_schema_version};
 
 /// Current SQLite schema migration version for `history.db`.
-pub const HISTORY_SCHEMA_VERSION: u32 = 5;
+pub const HISTORY_SCHEMA_VERSION: u32 = 6;
 
 /// Metadata supplied when recording a finished pipeline run in [`HistoryStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,7 +141,9 @@ fn open_configured_connection(path: &Path) -> Result<Connection, EngineError> {
     enable_wal_mode(&conn)?;
     conn.execute_batch(
         "PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;",
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA journal_size_limit = 67108864;",
     )
     .map_err(sql_err("Failed to configure SQLite pragmas"))?;
     Ok(conn)
@@ -226,7 +228,7 @@ pub(super) fn parse_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunReco
         run_id: row.get(0)?,
         started_at_ms: i64_to_u64(row.get::<_, i64>(1)?),
         duration_ms,
-        status: str_to_status(&row.get::<_, String>(3)?),
+        status: str_to_status(3, &row.get::<_, String>(3)?)?,
         title: row.get(4)?,
         description: row.get(5)?,
         git_sha: row.get(6)?,
@@ -266,15 +268,44 @@ pub(super) fn status_to_str(status: Status) -> &'static str {
     }
 }
 
-pub(super) fn str_to_status(raw: &str) -> Status {
+#[derive(Debug)]
+struct InvalidSqlEnumValue {
+    column: &'static str,
+    value: String,
+}
+
+impl fmt::Display for InvalidSqlEnumValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "unrecognized SQLite {} value {:?}",
+            self.column, self.value
+        )
+    }
+}
+
+impl std::error::Error for InvalidSqlEnumValue {}
+
+fn invalid_enum_err(column_index: usize, column: &'static str, value: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        column_index,
+        rusqlite::types::Type::Text,
+        Box::new(InvalidSqlEnumValue {
+            column,
+            value: value.to_owned(),
+        }),
+    )
+}
+
+pub(super) fn str_to_status(column_index: usize, raw: &str) -> rusqlite::Result<Status> {
     match raw {
-        "pending" => Status::Pending,
-        "running" => Status::Running,
-        "passed" => Status::Passed,
-        "failed" => Status::Failed,
-        "skipped" => Status::Skipped,
-        "cancelled" => Status::Cancelled,
-        _ => Status::Failed,
+        "pending" => Ok(Status::Pending),
+        "running" => Ok(Status::Running),
+        "passed" => Ok(Status::Passed),
+        "failed" => Ok(Status::Failed),
+        "skipped" => Ok(Status::Skipped),
+        "cancelled" => Ok(Status::Cancelled),
+        _ => Err(invalid_enum_err(column_index, "status", raw)),
     }
 }
 
@@ -288,13 +319,13 @@ pub(super) fn failure_kind_to_str(kind: FailureKind) -> &'static str {
     }
 }
 
-pub(super) fn str_to_failure_kind(raw: &str) -> Option<FailureKind> {
+pub(super) fn str_to_failure_kind(column_index: usize, raw: &str) -> rusqlite::Result<FailureKind> {
     match raw {
-        "startup" => Some(FailureKind::Startup),
-        "assertion" => Some(FailureKind::Assertion),
-        "timeout" => Some(FailureKind::Timeout),
-        "execution" => Some(FailureKind::Execution),
-        _ => None,
+        "startup" => Ok(FailureKind::Startup),
+        "assertion" => Ok(FailureKind::Assertion),
+        "timeout" => Ok(FailureKind::Timeout),
+        "execution" => Ok(FailureKind::Execution),
+        _ => Err(invalid_enum_err(column_index, "failure_kind", raw)),
     }
 }
 
@@ -309,14 +340,14 @@ pub(super) fn skip_reason_to_str(reason: SkipReason) -> &'static str {
     }
 }
 
-pub(super) fn str_to_skip_reason(raw: &str) -> Option<SkipReason> {
+pub(super) fn str_to_skip_reason(column_index: usize, raw: &str) -> rusqlite::Result<SkipReason> {
     match raw {
-        "condition_false" => Some(SkipReason::ConditionFalse),
-        "dependency_failed" => Some(SkipReason::DependencyFailed),
-        "fail_fast" => Some(SkipReason::FailFast),
-        "filtered" => Some(SkipReason::Filtered),
-        "shard_excluded" => Some(SkipReason::ShardExcluded),
-        _ => None,
+        "condition_false" => Ok(SkipReason::ConditionFalse),
+        "dependency_failed" => Ok(SkipReason::DependencyFailed),
+        "fail_fast" => Ok(SkipReason::FailFast),
+        "filtered" => Ok(SkipReason::Filtered),
+        "shard_excluded" => Ok(SkipReason::ShardExcluded),
+        _ => Err(invalid_enum_err(column_index, "skip_reason", raw)),
     }
 }
 

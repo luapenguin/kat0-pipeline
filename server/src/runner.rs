@@ -362,12 +362,7 @@ async fn finalize_run_state(
         }
     }
     if state.snapshot().status != Status::Passed && state.snapshot().diagnostics().is_empty() {
-        let history = match history_store {
-            Some(store) => run_history_blocking(store, |s| s.recent_diagnostic_context(20))
-                .await
-                .unwrap_or_default(),
-            None => Default::default(),
-        };
+        let history = load_recent_diagnostic_history(history_store, 20).await;
         let diag_ctx = DiagnosticContext {
             history,
             ..DiagnosticContext::default()
@@ -406,6 +401,56 @@ where
         .await
         .map_err(|err| format!("History store blocking task failed: {err}"))?
         .map_err(Into::into)
+}
+
+const MAX_DIAGNOSTIC_WARNING_BYTES: usize = 256;
+
+/// Loads recent failure-diagnostic history on Tokio's blocking pool, emitting a bounded single-line
+/// warning on `stderr` and falling back to an empty context if reading SQLite fails.
+pub(crate) async fn load_recent_diagnostic_history(
+    history_store: Option<&HistoryStore>,
+    window: usize,
+) -> kat0_pipeline_engine::DiagnosticHistoryContext {
+    load_recent_diagnostic_history_with_sink(history_store, window, |warning| {
+        eprintln!("[kat0-pipeline] warning: failed to load diagnostic history: {warning}");
+    })
+    .await
+}
+
+async fn load_recent_diagnostic_history_with_sink(
+    history_store: Option<&HistoryStore>,
+    window: usize,
+    mut on_warning: impl FnMut(&str),
+) -> kat0_pipeline_engine::DiagnosticHistoryContext {
+    let Some(store) = history_store else {
+        return kat0_pipeline_engine::DiagnosticHistoryContext::default();
+    };
+    match run_history_blocking(store, move |s| s.recent_diagnostic_context(window)).await {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            let summary = format_bounded_warning(&err.to_string(), MAX_DIAGNOSTIC_WARNING_BYTES);
+            on_warning(&summary);
+            kat0_pipeline_engine::DiagnosticHistoryContext::default()
+        }
+    }
+}
+
+fn format_bounded_warning(raw: &str, max_bytes: usize) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = single_line.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = trimmed[..end].to_owned();
+    out.push_str("...");
+    out
 }
 
 async fn reserve_run_paths(

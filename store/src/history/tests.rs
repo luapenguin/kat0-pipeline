@@ -526,12 +526,20 @@ fn sql_check_constraints_match_protocol_enum_variants_and_reject_invalid_values(
         .iter()
         .map(|&status| {
             let text = status_to_str(status);
-            assert_eq!(str_to_status(text), status);
+            assert_eq!(str_to_status(0, text).unwrap(), status);
             let wire = serde_json::to_value(status).unwrap();
             assert_eq!(wire.as_str(), Some(text));
             text.to_owned()
         })
         .collect();
+    assert!(matches!(
+        str_to_status(3, "bogus"),
+        Err(rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            _
+        ))
+    ));
 
     let failure_kinds = [
         FailureKind::Startup,
@@ -543,12 +551,20 @@ fn sql_check_constraints_match_protocol_enum_variants_and_reject_invalid_values(
         .iter()
         .map(|&kind| {
             let text = failure_kind_to_str(kind);
-            assert_eq!(str_to_failure_kind(text), Some(kind));
+            assert_eq!(str_to_failure_kind(0, text).unwrap(), kind);
             let wire = serde_json::to_value(kind).unwrap();
             assert_eq!(wire.as_str(), Some(text));
             text.to_owned()
         })
         .collect();
+    assert!(matches!(
+        str_to_failure_kind(8, "bogus"),
+        Err(rusqlite::Error::FromSqlConversionFailure(
+            8,
+            rusqlite::types::Type::Text,
+            _
+        ))
+    ));
 
     let skip_reasons = [
         SkipReason::ConditionFalse,
@@ -561,12 +577,20 @@ fn sql_check_constraints_match_protocol_enum_variants_and_reject_invalid_values(
         .iter()
         .map(|&reason| {
             let text = skip_reason_to_str(reason);
-            assert_eq!(str_to_skip_reason(text), Some(reason));
+            assert_eq!(str_to_skip_reason(0, text).unwrap(), reason);
             let wire = serde_json::to_value(reason).unwrap();
             assert_eq!(wire.as_str(), Some(text));
             text.to_owned()
         })
         .collect();
+    assert!(matches!(
+        str_to_skip_reason(9, "bogus"),
+        Err(rusqlite::Error::FromSqlConversionFailure(
+            9,
+            rusqlite::types::Type::Text,
+            _
+        ))
+    ));
 
     let conn = store.lock_conn();
     let table_ddl = |table: &str| -> String {
@@ -832,9 +856,9 @@ fn migrates_populated_v4_database_to_v5_strict_preserving_rows_and_indexes_and_b
         .unwrap();
     }
 
-    // Open with HistoryStore -> must migrate v4 -> v5 atomically and preserve 100% of rows & indexes.
+    // Open with HistoryStore -> must migrate v4 -> v5 -> v6 atomically and preserve 100% of rows & v6 indexes.
     let store = HistoryStore::open(&db_path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), HISTORY_SCHEMA_VERSION);
 
     let detail = store.get_run("run-v4-1").unwrap().unwrap();
     assert_eq!(detail.run.status, Status::Failed);
@@ -892,9 +916,8 @@ fn migrates_populated_v4_database_to_v5_strict_preserving_rows_and_indexes_and_b
         }
 
         for index in [
-            "idx_runs_started",
-            "idx_runs_status",
-            "idx_case_runs_lookup",
+            "idx_runs_started_id",
+            "idx_runs_status_started",
             "idx_secret_audit_run",
         ] {
             let count: i64 = conn
@@ -904,7 +927,21 @@ fn migrates_populated_v4_database_to_v5_strict_preserving_rows_and_indexes_and_b
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(count, 1, "index {index} must exist after v5 migration");
+            assert_eq!(count, 1, "index {index} must exist after v6 migration");
+        }
+        for dropped in [
+            "idx_runs_started",
+            "idx_runs_status",
+            "idx_case_runs_lookup",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [dropped],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "redundant index {dropped} must be dropped in v6");
         }
 
         // STRICT rejects text stored in an INTEGER column.
@@ -920,19 +957,462 @@ fn migrates_populated_v4_database_to_v5_strict_preserving_rows_and_indexes_and_b
     }
 
     // Anti-downgrade guard: a database marked with version > HISTORY_SCHEMA_VERSION must be rejected.
-    let future_db = dir.path().join("future_v6.db");
+    let future_version = HISTORY_SCHEMA_VERSION + 1;
+    let future_db = dir.path().join("future_v7.db");
     {
         let conn = Connection::open(&future_db).unwrap();
         conn.execute_batch(
-            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
-             INSERT INTO schema_migrations (version, applied_at_ms) VALUES (6, 999);",
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, 999)",
+            [i64::from(future_version)],
         )
         .unwrap();
     }
     let err = HistoryStore::open(&future_db).unwrap_err();
     assert!(
-        err.to_string().contains("newer than supported version 5"),
-        "expected anti-downgrade rejection for v6 DB, got: {err}"
+        err.to_string().contains(&format!(
+            "newer than supported version {HISTORY_SCHEMA_VERSION}"
+        )),
+        "expected anti-downgrade rejection for v{future_version} DB, got: {err}"
+    );
+}
+
+#[test]
+fn migrates_populated_v5_database_to_v6_preserving_rows_fks_and_optimizing_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_v5.db");
+    let payload_sha = "d".repeat(64);
+    let artifact_sha = "e".repeat(64);
+
+    // Seed a real v5 STRICT schema database with the 4 legacy v5 indexes.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+             CREATE TABLE runs (
+                 run_id TEXT PRIMARY KEY,
+                 started_at_ms INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 title TEXT NOT NULL,
+                 description TEXT NOT NULL,
+                 git_sha TEXT,
+                 git_branch TEXT,
+                 trigger TEXT NOT NULL,
+                 snapshot_path TEXT,
+                 parent_run_id TEXT,
+                 cases_total INTEGER NOT NULL,
+                 cases_passed INTEGER NOT NULL,
+                 cases_failed INTEGER NOT NULL,
+                 cases_skipped INTEGER NOT NULL,
+                 cases_cancelled INTEGER NOT NULL,
+                 cases_flaky INTEGER NOT NULL,
+                 retries_total INTEGER NOT NULL,
+                 jobs_skipped INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE job_runs (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 is_test INTEGER NOT NULL CHECK (is_test IN (0, 1)),
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 started_ms INTEGER,
+                 duration_ms INTEGER,
+                 attempt_count INTEGER NOT NULL,
+                 flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
+                 failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
+                 skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+                 origin_kind TEXT NOT NULL DEFAULT 'static',
+                 parent_job_id TEXT,
+                 payload_sha256 TEXT,
+                 PRIMARY KEY (run_id, job_id),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             CREATE TABLE case_runs (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 case_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'skipped', 'cancelled')),
+                 started_ms INTEGER,
+                 duration_ms INTEGER,
+                 attempt_count INTEGER NOT NULL,
+                 flaky INTEGER NOT NULL CHECK (flaky IN (0, 1)),
+                 failure_kind TEXT CHECK (failure_kind IS NULL OR failure_kind IN ('startup', 'assertion', 'timeout', 'execution')),
+                 skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('condition_false', 'dependency_failed', 'fail_fast', 'filtered', 'shard_excluded')),
+                 PRIMARY KEY (run_id, job_id, case_id),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             CREATE TABLE run_artifacts (
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 sha256 TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 original_rel_path TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 ttl_secs INTEGER,
+                 PRIMARY KEY (run_id, job_id, name),
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             CREATE TABLE secret_audit (
+                 id INTEGER PRIMARY KEY,
+                 run_id TEXT NOT NULL,
+                 job_id TEXT NOT NULL,
+                 secret_name TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 accessed_at_ms INTEGER NOT NULL,
+                 FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+             ) STRICT;
+             CREATE INDEX idx_runs_started ON runs(started_at_ms DESC);
+             CREATE INDEX idx_runs_status ON runs(status);
+             CREATE INDEX idx_case_runs_lookup ON case_runs(job_id, case_id);
+             CREATE INDEX idx_secret_audit_run ON secret_audit(run_id);
+             INSERT INTO schema_migrations (version, applied_at_ms)
+             VALUES (1, 100), (2, 100), (3, 100), (4, 100), (5, 200);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs (
+                 run_id, started_at_ms, duration_ms, status, title, description,
+                 git_sha, git_branch, trigger, snapshot_path, parent_run_id,
+                 cases_total, cases_passed, cases_failed, cases_skipped, cases_cancelled,
+                 cases_flaky, retries_total, jobs_skipped
+             ) VALUES ('run-v5-1', 2000, 180, 'passed', 'Legacy v5', 'Desc v5',
+                       'cafebabe', 'main', 'exec', '/tmp/v5.json', NULL,
+                       1, 1, 0, 0, 0, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO job_runs (
+                 run_id, job_id, title, is_test, status, started_ms, duration_ms,
+                 attempt_count, flaky, failure_kind, skip_reason,
+                 origin_kind, parent_job_id, payload_sha256
+             ) VALUES ('run-v5-1', 'unit', 'Unit', 1, 'passed', 5, 175,
+                       1, 0, NULL, NULL, 'dynamic', 'plan', ?1)",
+            rusqlite::params![&payload_sha],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO case_runs (
+                 run_id, job_id, case_id, title, status, started_ms, duration_ms,
+                 attempt_count, flaky, failure_kind, skip_reason
+             ) VALUES ('run-v5-1', 'unit', 'smoke', 'Smoke', 'passed', 5, 175,
+                       1, 0, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run_artifacts (
+                 run_id, job_id, name, sha256, size_bytes, original_rel_path, created_at_ms, ttl_secs
+             ) VALUES ('run-v5-1', 'unit', 'log.txt', ?1, 64, 'logs/log.txt', 2050, 7200)",
+            rusqlite::params![&artifact_sha],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO secret_audit (run_id, job_id, secret_name, provider, accessed_at_ms)
+             VALUES ('run-v5-1', 'unit', 'SIGNING_KEY', 'vault', 2005)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = HistoryStore::open(&db_path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(HISTORY_SCHEMA_VERSION, 6);
+
+    let detail = store.get_run("run-v5-1").unwrap().unwrap();
+    assert_eq!(detail.run.status, Status::Passed);
+    assert_eq!(detail.run.git_sha.as_deref(), Some("cafebabe"));
+    assert_eq!(detail.jobs.len(), 1);
+    assert_eq!(
+        detail.jobs[0].origin,
+        JobOrigin::Dynamic {
+            parent_job_id: "plan".into(),
+            payload_sha256: payload_sha,
+        }
+    );
+    assert_eq!(detail.cases.len(), 1);
+    assert_eq!(detail.cases[0].case_id, "smoke");
+    assert_eq!(detail.artifacts.len(), 1);
+    assert_eq!(detail.artifacts[0].sha256, artifact_sha);
+    assert_eq!(detail.secret_audits.len(), 1);
+    assert_eq!(detail.secret_audits[0].secret_name, "SIGNING_KEY");
+
+    let conn = store.lock_conn();
+    let fk_enabled: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(fk_enabled, 1);
+
+    let fk_violations: usize = conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |_| Ok(()))
+        .unwrap()
+        .count();
+    assert_eq!(fk_violations, 0);
+
+    let temp_store: i64 = conn
+        .query_row("PRAGMA temp_store", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(temp_store, 2, "PRAGMA temp_store must be MEMORY (2)");
+
+    let journal_size_limit: i64 = conn
+        .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_size_limit, 67_108_864);
+
+    for index in [
+        "idx_runs_started_id",
+        "idx_runs_status_started",
+        "idx_secret_audit_run",
+    ] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [index],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "index {index} must exist after v5->v6 migration");
+    }
+    for dropped in [
+        "idx_runs_started",
+        "idx_runs_status",
+        "idx_case_runs_lookup",
+    ] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [dropped],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "redundant index {dropped} must not exist after v5->v6 migration"
+        );
+    }
+}
+
+#[test]
+fn explain_query_plan_uses_v6_composite_indexes_without_temp_btree() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::open(dir.path().join("plan.db")).unwrap();
+    for (idx, status) in [
+        Status::Passed,
+        Status::Failed,
+        Status::Passed,
+        Status::Failed,
+        Status::Cancelled,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let meta = RunMetadata {
+            run_id: format!("run-plan-{idx}"),
+            started_at_ms: (idx as u64 + 1) * 1_000,
+            git_sha: None,
+            git_branch: None,
+            trigger: "exec".into(),
+            snapshot_path: None,
+            parent_run_id: None,
+        };
+        store
+            .record_run(&meta, &sample_snapshot(status, 50), &[], &[])
+            .unwrap();
+    }
+
+    let conn = store.lock_conn();
+    let explain = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let list_all_plan = explain(
+        "SELECT run_id, started_at_ms, duration_ms, status, title, description,
+                git_sha, git_branch, trigger, snapshot_path, parent_run_id,
+                cases_total, cases_passed, cases_failed, cases_skipped,
+                cases_cancelled, cases_flaky, retries_total, jobs_skipped
+         FROM runs
+         ORDER BY started_at_ms DESC, run_id DESC
+         LIMIT 20",
+    );
+    assert!(
+        list_all_plan.contains("idx_runs_started_id"),
+        "expected idx_runs_started_id in plan: {list_all_plan}"
+    );
+    assert!(
+        !list_all_plan.contains("TEMP B-TREE"),
+        "list_runs without filter must not use TEMP B-TREE: {list_all_plan}"
+    );
+
+    let list_status_plan = explain(
+        "SELECT run_id, started_at_ms, duration_ms, status, title, description,
+                git_sha, git_branch, trigger, snapshot_path, parent_run_id,
+                cases_total, cases_passed, cases_failed, cases_skipped,
+                cases_cancelled, cases_flaky, retries_total, jobs_skipped
+         FROM runs
+         WHERE status = 'failed'
+         ORDER BY started_at_ms DESC, run_id DESC
+         LIMIT 20",
+    );
+    assert!(
+        list_status_plan.contains("idx_runs_status_started"),
+        "expected idx_runs_status_started in plan: {list_status_plan}"
+    );
+    assert!(
+        !list_status_plan.contains("TEMP B-TREE"),
+        "list_runs with WHERE status = ? must not use TEMP B-TREE: {list_status_plan}"
+    );
+
+    let covering_all_plan =
+        explain("SELECT run_id FROM runs ORDER BY started_at_ms DESC, run_id DESC LIMIT 20");
+    assert!(
+        covering_all_plan.contains("USING COVERING INDEX idx_runs_started_id"),
+        "expected covering idx_runs_started_id in plan: {covering_all_plan}"
+    );
+    assert!(
+        !covering_all_plan.contains("TEMP B-TREE"),
+        "covering run_id scan must not use TEMP B-TREE: {covering_all_plan}"
+    );
+
+    let covering_status_plan = explain(
+        "SELECT run_id FROM runs WHERE status = 'failed' ORDER BY started_at_ms DESC, run_id DESC LIMIT 20",
+    );
+    assert!(
+        covering_status_plan.contains("USING COVERING INDEX idx_runs_status_started"),
+        "expected covering idx_runs_status_started in plan: {covering_status_plan}"
+    );
+    assert!(
+        !covering_status_plan.contains("TEMP B-TREE"),
+        "covering status scan must not use TEMP B-TREE: {covering_status_plan}"
+    );
+}
+
+#[test]
+fn corrupted_enum_rows_return_explicit_decode_error_instead_of_silent_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("corrupt_enums.db");
+    let store = HistoryStore::open(&db_path).unwrap();
+
+    let meta = RunMetadata {
+        run_id: "run-corrupt-1".into(),
+        started_at_ms: 1_000,
+        git_sha: None,
+        git_branch: None,
+        trigger: "exec".into(),
+        snapshot_path: None,
+        parent_run_id: None,
+    };
+    store
+        .record_run(&meta, &sample_snapshot(Status::Passed, 25), &[], &[])
+        .unwrap();
+
+    // 1. Corrupt runs.status (bypassing CHECK to simulate external DB corruption).
+    {
+        let conn = store.lock_conn();
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE runs SET status = 'corrupt_status' WHERE run_id = 'run-corrupt-1';
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .unwrap();
+    }
+    let err = store
+        .list_runs(&HistoryFilter::default())
+        .expect_err("corrupted runs.status must return a decode error");
+    assert!(
+        err.to_string()
+            .contains("unrecognized SQLite status value \"corrupt_status\""),
+        "unexpected error for corrupted runs.status: {err}"
+    );
+
+    // Restore runs.status and corrupt job_runs.failure_kind.
+    {
+        let conn = store.lock_conn();
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE runs SET status = 'failed' WHERE run_id = 'run-corrupt-1';
+             UPDATE job_runs SET failure_kind = 'corrupt_fk' WHERE run_id = 'run-corrupt-1';
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .unwrap();
+    }
+    let err = store
+        .get_run("run-corrupt-1")
+        .expect_err("corrupted job_runs.failure_kind must return a decode error");
+    assert!(
+        err.to_string()
+            .contains("unrecognized SQLite failure_kind value \"corrupt_fk\""),
+        "unexpected error for corrupted job_runs.failure_kind: {err}"
+    );
+
+    // Restore job_runs.failure_kind and corrupt case_runs.skip_reason.
+    {
+        let conn = store.lock_conn();
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE job_runs SET failure_kind = NULL WHERE run_id = 'run-corrupt-1';
+             UPDATE case_runs SET skip_reason = 'corrupt_sr' WHERE run_id = 'run-corrupt-1';
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .unwrap();
+    }
+    let err = store
+        .get_run("run-corrupt-1")
+        .expect_err("corrupted case_runs.skip_reason must return a decode error");
+    assert!(
+        err.to_string()
+            .contains("unrecognized SQLite skip_reason value \"corrupt_sr\""),
+        "unexpected error for corrupted case_runs.skip_reason: {err}"
+    );
+
+    // Corrupt case_runs.failure_kind and job_runs.status to verify recent_* queries fail explicitly too.
+    {
+        let conn = store.lock_conn();
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE case_runs SET skip_reason = NULL, failure_kind = 'corrupt_case_fk' WHERE run_id = 'run-corrupt-1';
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .unwrap();
+    }
+    let err = store
+        .recent_case_observations(20)
+        .expect_err("corrupted case_runs.failure_kind must fail recent_case_observations");
+    assert!(
+        err.to_string()
+            .contains("unrecognized SQLite failure_kind value \"corrupt_case_fk\""),
+        "unexpected error for corrupted case_runs.failure_kind: {err}"
+    );
+
+    {
+        let conn = store.lock_conn();
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE job_runs SET status = 'corrupt_job_status' WHERE run_id = 'run-corrupt-1';
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .unwrap();
+    }
+    let err = store
+        .recent_diagnostic_context(20)
+        .expect_err("corrupted job_runs.status must fail recent_diagnostic_context");
+    assert!(
+        err.to_string()
+            .contains("unrecognized SQLite status value \"corrupt_job_status\""),
+        "unexpected error for corrupted job_runs.status: {err}"
     );
 }
 

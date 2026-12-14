@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.23.0-rc.1] - 2026-12-13
 
 ### Fixed
 
@@ -24,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added zero-allocation `SecretRedactor::redact_cow<'a>` and `SecretRedactor::len` in `engine`, delegated `reporter::Redactor` literal secret masking and `REDACTED` constant to `engine::SecretRedactor` / `REDACTED_MARKER` with additive `sanitize_cow<'a>`, and adopted `redact_cow` in `server`'s live stdio pumps (`exec/step.rs` + `exec/diagnostics.rs`).
 - `kat0-pipeline-client` & embedded WASM panel (`server/assets/`):
   - Mounted `Tab::Tests` job detail subtrees lazily inside `<Show when=move || active.get() == Tab::Tests>` while keeping the `tabpanel` ARIA landmark mounted, avoiding $O(J \times (A + D + C))$ reactive `Memo` work per live SSE frame on inactive tabs, and rebuilt reproducible `server/assets/` via `xtask build-panel`.
+- `kat0-pipeline-store` & `kat0-pipeline` (`server`):
+  - **SQLite schema migration `v5 → v6` (`HISTORY_SCHEMA_VERSION = 6`):** split `HistoryStore` migrations into per-version functions (`migrate_v1`..`migrate_v6`), added composite indexes `idx_runs_started_id` and `idx_runs_status_started` (eliminating `TEMP B-TREE` sorts on `list_runs` with and without `WHERE status = ?` and serving `run_id` subqueries via covering index), dropped redundant `idx_runs_started`, `idx_runs_status`, and `idx_case_runs_lookup`, and enabled `PRAGMA temp_store = MEMORY` and `PRAGMA journal_size_limit = 67108864`. Note: older `0.22.x` binaries reject v6 databases via the anti-downgrade guard.
+  - Replaced silent SQLite enum fallbacks in `str_to_status`, `str_to_failure_kind`, and `str_to_skip_reason` with strict `rusqlite::Error::FromSqlConversionFailure` errors, and added bounded single-line `stderr` warnings via `load_recent_diagnostic_history` when loading diagnostic history fails in `runner.rs` or `exec/diagnostics.rs`.
 
 ## [0.22.2] - 2026-12-13
 

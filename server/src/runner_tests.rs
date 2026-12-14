@@ -498,3 +498,66 @@ fn next_run_id_is_unique_within_same_millisecond() {
     assert!(a.contains(&pid_segment), "missing pid in {a}");
     assert!(b.contains(&pid_segment), "missing pid in {b}");
 }
+
+#[test]
+fn format_bounded_warning_strips_controls_and_truncates_on_utf8_boundary() {
+    let sanitized = format_bounded_warning("line1\nline2\r\tline3", 64);
+    assert_eq!(sanitized, "line1 line2  line3");
+
+    let long_utf8 = "é".repeat(200);
+    let bounded = format_bounded_warning(&long_utf8, 20);
+    assert!(
+        bounded.len() <= 20,
+        "bounded warning exceeded cap: {bounded}"
+    );
+    assert!(bounded.ends_with("..."), "expected ellipsis in {bounded}");
+}
+
+#[tokio::test]
+async fn load_recent_diagnostic_history_returns_empty_and_emits_bounded_warning_on_error() {
+    let empty = load_recent_diagnostic_history(None, 20).await;
+    assert!(empty.jobs.is_empty());
+    assert!(empty.cases.is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("history.db");
+    let store = HistoryStore::open(&db_path).unwrap();
+    let mut warnings = Vec::new();
+    let loaded = load_recent_diagnostic_history_with_sink(Some(&store), 20, |msg| {
+        warnings.push(msg.to_owned());
+    })
+    .await;
+    assert!(loaded.jobs.is_empty());
+    assert!(loaded.cases.is_empty());
+    assert!(warnings.is_empty());
+
+    // Simulate external schema damage (dropping job_runs) so recent_diagnostic_context returns Err.
+    let status = tokio::process::Command::new(PYTHON_BIN)
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TABLE job_runs'); c.commit(); c.close()",
+        ])
+        .arg(&db_path)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "python3 sqlite3 DROP TABLE failed");
+
+    let fallback = load_recent_diagnostic_history_with_sink(Some(&store), 20, |msg| {
+        warnings.push(msg.to_owned());
+    })
+    .await;
+    assert!(fallback.jobs.is_empty());
+    assert!(fallback.cases.is_empty());
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].len() <= MAX_DIAGNOSTIC_WARNING_BYTES,
+        "warning must be bounded: {:?}",
+        warnings[0]
+    );
+    assert!(
+        warnings[0].contains("job_runs"),
+        "expected SQLite table error in warning, got: {:?}",
+        warnings[0]
+    );
+}

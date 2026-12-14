@@ -76,14 +76,7 @@ pub(super) async fn build_exec_diagnostic_context(
     step_error_notes: &Mutex<StepErrorNotes>,
     current_git_sha: Option<String>,
 ) -> DiagnosticContext {
-    let history = match history_store {
-        Some(store) => {
-            crate::runner::run_history_blocking(store, |s| s.recent_diagnostic_context(20))
-                .await
-                .unwrap_or_default()
-        }
-        None => Default::default(),
-    };
+    let history = crate::runner::load_recent_diagnostic_history(history_store, 20).await;
     let portability_by_step: BTreeMap<(String, String), PortabilityIssue> = workflow
         .check_portability()
         .into_iter()
