@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.3] - 2026-12-14
+
+### Fixed
+
+- Prevent delayed `/snapshot` responses from overwriting newer live updates or a completed run. Repeated SSE errors now share a single in-flight resync request.
+
 ## [0.23.2] - 2026-12-14
 
 ### Security
