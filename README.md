@@ -1,6 +1,18 @@
-# `kat0-pipeline`
+# kat0-pipeline
 
-Live terminal and browser pipeline runner, NDJSON v3 event protocol, and standalone offline HTML report generator in Rust.
+> **If it passes locally, it passes in CI.**
+>
+> *Define once. Run anywhere.*
+
+Run declarative TOML or JSON workflows with dependency-aware scheduling, or wrap an instrumented test command that emits NDJSON v3 events. Follow each job in the terminal or in a local browser dashboard, then export a self-contained HTML report or JUnit XML for CI.
+
+> **Status:** `v0.24.0` — the CLI ships as a single native binary written in Rust (Edition 2024), with the browser dashboard bundled in. See the [changelog](CHANGELOG.md) for release details.
+
+## What problem does it solve?
+
+When verification steps live in separate local scripts and CI YAML, they can drift: a check that passes on your machine may run differently in CI. `kat0-pipeline` lets you **use the same workflow definition locally and in CI**, with job dependencies, conditions, and retries defined in one place. It runs inside your existing CI system rather than replacing it; differences in tools or environment can still affect results.
+
+When a run fails, you shouldn't have to piece together which job failed and which jobs were skipped. The live terminal and browser views show that context as the run unfolds, and the self-contained HTML report lets you share the results without hosting a dashboard.
 
 ![Kat0 Web Regression — live and offline pipeline viewer](docs/demo-panel.png)
 
