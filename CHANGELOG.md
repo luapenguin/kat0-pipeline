@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-14
+
+### Security
+
+- Enforce the encrypted vault size limit before publishing an update, preserve the strongest key derivation setting when updating the vault, and wipe partially read secrets if `vault set` fails to read stdin.
+
+### Fixed
+
+- Serialize concurrent vault mutations and reload the current vault before each update to prevent writers from overwriting one another’s changes.
+
 ## [0.23.0] - 2026-12-13
 
 This release includes all changes from [0.23.0-rc.1](https://github.com/luapenguin/kat0-pipeline/blob/v0.23.0-rc.1/CHANGELOG.md#0230-rc1---2026-12-13), including live report improvements and the SQLite history migration from v5 to v6. Back up the history database before upgrading from 0.22.x: older binaries cannot open the migrated database.
