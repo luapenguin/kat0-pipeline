@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `kat0-pipeline` (`server`):
+  - Closed a secret-redaction bypass in step adapters (`adapter = "exec"`, `adapter = "ndjson"`, and external adapters `stderr`) by unifying child `stdout`/`stderr` piping, `SecretRedactor` scrubbing, `--json` stdout routing, and bounded diagnostic capture (`step_error_notes`) behind shared helpers (`RedactedStdioConfig`, `configure_redacted_stdio`, `attach_redacted_pumps`, `attach_redacted_stderr_pump`) across `exec/step.rs`, `adapters.rs`, `sandbox/mod.rs`, and `sandbox/external.rs`.
+
+### Fixed
+
+- `kat0-pipeline` (`server`):
+  - Propagated `append_sanitized_outputs` I/O failures in external adapters (`adapters.rs`) as `FailureKind::Execution` with redacted diagnostic notes, emitted warnings on skipped invalid/excess output entries, and recorded redacted spawn/probe errors for built-in `exec`, `ndjson`, and `http` adapters into `step_error_notes`.
+  - Fixed a race where external adapter outputs written through `tokio::fs::File` could be dropped before reaching `KAT0_PIPELINE_OUTPUT` (and their write errors silently lost). Job output reads and appends now share a hardened `exec/output_file.rs` module that writes and `sync_data()`s on a single blocking task, refuses symlinks (`O_NOFOLLOW`), FIFOs, and other non-regular files, and no longer blocks the `current_thread` runtime for the built-in `output set` fast path.
+  - Ensured `terminate_child` (`exec/step.rs` + `signal.rs`) reaps orphaned grandchildren remaining in the child's isolated Unix process group even when the direct child exits within the graceful `SIGTERM` window, and bounded post-termination `stdout`/`stderr` pump draining (`RedactedStdioPumps::finish_after_terminate`) so escaped grandchildren cannot hang step teardown.
+
 ## [0.22.0] - 2026-12-13
 
 ### Security

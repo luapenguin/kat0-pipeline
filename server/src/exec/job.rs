@@ -38,9 +38,10 @@ use super::{
     current_unix_ms,
     diagnostics::{StepErrorNotes, lock_recover, record_step_error_note, scrub_with_redactor},
     elapsed_since,
+    output_file::read_job_outputs,
     step::{
-        NativeStepContext, SandboxedStepContext, StepRunOutcome, read_job_outputs,
-        run_sandboxed_step, run_single_step,
+        NativeStepContext, SandboxedStepContext, StepRunOutcome, run_sandboxed_step,
+        run_single_step,
     },
 };
 

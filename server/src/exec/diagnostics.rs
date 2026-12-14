@@ -20,7 +20,7 @@ use kat0_pipeline_protocol::{
 };
 use kat0_pipeline_store::HistoryStore;
 
-pub(super) type StepErrorNotes = BTreeMap<(String, Option<String>), String>;
+pub(crate) type StepErrorNotes = BTreeMap<(String, Option<String>), String>;
 
 /// Acquires a [`Mutex`] guard fail-closed, recovering the inner state if another task panicked
 /// while holding the lock so security-sensitive components (such as [`SecretRedactor`]) never
@@ -33,7 +33,7 @@ pub(crate) fn scrub_with_redactor(redactor: &Mutex<SecretRedactor>, text: &str) 
     lock_recover(redactor).redact(text)
 }
 
-pub(super) fn record_step_error_note(
+pub(crate) fn record_step_error_note(
     notes: &Mutex<StepErrorNotes>,
     redactor: &Mutex<SecretRedactor>,
     job_id: &str,

@@ -2,14 +2,15 @@
 
 use std::{
     ffi::OsString,
-    fs::{self, OpenOptions},
-    io::Write as _,
     path::{Path, PathBuf},
 };
 
 use kat0_pipeline_engine::validate_output_entry;
 
-use crate::{RunResult, exec::JOB_OUTPUT_ENV};
+use crate::{
+    RunResult,
+    exec::{JOB_OUTPUT_ENV, append_job_output},
+};
 
 pub(super) const HELP: &str = "\
 USAGE:
@@ -106,44 +107,32 @@ pub(super) async fn execute(command: OutputCommand) -> RunResult {
                 )
             })?,
     };
-    write_output_entry(&target, &command.key, &command.value)
+    write_output_entry(&target, &command.key, &command.value).await
 }
 
-/// Validates `(key, value)` and appends `KEY=VALUE\n` safely to `path` (refusing symlinks).
-pub(crate) fn write_output_entry(path: &Path, key: &str, value: &str) -> RunResult {
+/// Validates `(key, value)` and appends `KEY=VALUE\n` to `path`, refusing symlinks and
+/// non-regular files and returning only once the entry is written and synced.
+pub(crate) async fn write_output_entry(path: &Path, key: &str, value: &str) -> RunResult {
     validate_output_entry(key, value)?;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to write job output through symlink: {}",
-                path.display()
-            )
-            .into());
-        }
-        if meta.is_dir() {
-            return Err(format!(
-                "Job output target is a directory, not a file: {}",
-                path.display()
-            )
-            .into());
-        }
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{key}={value}")?;
-    file.sync_data()?;
+    let line = format!("{key}={value}\n");
+    append_job_output(path, line.into_bytes())
+        .await
+        .map_err(|err| format!("Failed to write job output {}: {err}", path.display()))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn os(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
     }
 
-    #[test]
-    fn parses_output_set_and_writes_validated_entries() {
+    #[tokio::test]
+    async fn parses_output_set_and_writes_validated_entries() {
         assert_eq!(parse(&os(&["--help"])), Ok(ParsedOutput::Help));
         assert_eq!(parse(&os(&["set", "--help"])), Ok(ParsedOutput::Help));
         assert!(parse(&os(&[])).is_err());
@@ -170,8 +159,12 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let out_file = dir.path().join("output.env");
-        write_output_entry(&out_file, "matrix", r#"{"include":[{"pkg":"core"}]}"#).unwrap();
-        write_output_entry(&out_file, "target", "staging").unwrap();
+        write_output_entry(&out_file, "matrix", r#"{"include":[{"pkg":"core"}]}"#)
+            .await
+            .unwrap();
+        write_output_entry(&out_file, "target", "staging")
+            .await
+            .unwrap();
         let contents = fs::read_to_string(&out_file).unwrap();
         assert_eq!(
             contents,

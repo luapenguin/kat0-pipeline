@@ -737,7 +737,9 @@ async fn read_job_outputs_parses_regular_file_and_drops_oversized_file() {
     let dir = tempfile::tempdir().unwrap();
     let valid_path = dir.path().join("valid.env");
     std_fs::write(&valid_path, "KEY_A=hello\nKEY_B=world\n").unwrap();
-    let parsed = super::step::read_job_outputs(&valid_path).await.unwrap();
+    let parsed = super::output_file::read_job_outputs(&valid_path)
+        .await
+        .unwrap();
     assert_eq!(parsed.get("KEY_A").map(String::as_str), Some("hello"));
     assert_eq!(parsed.get("KEY_B").map(String::as_str), Some("world"));
 
@@ -745,7 +747,9 @@ async fn read_job_outputs_parses_regular_file_and_drops_oversized_file() {
     let max_bytes = MAX_JOB_OUTPUTS * (MAX_OUTPUT_VALUE_BYTES + 128);
     let big_path = dir.path().join("oversized.env");
     std_fs::write(&big_path, vec![b'A'; max_bytes + 1024]).unwrap();
-    let dropped = super::step::read_job_outputs(&big_path).await.unwrap();
+    let dropped = super::output_file::read_job_outputs(&big_path)
+        .await
+        .unwrap();
     assert!(
         dropped.is_empty(),
         "oversized output file should return empty map without OOM"
@@ -765,7 +769,7 @@ async fn read_job_outputs_rejects_symlink_and_fifo_without_blocking() {
     // 1. Symlink pointing outside the staging directory must be rejected via O_NOFOLLOW.
     let link_path = dir.path().join("output.env");
     symlink(&secret_file, &link_path).unwrap();
-    let link_res = super::step::read_job_outputs(&link_path).await;
+    let link_res = super::output_file::read_job_outputs(&link_path).await;
     assert!(
         link_res.is_err(),
         "symlink output.env must be rejected, got {link_res:?}"
@@ -781,7 +785,7 @@ async fn read_job_outputs_rejects_symlink_and_fifo_without_blocking() {
 
     let fifo_res = tokio::time::timeout(
         Duration::from_secs(2),
-        super::step::read_job_outputs(&fifo_path),
+        super::output_file::read_job_outputs(&fifo_path),
     )
     .await
     .expect("read_job_outputs must not block on a FIFO");

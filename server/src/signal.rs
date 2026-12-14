@@ -119,19 +119,30 @@ pub(crate) fn send_graceful_terminate(child: &Child) -> bool {
     }
 }
 
-/// Forcefully terminates the child (and its entire process group on Unix) after the grace period
-/// expires or a second cancellation signal arrives.
-pub(crate) async fn force_kill_tree(child: &mut Child) {
+/// Sends `SIGKILL` to the Unix process group identified by `raw_pid` (a no-op on non-Unix or
+/// once every member of the group has already exited).
+pub(crate) fn kill_process_group_by_id(raw_pid: u32) {
     #[cfg(unix)]
     {
         use rustix::process::{Pid, Signal, kill_process_group};
 
-        if let Some(raw_pid) = child.id()
-            && let Ok(raw_i32) = i32::try_from(raw_pid)
+        if let Ok(raw_i32) = i32::try_from(raw_pid)
             && let Some(pgid) = Pid::from_raw(raw_i32)
         {
             let _ = kill_process_group(pgid, Signal::KILL);
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = raw_pid;
+    }
+}
+
+/// Forcefully terminates the child (and its entire process group on Unix) after the grace period
+/// expires or a second cancellation signal arrives.
+pub(crate) async fn force_kill_tree(child: &mut Child) {
+    if let Some(raw_pid) = child.id() {
+        kill_process_group_by_id(raw_pid);
     }
     let _ = child.kill().await;
 }

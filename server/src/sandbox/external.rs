@@ -12,7 +12,7 @@
 //!   bounded JSON-line `SandboxDriverRequest` (`env_keys` only) or `argv`.
 //! - Guaranteed forced `cleanup` RPC invocation on failure, timeout, or cancellation.
 
-use std::{ffi::OsStr, fs, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{ffi::OsStr, fs, path::Path, process::Stdio, time::Duration};
 
 use kat0_pipeline_engine::{
     CONTAINER_ARTIFACTS_DIR, CONTAINER_OUTPUT_FILE, ExternalSandboxDriverConfig,
@@ -35,7 +35,7 @@ use crate::{
         VerifiedExecutable, decode_sha256_hex, resolve_confined_regular_file,
         spawn_verified_executable, stage_verified_executable,
     },
-    exec::{StepRunOutcome, pump_redacted_stream_with_capture, terminate_child},
+    exec::{StepRunOutcome, attach_redacted_stderr_pump, terminate_child},
     signal,
 };
 
@@ -209,18 +209,13 @@ pub(crate) async fn run_external_sandbox_driver(
         }
     };
 
-    let stderr_pump = child.stderr.take().map(|err| {
-        let redactor = Arc::clone(ctx.redactor);
-        tokio::spawn(async move { pump_redacted_stream_with_capture(err, redactor).await })
-    });
+    let stderr_pumps = attach_redacted_stderr_pump(&mut child, ctx.redactor);
 
     let stdin = child.stdin.take();
     let Some(mut stdout) = child.stdout.take() else {
         drop(stdin);
         terminate_child(&mut child, ctx.shutdown_grace).await;
-        if let Some(handle) = stderr_pump {
-            let _ = handle.await;
-        }
+        let _ = stderr_pumps.finish_after_terminate().await;
         run_external_cleanup(binary_path, spec, mount_req).await;
         return StepRunOutcome::Failed(ProtocolFailureKind::Execution);
     };
@@ -296,21 +291,26 @@ pub(crate) async fn run_external_sandbox_driver(
 
     drop(stdout);
 
-    let outcome = match waited {
+    let (outcome, terminated) = match waited {
         Ok(None) => {
             terminate_child(&mut child, ctx.shutdown_grace).await;
-            StepRunOutcome::Cancelled
+            (StepRunOutcome::Cancelled, true)
         }
-        Ok(Some((child_ok, resp))) => match resp.status {
-            Status::Passed if child_ok => StepRunOutcome::Passed,
-            Status::Cancelled => StepRunOutcome::Cancelled,
-            _ => {
-                if let Some(msg) = resp.message.as_deref() {
-                    store_captured_stderr(ctx.stderr_capture, ctx.redactor, msg);
+        Ok(Some((child_ok, resp))) => {
+            let outcome = match resp.status {
+                Status::Passed if child_ok => StepRunOutcome::Passed,
+                Status::Cancelled => StepRunOutcome::Cancelled,
+                _ => {
+                    if let Some(msg) = resp.message.as_deref() {
+                        store_captured_stderr(ctx.stderr_capture, ctx.redactor, msg);
+                    }
+                    StepRunOutcome::Failed(
+                        resp.failure_kind.unwrap_or(ProtocolFailureKind::Execution),
+                    )
                 }
-                StepRunOutcome::Failed(resp.failure_kind.unwrap_or(ProtocolFailureKind::Execution))
-            }
-        },
+            };
+            (outcome, false)
+        }
         Err(kind) => {
             let grace = if matches!(kind, ProtocolFailureKind::Timeout) {
                 Duration::from_secs(2)
@@ -318,13 +318,14 @@ pub(crate) async fn run_external_sandbox_driver(
                 ctx.shutdown_grace
             };
             terminate_child(&mut child, grace).await;
-            StepRunOutcome::Failed(kind)
+            (StepRunOutcome::Failed(kind), true)
         }
     };
 
-    let captured_stderr = match stderr_pump {
-        Some(handle) => handle.await.unwrap_or_default(),
-        None => String::new(),
+    let captured_stderr = if terminated {
+        stderr_pumps.finish_after_terminate().await
+    } else {
+        stderr_pumps.finish().await
     };
 
     if !matches!(outcome, StepRunOutcome::Passed) {
@@ -368,7 +369,10 @@ async fn run_external_cleanup(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, sync::Mutex};
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
 
     use kat0_pipeline_engine::{
         SandboxBackend, SecretRedactor, SecretString, sha256::digest as sha256_digest,
