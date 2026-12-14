@@ -129,7 +129,7 @@ impl HistoryStore {
                         job_id: row.get(0)?,
                         title: row.get(1)?,
                         is_test: row.get::<_, i64>(2)? != 0,
-                        status: str_to_status(&row.get::<_, String>(3)?),
+                        status: str_to_status(3, &row.get::<_, String>(3)?)?,
                         started_ms: row.get::<_, Option<i64>>(4)?.map(i64_to_u64),
                         duration_ms: row.get::<_, Option<i64>>(5)?.map(i64_to_u64),
                         attempt_count: u16::try_from(row.get::<_, i64>(6)?.max(1)).unwrap_or(1),
@@ -137,11 +137,13 @@ impl HistoryStore {
                         failure_kind: row
                             .get::<_, Option<String>>(8)?
                             .as_deref()
-                            .and_then(str_to_failure_kind),
+                            .map(|raw| str_to_failure_kind(8, raw))
+                            .transpose()?,
                         skip_reason: row
                             .get::<_, Option<String>>(9)?
                             .as_deref()
-                            .and_then(str_to_skip_reason),
+                            .map(|raw| str_to_skip_reason(9, raw))
+                            .transpose()?,
                         origin,
                     })
                 })
@@ -166,7 +168,7 @@ impl HistoryStore {
                         job_id: row.get(0)?,
                         case_id: row.get(1)?,
                         title: row.get(2)?,
-                        status: str_to_status(&row.get::<_, String>(3)?),
+                        status: str_to_status(3, &row.get::<_, String>(3)?)?,
                         started_ms: row.get::<_, Option<i64>>(4)?.map(i64_to_u64),
                         duration_ms: row.get::<_, Option<i64>>(5)?.map(i64_to_u64),
                         attempt_count: u16::try_from(row.get::<_, i64>(6)?.max(1)).unwrap_or(1),
@@ -174,11 +176,13 @@ impl HistoryStore {
                         failure_kind: row
                             .get::<_, Option<String>>(8)?
                             .as_deref()
-                            .and_then(str_to_failure_kind),
+                            .map(|raw| str_to_failure_kind(8, raw))
+                            .transpose()?,
                         skip_reason: row
                             .get::<_, Option<String>>(9)?
                             .as_deref()
-                            .and_then(str_to_skip_reason),
+                            .map(|raw| str_to_skip_reason(9, raw))
+                            .transpose()?,
                     })
                 })
                 .map_err(sql_err("Failed to query case_runs"))?;
@@ -318,7 +322,7 @@ impl HistoryStore {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
-                        str_to_status(&row.get::<_, String>(2)?),
+                        str_to_status(2, &row.get::<_, String>(2)?)?,
                         row.get::<_, i64>(3)? != 0,
                         row.get::<_, Option<String>>(4)?,
                     ))
@@ -359,7 +363,7 @@ impl HistoryStore {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
-                        str_to_status(&row.get::<_, String>(3)?),
+                        str_to_status(3, &row.get::<_, String>(3)?)?,
                         row.get::<_, i64>(4)? != 0,
                         row.get::<_, Option<String>>(5)?,
                     ))
@@ -419,13 +423,14 @@ impl HistoryStore {
                             run_id: row.get(0)?,
                             commit_sha: row.get(3)?,
                             branch: row.get(4)?,
-                            status: str_to_status(&row.get::<_, String>(5)?),
+                            status: str_to_status(5, &row.get::<_, String>(5)?)?,
                             attempt_count: u16::try_from(row.get::<_, i64>(6)?.max(1)).unwrap_or(1),
                             flaky: row.get::<_, i64>(7)? != 0,
                             failure_kind: row
                                 .get::<_, Option<String>>(8)?
                                 .as_deref()
-                                .and_then(str_to_failure_kind),
+                                .map(|raw| str_to_failure_kind(8, raw))
+                                .transpose()?,
                             duration_ms: row.get::<_, Option<i64>>(9)?.map(i64_to_u64),
                             started_at_ms: i64_to_u64(row.get::<_, i64>(10)?),
                         },
@@ -465,13 +470,14 @@ impl HistoryStore {
                             run_id: row.get(0)?,
                             commit_sha: row.get(2)?,
                             branch: row.get(3)?,
-                            status: str_to_status(&row.get::<_, String>(4)?),
+                            status: str_to_status(4, &row.get::<_, String>(4)?)?,
                             attempt_count: u16::try_from(row.get::<_, i64>(5)?.max(1)).unwrap_or(1),
                             flaky: row.get::<_, i64>(6)? != 0,
                             failure_kind: row
                                 .get::<_, Option<String>>(7)?
                                 .as_deref()
-                                .and_then(str_to_failure_kind),
+                                .map(|raw| str_to_failure_kind(7, raw))
+                                .transpose()?,
                             duration_ms: row.get::<_, Option<i64>>(8)?.map(i64_to_u64),
                             started_at_ms: i64_to_u64(row.get::<_, i64>(9)?),
                         },
