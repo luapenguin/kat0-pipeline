@@ -6,7 +6,7 @@
 
 Run declarative TOML or JSON workflows with dependency-aware scheduling, or wrap an instrumented test command that emits NDJSON v3 events. Follow each job in the terminal or in a local browser dashboard, then export a self-contained HTML report or JUnit XML for CI.
 
-> **Status:** `v0.24.0` — the CLI ships as a single native binary written in Rust (Edition 2024), with the browser dashboard bundled in. See the [changelog](CHANGELOG.md) for release details.
+> **Status:** `v0.24.1` — the CLI ships as a single native binary written in Rust (Edition 2024), with the browser dashboard bundled in. See the [changelog](CHANGELOG.md) for release details.
 
 ## What problem does it solve?
 
